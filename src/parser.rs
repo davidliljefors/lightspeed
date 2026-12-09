@@ -72,6 +72,7 @@ pub fn parse(out: &PpOutput, src: &str, db: &mut SymbolDb, file: FileId, res: &m
         scopes: vec![Scope { sym: None, record: false, access: Access::Public, name: None }],
         pending: Vec::new(),
         tmpl: false,
+        anon: 0,
         scratch: String::new(),
     };
     p.scope_body(0, true);
@@ -113,6 +114,8 @@ struct Parser<'a> {
     /// Indices into `res.opaque` of annotations waiting for their declaration.
     pending: Vec<u32>,
     tmpl: bool,
+    /// Nesting depth of unnamed namespaces around the current position.
+    anon: u32,
     scratch: String,
 }
 
@@ -245,6 +248,9 @@ impl<'a> Parser<'a> {
         let (parent, access) = (scope.sym, scope.access);
         if std::mem::take(&mut self.tmpl) {
             flags.insert(SymbolFlags::TEMPLATE);
+        }
+        if self.anon > 0 {
+            flags.insert(SymbolFlags::INTERNAL);
         }
         let (a, b) = self.extent(start, end);
         let sym = Symbol::new(name, kind, self.file, self.t[name_tok].loc)
@@ -416,15 +422,16 @@ impl<'a> Parser<'a> {
         } else {
             self.i += 1;
             self.scopes.push(Scope { sym, record: false, access: Access::Public, name: None });
+            let unnamed = names.is_empty();
+            self.anon += unnamed as u32;
             self.scope_body(depth + 1, false);
+            self.anon -= unnamed as u32;
             self.scopes.pop();
             let close = self.i;
             if self.k(close) == Some(K::RBrace) {
                 self.i += 1;
-                for _ in 0..pushed {
-                    if let Some(id) = last {
-                        self.set_extent_end(id, close);
-                    }
+                if let Some(id) = last {
+                    self.set_extent_end(id, close);
                 }
             }
         }
@@ -782,6 +789,7 @@ impl<'a> Parser<'a> {
                     let sym = Symbol::new(name, SymbolKind::EnumConstant, self.file, self.t[j].loc)
                         .with_parent(parent)
                         .with_access(access)
+                        .with_flags(if self.anon > 0 { SymbolFlags::INTERNAL } else { SymbolFlags::EMPTY })
                         .with_extent(a, b);
                     let id = self.db.add_symbol(sym);
                     j += 1;
@@ -1051,6 +1059,7 @@ impl<'a> Parser<'a> {
             let last = to - 1;
             // `Foo x` / `Foo& x`: drop the trailing name, but keep a lone type.
             if this.t[last].kind == K::Ident
+                && this.t[last].keyword == Kw::None
                 && last > from
                 && matches!(this.t[last - 1].kind, K::Ident | K::Amp | K::AmpAmp | K::Star | K::Gt | K::RBracket)
             {

@@ -1,9 +1,17 @@
 //! Go-to-definition: resolves the identifier under the cursor to the declarations it may name.
 
+use super::ctor_syntax::{self, BracketCtx};
 use super::{Decls, Query, call_arity, drop_forward_declarations, ident_at, is_forward_decl_kind, sig_tokens, types};
 use crate::base::ids::Idx;
 use crate::lexer::{Token, TokenKind};
-use crate::symbols::{SymbolFlags, SymbolId};
+use crate::symbols::{SymbolFlags, SymbolId, SymbolKind};
+
+/// Rollback escape hatch: setting `LIGHTSPEED_DISABLE_CTOR_REFS` (to anything other than `""` or `"0"`)
+/// disables constructor/destructor overload resolution and restores class-target resolution.
+pub(crate) fn ctor_refs_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("LIGHTSPEED_DISABLE_CTOR_REFS").is_none_or(|v| v.is_empty() || v == "0"))
+}
 
 impl Query<'_> {
     /// Declarations the identifier at `offset` may refer to, best first
@@ -11,34 +19,125 @@ impl Query<'_> {
     /// definitions when one exists, otherwise to the declaration.
     pub fn definition(&self, path: &str, text: &str, offset: u32) -> Vec<SymbolId> {
         let toks = sig_tokens(text);
-        let Some(i) = ident_at(&toks, offset) else { return Vec::new() };
+        let Some(i) = ident_at(&toks, text, offset) else { return Vec::new() };
         self.definition_in(&toks, path, text, i)
     }
 
     /// [`Self::definition`] for the identifier token `toks[i]` of an already lexed file.
     pub(super) fn definition_in(&self, toks: &[Token], path: &str, text: &str, i: usize) -> Vec<SymbolId> {
-        self.resolve_identifier(toks, path, text, i, &|_| true, &mut false, true)
+        self.resolve_identifier(toks, path, text, i, &|_| true, &mut false, true, ctor_refs_enabled(), BracketCtx::Single, None)
     }
 
     /// [`Self::definition_in`] considering only symbols whose kind satisfies `kind_ok`.
-    pub(super) fn definition_of_kind(&self, toks: &[Token], path: &str, text: &str, i: usize, kind_ok: &dyn Fn(crate::symbols::SymbolKind) -> bool) -> Vec<SymbolId> {
-        self.resolve_identifier(toks, path, text, i, kind_ok, &mut false, false)
+    pub(super) fn definition_of_kind(&self, toks: &[Token], path: &str, text: &str, i: usize, kind_ok: &dyn Fn(SymbolKind) -> bool) -> Vec<SymbolId> {
+        self.resolve_identifier(toks, path, text, i, kind_ok, &mut false, false, false, BracketCtx::Single, None)
     }
 
     /// [`Self::definition_in`] that also says whether it had to guess: `guessed` is set for a member
     /// access whose receiver type is unknown, which then matches every member of that name.
     pub(super) fn definition_checked(&self, toks: &[Token], path: &str, text: &str, i: usize) -> (Vec<SymbolId>, bool) {
+        self.definition_checked_with(toks, path, text, i, ctor_refs_enabled(), BracketCtx::Single)
+    }
+
+    /// [`Self::definition_checked`] with explicit constructor-resolution toggle and prebuilt file brackets.
+    pub(super) fn definition_checked_with(
+        &self,
+        toks: &[Token],
+        path: &str,
+        text: &str,
+        i: usize,
+        resolve_ctors: bool,
+        ctx: BracketCtx<'_>,
+    ) -> (Vec<SymbolId>, bool) {
+        self.definition_checked_sites(toks, path, text, i, resolve_ctors, ctx, None)
+    }
+
+    /// [`Self::definition_checked_with`] reusing an already computed [`ctor_syntax::CtorSites`].
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn definition_checked_sites(
+        &self,
+        toks: &[Token],
+        path: &str,
+        text: &str,
+        i: usize,
+        resolve_ctors: bool,
+        ctx: BracketCtx<'_>,
+        pre_sites: Option<&ctor_syntax::CtorSites>,
+    ) -> (Vec<SymbolId>, bool) {
         let mut guessed = false;
         super::types::take_guess();
-        let r = self.resolve_identifier(toks, path, text, i, &|_| true, &mut guessed, true);
+        let r = self.resolve_identifier(toks, path, text, i, &|_| true, &mut guessed, true, resolve_ctors, ctx, pre_sites);
         (r, guessed | super::types::take_guess())
     }
 
     /// `any_kind` says `kind_ok` accepts everything, which is what lets the unknown-receiver answer be shared.
-    fn resolve_identifier(&self, toks: &[Token], path: &str, text: &str, i: usize, kind_ok: &dyn Fn(crate::symbols::SymbolKind) -> bool, guessed: &mut bool, any_kind: bool) -> Vec<SymbolId> {
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_identifier(
+        &self,
+        toks: &[Token],
+        path: &str,
+        text: &str,
+        i: usize,
+        kind_ok: &dyn Fn(SymbolKind) -> bool,
+        guessed: &mut bool,
+        any_kind: bool,
+        resolve_ctors: bool,
+        ctx: BracketCtx<'_>,
+        pre_sites: Option<&ctor_syntax::CtorSites>,
+    ) -> Vec<SymbolId> {
         let offset = toks[i].start;
         let name = toks[i].text(text);
         let (db, hier) = (&self.idx.db, &self.idx.hier);
+        let fi = self.idx.file_index(path);
+
+        // A constructor or destructor declaration/definition spells the class name, so match its exact
+        // declaration token via the name table when `~` or `(`/`<` is present (never walking all `file_symbols`).
+        if ctor_refs_enabled() {
+            let tilde_start = (i > 0 && toks[i - 1].kind == TokenKind::Tilde).then(|| toks[i - 1].start);
+            let can_be_ctor_dtor_decl = tilde_start.is_some()
+                || matches!(toks.get(i + 1).map(|t| t.kind), Some(TokenKind::LParen | TokenKind::Lt));
+            if can_be_ctor_dtor_decl {
+                let bucket: &[SymbolId] = if tilde_start.is_some() {
+                    db.names.lookup(&format!("~{name}")).map_or(&[], |id| db.lookup_id(id))
+                } else {
+                    db.lookup(name)
+                };
+                for &sym in bucket {
+                    let s = db.symbol(sym);
+                    let exact = match s.kind {
+                        SymbolKind::Constructor => s.name_offset == offset && db.file_path(sym) == path,
+                        SymbolKind::Destructor => tilde_start == Some(s.name_offset) && db.file_path(sym) == path,
+                        _ => false,
+                    };
+                    if exact && kind_ok(s.kind) {
+                        return if s.flags.contains(SymbolFlags::DEFINITION) {
+                            vec![sym]
+                        } else {
+                            vec![self.prefer_ctor_def(hier.canonical(sym))]
+                        };
+                    }
+                }
+            }
+        }
+
+        if matches!(toks.get(i + 1).map(|t| t.kind), Some(TokenKind::LParen | TokenKind::Lt)) {
+            let tok_start = toks[i].start;
+            for &sym in db.lookup(name) {
+                let s = db.symbol(sym);
+                if s.kind == SymbolKind::Function && s.name_offset == tok_start && db.file_path(sym) == path && kind_ok(s.kind) {
+                    if s.flags.contains(SymbolFlags::DEFINITION) {
+                        return vec![sym];
+                    }
+                    let defs = self.linked_functions(sym);
+                    return if defs.is_empty() { vec![sym] } else { defs };
+                }
+            }
+        }
+
+        let scopes = self.scopes_at(fi, offset);
+        if ctor_refs_enabled() && ctor_syntax::is_destructor_call(toks, text, i, ctx) {
+            return self.resolve_dtor_call(toks, path, text, i, &scopes, kind_ok, guessed, resolve_ctors);
+        }
 
         let member = i > 0 && matches!(toks[i - 1].kind, TokenKind::Dot | TokenKind::Arrow);
         let mut qual: Vec<&str> = Vec::new();
@@ -55,19 +154,18 @@ impl Query<'_> {
         }
         let arity = (toks.get(i + 1).is_some_and(|t| t.kind == TokenKind::LParen)).then(|| call_arity(toks, i + 1));
 
-        use super::refs::PROF;
-        use std::sync::atomic::Ordering::Relaxed;
-        let tp = std::time::Instant::now();
-        PROF[7].fetch_add(1, Relaxed);
-        let fi = self.idx.file_index(path);
-        let scopes = self.scopes_at(fi, offset);
         let (in_scope, in_bases) = self.scope_set(&scopes);
-        PROF[8].fetch_add(tp.elapsed().as_nanos() as u64, Relaxed);
 
         let elaborated = i > 0 && matches!(toks[i - 1].keyword, crate::lexer::Keyword::Class | crate::lexer::Keyword::Struct | crate::lexer::Keyword::Union | crate::lexer::Keyword::Enum);
         let name_id = db.names.lookup(name);
         let same_name = || name_id.map_or(&[][..], |n| db.lookup_id(n));
-        let keep = |c: SymbolId| kind_ok(db.symbol(c).kind) && (!elaborated || db.symbol(c).kind.is_type());
+        let strip_ctors = ctor_refs_enabled() && qual.last().copied() != Some(name);
+        let keep = |c: SymbolId| {
+            let k = db.symbol(c).kind;
+            (!strip_ctors || !matches!(k, SymbolKind::Constructor | SymbolKind::Destructor))
+                && kind_ok(k)
+                && (!elaborated || k.is_type() || k == SymbolKind::Macro)
+        };
         let all_named = || -> Vec<SymbolId> {
             let mut v: Vec<SymbolId> = same_name().iter().map(|&c| hier.canonical(c)).filter(|&c| keep(c)).collect();
             v.sort_unstable();
@@ -83,11 +181,8 @@ impl Query<'_> {
         // Template arguments after the name would change which specialization is picked.
         let shareable = any_kind && toks.get(i + 1).is_none_or(|t| t.kind != TokenKind::Lt);
         if member {
-            PROF[11].fetch_add(1, Relaxed);
-            let tp = std::time::Instant::now();
             let recv = toks[i - 1].start;
             let types = self.receiver_types_in(path, text, &toks[..i - 1], recv as usize, &scopes);
-            PROF[10].fetch_add(tp.elapsed().as_nanos() as u64, Relaxed);
             *guessed = types.is_empty();
             if types.is_empty() && shareable && qual.is_empty()
                 && let Some(n) = name_id
@@ -123,23 +218,16 @@ impl Query<'_> {
             }
         }
         if !narrowed && qual.is_empty() {
-            let tp = std::time::Instant::now();
             cands = all_named();
-            PROF[9].fetch_add(tp.elapsed().as_nanos() as u64, Relaxed);
         }
-        PROF[12].fetch_add(cands.len() as u64, Relaxed);
-        let mut lt = std::time::Instant::now();
-        super::refs::lap(14, &mut lt);
-        PROF[24].fetch_add(cands.len() as u64, Relaxed);
         if !qual.is_empty() {
-            PROF[25].fetch_add(1, Relaxed);
         }
 
         // Computed on first use: most lookups never need them.
         let decls = std::cell::OnceCell::new();
         let decls_at = || -> &Decls {
             decls.get_or_init(|| Decls {
-                local: crate::scope_decls::scan(toks, text, i, false),
+                local: self.scope_decls_at(path, toks, text, i, false),
                 included: fi.map(|f| self.idx.included_decls(f)),
             })
         };
@@ -163,16 +251,17 @@ impl Query<'_> {
                         _ => Vec::new(),
                     },
                 };
-                // (length of the namespace prefix before the written qualifier, whether an enclosing scope spells it)
-                let mut hits: Vec<(SymbolId, usize, bool)> = Vec::new();
+                // (length of the namespace prefix before the written qualifier, whether an enclosing scope spells it, whether a `using` brings it in)
+                let mut hits: Vec<(SymbolId, usize, bool, bool)> = Vec::new();
                 for &c in &under {
                     let Some(p) = db.symbol(c).parent else { continue };
                     buf.clear();
                     db.write_qualified_name(p, &mut buf);
                     if buf == want {
-                        hits.push((c, 0, true));
+                        hits.push((c, 0, true, false));
                     } else if !global && let Some(r) = buf.strip_suffix(want).and_then(|r| r.strip_suffix("::")) {
-                        hits.push((c, r.len() + 2, enclosing.iter().any(|e| e == r)));
+                        let in_using = decls_at().names_contain(r.rsplit("::").next().unwrap_or(r));
+                        hits.push((c, r.len() + 2, enclosing.iter().any(|e| e == r), in_using));
                     }
                 }
                 // `X::` written inside `n` means `n::X` (innermost wins); from outside it means the global `X`,
@@ -180,7 +269,10 @@ impl Query<'_> {
                 let valid = hits.iter().filter(|h| h.2).map(|h| h.1).max();
                 match valid {
                     Some(len) => hits.iter().filter(|h| h.2 && h.1 == len).map(|h| h.0).collect(),
-                    None => hits.iter().map(|h| h.0).collect(),
+                    None => {
+                        let used: Vec<SymbolId> = hits.iter().filter(|h| h.3).map(|h| h.0).collect();
+                        if !used.is_empty() { used } else { hits.iter().map(|h| h.0).collect() }
+                    }
                 }
             };
             let mut filtered = by_qualifier(&qual.join("::"));
@@ -224,6 +316,24 @@ impl Query<'_> {
                     }
                     filtered.extend(by_qualifier(&want));
                 }
+                if filtered.is_empty()
+                    && let Some(&last_q) = qual.last()
+                {
+                    // `Derived::member` where `member` is declared in a base class of `Derived`.
+                    let want_rec = qual.join("::");
+                    let mut bases = Vec::new();
+                    for &rec in db.lookup(last_q) {
+                        if db.symbol(rec).kind.is_record() {
+                            let rq = db.qualified_name(rec);
+                            if rq == want_rec || (!global && rq.strip_suffix(&want_rec).is_some_and(|p| p.ends_with("::"))) {
+                                hier.all_bases(rec, &mut bases);
+                            }
+                        }
+                    }
+                    for b in bases {
+                        filtered.extend(by_qualifier(&db.qualified_name(b)));
+                    }
+                }
                 filtered.sort_unstable();
                 filtered.dedup();
             }
@@ -250,10 +360,20 @@ impl Query<'_> {
             }
         }
 
-        super::refs::lap(15, &mut lt);
         drop_forward_declarations(db, &mut cands);
-        super::refs::lap(16, &mut lt);
-        PROF[26].fetch_add(cands.len() as u64, Relaxed);
+        // Names with internal linkage belong to one translation unit: only the querying file and what it includes see them.
+        let mut saw_internal = false;
+        if let Some(f) = fi {
+            let mut reach = None;
+            cands.retain(|&c| {
+                if !self.has_internal_linkage(c) {
+                    return true;
+                }
+                saw_internal = true;
+                let Some(file) = self.location(c).map(|l| l.file) else { return true };
+                file as usize == f || reach.get_or_insert_with(|| self.idx.reachable_files(f)).contains(&file)
+            });
+        }
         if cands.iter().any(|&c| db.symbol(c).flags.contains(crate::symbols::SymbolFlags::SPECIALIZATION)) {
             let args = (toks.get(i + 1).is_some_and(|t| t.kind == TokenKind::Lt))
                 .then(|| types::matching_fwd(toks, i + 1))
@@ -261,9 +381,7 @@ impl Query<'_> {
                 .map(|c| types::split_args(&toks[i + 2..c], text));
             self.choose_specialization(&mut cands, args.as_deref());
         }
-        super::refs::lap(17, &mut lt);
         if !member && qual.is_empty() && !(i > 0 && toks[i - 1].kind == TokenKind::ColonColon) {
-            PROF[27].fetch_add(1, Relaxed);
             cands.retain(|&c| db.symbol(c).kind.is_callable() || self.visible_unqualified(c, &in_scope, &in_bases, || decls_at()));
             // A bare name never reaches a method of a class we are not inside of when something else can be meant.
             let in_class = |c: SymbolId| db.symbol(c).parent.is_some_and(|p| db.symbol(p).kind.is_record());
@@ -283,8 +401,6 @@ impl Query<'_> {
             cands.retain(|&c| !is_ctor(c));
         }
 
-        super::refs::lap(18, &mut lt);
-        PROF[28].fetch_add(cands.len() as u64, Relaxed);
         let mut best: (i32, Vec<SymbolId>) = (i32::MIN, Vec::new());
         for &c in &cands {
             let s = db.symbol(c);
@@ -334,32 +450,170 @@ impl Query<'_> {
             }
         }
 
-        super::refs::lap(19, &mut lt);
         let mut picked = best.1;
-        PROF[29].fetch_add(picked.len() as u64, Relaxed);
-        let same_class = picked.iter().all(|&c| db.symbol(c).parent == db.symbol(picked[0]).parent);
+        let same_class = picked.iter().all(|&c| match (db.symbol(c).parent, db.symbol(picked[0]).parent) {
+            (Some(a), Some(b)) => self.same_scope(a, b),
+            (None, None) => true,
+            _ => false,
+        });
         let mut by_overloads = false;
         if arity.is_some() && picked.len() > 1 && same_class && picked.iter().all(|&c| db.symbol(c).kind.is_callable()) {
             picked = self.best_overloads(path, text, toks, i, picked);
             by_overloads = true;
         }
-        super::refs::lap(20, &mut lt);
         if picked.iter().any(|&c| is_forward_decl_kind(db, c) && db.symbol(c).flags.contains(SymbolFlags::DEFINITION)) {
             picked.retain(|&c| !is_forward_decl_kind(db, c) || db.symbol(c).flags.contains(SymbolFlags::DEFINITION));
         }
         let mut out = Vec::new();
+        let push_uniq = |out: &mut Vec<SymbolId>, id: SymbolId| {
+            if !out.contains(&id) {
+                out.push(id);
+            }
+        };
         for c in picked {
+            let s = db.symbol(c);
             let defs = hier.out_of_line_defs(c);
-            if defs.is_empty() || db.symbol(c).flags.contains(SymbolFlags::DEFINITION) {
-                out.push(c);
+            if s.flags.contains(SymbolFlags::DEFINITION) {
+                push_uniq(&mut out, c);
+            } else if !defs.is_empty() {
+                for &d in defs {
+                    push_uniq(&mut out, d);
+                }
+            } else if s.kind == SymbolKind::Function {
+                let linked = self.linked_functions(c);
+                if linked.is_empty() {
+                    push_uniq(&mut out, c);
+                } else {
+                    for d in linked {
+                        push_uniq(&mut out, d);
+                    }
+                }
             } else {
-                out.extend_from_slice(defs);
+                push_uniq(&mut out, c);
+            }
+        }
+        if resolve_ctors && out.iter().any(|&c| db.symbol(hier.canonical(c)).kind.is_record()) {
+            let owned;
+            let sites = match pre_sites {
+                Some(s) => s,
+                None => {
+                    owned = ctor_syntax::classify_ctor_site(toks, text, i, ctx);
+                    &owned
+                }
+            };
+            if !sites.is_empty() {
+                let mut resolved = Vec::new();
+                for &c in &out {
+                    let rec = hier.canonical(c);
+                    if db.symbol(rec).kind.is_record() {
+                        for site in sites.as_slice() {
+                            for r in self.resolve_ctor_call(path, text, toks, i, rec, site) {
+                                if kind_ok(db.symbol(r).kind) && !resolved.contains(&r) {
+                                    resolved.push(r);
+                                }
+                            }
+                        }
+                    } else if !resolved.contains(&c) {
+                        resolved.push(c);
+                    }
+                }
+                out = resolved;
+                by_overloads = true;
             }
         }
         if let Some(key) = shared_key
             && !by_overloads
+            && !saw_internal
         {
             self.unknown_receiver.lock().unwrap().insert(key, std::sync::Arc::new(out.clone()));
+        }
+        out
+    }
+
+    /// Resolves an explicit destructor call `~T()` (`p->~T()`, `x.~T()`, `p->ns::T::~T()`).
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_dtor_call(
+        &self,
+        toks: &[Token],
+        path: &str,
+        text: &str,
+        i: usize,
+        scopes: &[SymbolId],
+        kind_ok: &dyn Fn(SymbolKind) -> bool,
+        guessed: &mut bool,
+        resolve_ctors: bool,
+    ) -> Vec<SymbolId> {
+        let (db, hier) = (&self.idx.db, &self.idx.hier);
+        let name = toks[i].text(text);
+        let tilde = i - 1;
+        let mut recs: Vec<SymbolId> = Vec::new();
+        let mut raw_types: Vec<SymbolId> = Vec::new();
+
+        if tilde >= 2 && toks[tilde - 1].kind == TokenKind::ColonColon && toks[tilde - 2].kind == TokenKind::Ident {
+            let qual_types = self.resolve_identifier(toks, path, text, tilde - 2, &|k| k.is_type(), guessed, false, false, BracketCtx::Single, None);
+            raw_types.clone_from(&qual_types);
+            recs = self.resolve_records(qual_types);
+        } else {
+            if tilde >= 1 && matches!(toks[tilde - 1].kind, TokenKind::Dot | TokenKind::Arrow) {
+                let recv = self.receiver_types_in(path, text, &toks[..tilde - 1], toks[tilde - 1].start as usize, scopes);
+                for r in recv {
+                    let r_canon = hier.canonical(r);
+                    // Derived injected-class-name hides same-named base (`b::Obj` hides `a::Obj` in `q->~Obj()`).
+                    if db.symbol(r_canon).kind.is_record() && db.name(r_canon) == name {
+                        if !recs.contains(&r_canon) {
+                            recs.push(r_canon);
+                        }
+                        continue;
+                    }
+                    let mut bases = Vec::new();
+                    hier.all_bases(r, &mut bases);
+                    for c in bases {
+                        let canon = hier.canonical(c);
+                        if db.symbol(canon).kind.is_record() && db.name(canon) == name && !recs.contains(&canon) {
+                            recs.push(canon);
+                        }
+                    }
+                }
+            }
+            if recs.is_empty() {
+                let (in_scope, in_bases) = self.scope_set(scopes);
+                let fi = self.idx.file_index(path);
+                let decls = std::cell::OnceCell::new();
+                let decls_at = || -> &Decls {
+                    decls.get_or_init(|| Decls {
+                        local: self.scope_decls_at(path, toks, text, i, false),
+                        included: fi.map(|f| self.idx.included_decls(f)),
+                    })
+                };
+                let mut cands: Vec<SymbolId> = db
+                    .lookup(name)
+                    .iter()
+                    .map(|&c| hier.canonical(c))
+                    .filter(|&c| db.symbol(c).kind.is_type() && self.visible_unqualified(c, &in_scope, &in_bases, decls_at))
+                    .collect();
+                cands.sort_unstable();
+                cands.dedup();
+                drop_forward_declarations(db, &mut cands);
+                raw_types.clone_from(&cands);
+                recs = self.resolve_records(cands);
+            }
+        }
+
+        if !resolve_ctors {
+            // Preserve `TypeAlias` candidates (e.g. `p->~WAlias()`) so renaming/referencing `WAlias` edits all its uses without touching `Widget`.
+            let src_cands = if raw_types.iter().any(|&c| db.symbol(c).kind == SymbolKind::TypeAlias) { &raw_types } else { &recs };
+            return src_cands.iter().copied().filter(|&r| kind_ok(db.symbol(r).kind)).collect();
+        }
+        let mut out = Vec::new();
+        for rec in recs {
+            if let Some(&dtor) = db.children(rec).iter().find(|&&c| db.symbol(c).kind == SymbolKind::Destructor) {
+                let d = self.prefer_ctor_def(hier.canonical(dtor));
+                if kind_ok(db.symbol(d).kind) && !out.contains(&d) {
+                    out.push(d);
+                }
+            } else if kind_ok(db.symbol(rec).kind) && !out.contains(&rec) {
+                out.push(rec);
+            }
         }
         out
     }

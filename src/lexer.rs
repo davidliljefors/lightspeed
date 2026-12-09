@@ -258,6 +258,11 @@ fn keyword(s: &[u8]) -> Keyword {
     }
 }
 
+/// Whether `s` is a non-contextual C++ reserved keyword (cannot be an identifier).
+pub fn is_reserved_keyword(s: &str) -> bool {
+    !matches!(keyword(s.as_bytes()), Keyword::None | Keyword::Override | Keyword::Final)
+}
+
 fn string_prefix(prefix: &[u8], quote: u8) -> bool {
     match prefix {
         b"L" | b"u" | b"U" | b"u8" => true,

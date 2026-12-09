@@ -20,7 +20,6 @@ mod position;
 mod router;
 mod session;
 mod stale;
-mod stream;
 #[cfg(test)]
 mod tests;
 mod transport;
@@ -46,6 +45,8 @@ const PROGRESS_TOKEN: &str = "lightspeed/index";
 pub enum Msg {
     Rpc(Value),
     Fs(PathBuf),
+    /// The file watcher lost events; verify the stored files against the disk.
+    Rescan,
     /// Background build finished: the index and how long it took (ms).
     Indexed(Box<Index>, f64),
     Eof,
@@ -90,6 +91,14 @@ impl TextSource for Overlay<'_> {
             },
         }
     }
+
+    fn text_checked(&self, path: &str) -> Option<Text> {
+        match (self.0.get(&path_key(path)), self.1) {
+            (Some(d), _) => Some(Text::Shared(d.seen().clone())),
+            (None, Some(idx)) => idx.texts.text_checked(path),
+            (None, None) => DiskText.text(path),
+        }
+    }
 }
 
 /// A file as the editor shows it now, plus how to read positions the index gives for it.
@@ -125,6 +134,20 @@ struct ClientCaps {
     progress: bool,
     /// `workspace/semanticTokens/refresh`.
     token_refresh: bool,
+    /// `textDocument.documentSymbol.hierarchicalDocumentSymbolSupport`.
+    hierarchical_document_symbol: bool,
+    /// `textDocument.definition.linkSupport`.
+    definition_link: bool,
+    /// `textDocument.declaration.linkSupport`.
+    declaration_link: bool,
+    /// `textDocument.implementation.linkSupport`.
+    implementation_link: bool,
+    /// `textDocument.typeDefinition.linkSupport`.
+    type_definition_link: bool,
+    /// `textDocument.codeAction.dataSupport` && `"edit"` in `resolveSupport.properties`.
+    code_action_resolve: bool,
+    /// `textDocument.inactiveRegionsCapabilities.inactiveRegions`.
+    inactive_regions: bool,
 }
 
 /// User settings (`initializationOptions` / `didChangeConfiguration`).
@@ -134,8 +157,6 @@ struct Settings {
     /// Find-references lists only occurrences proven to be the symbol (`references.certainOnly`);
     /// otherwise unresolved same-named occurrences are included too. Rename is always certain-only.
     certain_only: bool,
-    /// Send long result lists as `$/progress` batches when the client asks for them (`streaming`).
-    stream: bool,
 }
 
 /// Last full token data sent per open document, for `full/delta`. Behind a mutex
@@ -152,8 +173,157 @@ impl SemanticCache {
     }
 }
 
+const INCLUDE_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+const INCLUDE_CACHE_MAX_DIRS: usize = 512;
+const INCLUDE_CACHE_MAX_ENTRIES: usize = 4096;
+
+/// Short-lived cache of directory listings for `#include` path completion.
+/// Entries are `(name, is_dir)` sorted with subdirectories before files, then by name.
+#[derive(Default)]
+pub(in crate::lsp) struct IncludeDirCache {
+    dirs: std::sync::Mutex<HashMap<u64, (std::time::Instant, Arc<[(String, bool)]>, bool)>>,
+}
+
+impl IncludeDirCache {
+    pub(in crate::lsp) fn list(&self, dir: &str) -> (Arc<[(String, bool)]>, bool) {
+        self.list_with_limits(dir, INCLUDE_CACHE_TTL, INCLUDE_CACHE_MAX_ENTRIES)
+    }
+
+    pub(in crate::lsp) fn list_with_limits(&self, dir: &str, ttl: std::time::Duration, max_entries: usize) -> (Arc<[(String, bool)]>, bool) {
+        let key = path_key(dir);
+        let now = std::time::Instant::now();
+        {
+            let cache = self.dirs.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((at, entries, truncated)) = cache.get(&key)
+                && now.saturating_duration_since(*at) < ttl
+            {
+                return (Arc::clone(entries), *truncated);
+            }
+        }
+        let mut entries = Vec::new();
+        let mut truncated = false;
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            for ent in rd.flatten() {
+                let Ok(name) = ent.file_name().into_string() else { continue };
+                if name.starts_with('.') {
+                    continue;
+                }
+                if entries.len() >= max_entries {
+                    truncated = true;
+                    break;
+                }
+                let is_dir = match ent.file_type() {
+                    Ok(ft) if ft.is_dir() => true,
+                    Ok(ft) if ft.is_symlink() => ent.path().is_dir(),
+                    _ => false,
+                };
+                entries.push((name, is_dir));
+            }
+        }
+        // Folders before files, then alphabetically, so per-request limits do not starve subdirectories.
+        entries.sort_unstable_by(|a, b| (!a.1).cmp(&!b.1).then_with(|| a.0.cmp(&b.0)));
+        let shared: Arc<[(String, bool)]> = entries.into();
+        let mut cache = self.dirs.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.len() >= INCLUDE_CACHE_MAX_DIRS {
+            cache.retain(|_, (at, _, _)| now.saturating_duration_since(*at) < INCLUDE_CACHE_TTL);
+            if cache.len() >= INCLUDE_CACHE_MAX_DIRS {
+                cache.clear();
+            }
+        }
+        cache.insert(key, (now, Arc::clone(&shared), truncated));
+        (shared, truncated)
+    }
+
+    pub(in crate::lsp) fn invalidate_dir_of(&self, path: &str) {
+        let mut cache = self.dirs.lock().unwrap_or_else(|e| e.into_inner());
+        cache.remove(&path_key(path));
+        if let Some((dir, _)) = path.rsplit_once('/') {
+            cache.remove(&path_key(dir));
+        }
+    }
+
+    pub(in crate::lsp) fn clear(&self) {
+        self.dirs.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+}
+
+/// Cancellations seen by the reader thread, so a long request can notice them while it runs.
+/// Requests are served one at a time, so only the active one needs a flag; cancels for requests
+/// that have not started yet wait in `queued` until the request arrives or the cancel is retired.
+#[derive(Default)]
+pub(crate) struct CancelState {
+    active_cancelled: std::sync::atomic::AtomicBool,
+    inner: std::sync::Mutex<CancelInner>,
+}
+
+#[derive(Default)]
+struct CancelInner {
+    active: Option<Value>,
+    queued: Vec<Value>,
+}
+
+impl CancelState {
+    fn lock(&self) -> std::sync::MutexGuard<'_, CancelInner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Reader thread: `$/cancelRequest` for `id`.
+    pub(crate) fn cancel(&self, id: Value) {
+        let mut inner = self.lock();
+        if inner.active.as_ref() == Some(&id) {
+            self.active_cancelled.store(true, std::sync::atomic::Ordering::Release);
+        } else if !inner.queued.contains(&id) {
+            if inner.queued.len() >= 256 {
+                inner.queued.remove(0);
+            }
+            inner.queued.push(id);
+        }
+    }
+
+    /// Whether `id` was cancelled before it started; consumes the cancel.
+    pub(crate) fn take_queued(&self, id: &Value) -> bool {
+        let mut inner = self.lock();
+        let n = inner.queued.len();
+        inner.queued.retain(|x| x != id);
+        inner.queued.len() != n
+    }
+
+    /// Drops a cancel that arrived after its request had already been answered.
+    pub(crate) fn retire(&self, id: &Value) {
+        self.lock().queued.retain(|x| x != id);
+    }
+
+    /// Marks `id` as the request being served until the guard drops.
+    fn enter(self: &Arc<Self>, id: &Value) -> ActiveRequest {
+        let mut inner = self.lock();
+        let n = inner.queued.len();
+        inner.queued.retain(|x| x != id);
+        self.active_cancelled.store(inner.queued.len() != n, std::sync::atomic::Ordering::Release);
+        inner.active = Some(id.clone());
+        ActiveRequest(self.clone())
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.active_cancelled.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+struct ActiveRequest(Arc<CancelState>);
+
+impl Drop for ActiveRequest {
+    fn drop(&mut self) {
+        let mut inner = self.0.lock();
+        inner.active = None;
+        self.0.active_cancelled.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Error text a handler returns when its request was cancelled; answered with `RequestCancelled`.
+const CANCELLED: &str = "request cancelled";
+
 pub struct Server {
     cdb_hint: Option<PathBuf>,
+    cancel: Arc<CancelState>,
     /// A generated `.ninja` file used instead of a compile database; no workspace search.
     ninja: Option<PathBuf>,
     index: Option<Index>,
@@ -173,11 +343,9 @@ pub struct Server {
     caps: ClientCaps,
     settings: Settings,
     refresh_seq: u64,
+    regions_dirty: bool,
     sem: SemanticCache,
-    /// Where streamed batches go the moment they are ready; without one they are queued for handle's output.
-    sink: Option<stream::Sink>,
-    /// The running request's partial-result collector, if it has one.
-    partial: Option<Arc<stream::Partial>>,
+    inc_cache: IncludeDirCache,
     pub exit_code: Option<i32>,
 }
 
@@ -185,6 +353,7 @@ impl Server {
     pub fn new(cdb_hint: Option<PathBuf>) -> Self {
         Self {
             cdb_hint,
+            cancel: Arc::default(),
             ninja: None,
             index: None,
             docs: HashMap::new(),
@@ -198,11 +367,11 @@ impl Server {
             last_progress: ((0, 0), std::time::Instant::now()),
             shutdown: false,
             caps: ClientCaps::default(),
-            settings: Settings { max_signatures: 3, certain_only: false, stream: true },
+            settings: Settings { max_signatures: 3, certain_only: true },
             refresh_seq: 0,
+            regions_dirty: false,
             sem: SemanticCache::default(),
-            sink: None,
-            partial: None,
+            inc_cache: IncludeDirCache::default(),
             exit_code: None,
         }
     }
@@ -217,29 +386,11 @@ impl Server {
         if let Some(b) = v.pointer("/references/certainOnly").and_then(Value::as_bool) {
             self.settings.certain_only = b;
         }
-        if let Some(b) = v.get("streaming").and_then(Value::as_bool) {
-            self.settings.stream = b;
-        }
-    }
-
-    /// Starting value of `references.certainOnly`; client settings still override it.
-    pub fn set_certain_only(&mut self, on: bool) {
-        self.settings.certain_only = on;
-    }
-
-    /// Starting value of `streaming`; client settings still override it.
-    pub fn set_streaming(&mut self, on: bool) {
-        self.settings.stream = on;
     }
 
     /// Index from a generated `.ninja` file instead of a `compile_commands.json`.
     pub fn set_ninja(&mut self, path: Option<PathBuf>) {
         self.ninja = path;
-    }
-
-    /// Sends streamed batches through send as they are ready, from whichever thread produced them.
-    pub fn set_sink(&mut self, send: impl Fn(Value) + Send + Sync + 'static) {
-        self.sink = Some(Arc::new(send));
     }
 
     pub fn index(&self) -> Option<&Index> {
@@ -250,10 +401,16 @@ impl Server {
         Overlay(&self.docs, self.index.as_ref()).text(path)
     }
 
+    /// Whether the request being served has been cancelled.
+    pub(in crate::lsp) fn cancel_check(&self) -> impl Fn() -> bool + Sync + use<> {
+        let state = self.cancel.clone();
+        move || state.is_cancelled()
+    }
+
     /// `path` as the editor shows it now.
     pub(in crate::lsp) fn now(&self, path: &str) -> Option<Now> {
         let Some(d) = self.docs.get(&path_key(path)) else {
-            let cur = DiskText.text(path)?;
+            let cur = self.text_of(path)?;
             return Some(Now { li: LineIndex::new(cur.as_str()), cur, from: None });
         };
         let cur = Text::Shared(d.text.clone());
@@ -279,8 +436,9 @@ impl Server {
         let (cur, old) = (&*d.text, d.seen());
         let off = position_to_offset(cur, &LineIndex::new(cur), line, col);
         let (a, b) = identifier_at(cur, off).unwrap_or((off, off));
-        let (old_a, _) = stale::EditMap::between(old, cur).new_to_old(old, cur, a, b)?;
-        Some((path, Text::Shared(old.clone()), old_a + (off - a)))
+        let (span_a, span_b) = (off.min(a), off.max(b));
+        let (old_a, _) = stale::EditMap::between(old, cur).new_to_old(old, cur, span_a, span_b)?;
+        Some((path, Text::Shared(old.clone()), old_a.saturating_add(off - span_a)))
     }
 
     /// Whether `method` can be answered without first indexing the buffer's pending edit.
@@ -297,7 +455,23 @@ impl Server {
             return false;
         }
         let Some(path) = params["textDocument"]["uri"].as_str().and_then(uri_to_path) else { return false };
-        let Some(d) = self.docs.get(&path_key(&path)).filter(|d| d.dirty) else { return true };
+        let req_key = path_key(&path);
+        // Another open buffer's pending edit must be indexed first, unless it only touches comments
+        // (the answer is then mapped through it, see `now`); hover shows doc comments, so it never waits.
+        let hover = method == "textDocument/hover";
+        if !self.fs_dirty.is_empty()
+            || self.docs.iter().any(|(&k, d)| {
+                d.dirty && k != req_key && (hover || !(d.ahead() && stale::EditMap::between(d.seen(), &d.text).comment_only(d.seen(), &d.text)))
+            })
+        {
+            return false;
+        }
+        if let Some(idx) = self.index.as_ref()
+            && (idx.has_queued_stale() || idx.file_index(&path).is_some_and(|i| idx.files[i].stale))
+        {
+            return false;
+        }
+        let Some(d) = self.docs.get(&req_key).filter(|d| d.dirty) else { return true };
         let (Some(line), Some(col)) = (params["position"]["line"].as_u64(), params["position"]["character"].as_u64()) else { return false };
         if !d.ahead() {
             return false;
@@ -306,6 +480,7 @@ impl Server {
         let off = position_to_offset(cur, &LineIndex::new(cur), line as u32, col as u32);
         let em = stale::EditMap::between(old, cur);
         let (a, b) = identifier_at(cur, off).unwrap_or((off, off));
-        em.new_to_old(old, cur, a, b).is_some() && !em.touches_line(cur, off)
+        let (span_a, span_b) = (off.min(a), off.max(b));
+        em.new_to_old(old, cur, span_a, span_b).is_some() && !em.touches_line(cur, off)
     }
 }

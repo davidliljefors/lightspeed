@@ -1,13 +1,11 @@
 # ***lightspeed*** ⚡
 
-A speed-first C++ indexer and lightweight language server. Definitions, references, rename, hover, completion, call/type hierarchy, semantic tokens and document links, driven by `compile_commands.json`.
+A speed-first C++ indexer and lightweight language server. Definitions, references, rename, hover, completion, call/type hierarchy, document highlight, switch header/source (`textDocument/switchSourceHeader`), code actions (implement in source, override pure virtuals, move definition between class and source, add include), semantic tokens and document links, driven by `compile_commands.json`.
 
 ```
 cargo build --release
 target\release\lightspeed lsp --cdb path\to\compile_commands.json   # speaks LSP on stdio.
 target\release\lightspeed lsp --ninja path\to\build.ninja  # tries it best to parse ninja directly
-
-# add --fuzzy-refs to include uncertain references (deep templates etc)
 ```
 
 ## Performance

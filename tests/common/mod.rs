@@ -99,12 +99,16 @@ impl Ws {
     }
 
     pub fn index(&self, tus: &[&str]) -> Index {
+        self.index_with(tus, IndexConfig::default())
+    }
+
+    pub fn index_with(&self, tus: &[&str], cfg: IndexConfig) -> Index {
         let entries: Vec<String> = tus
             .iter()
             .map(|f| format!(r#"{{"directory":"{}","file":"{f}","arguments":["clang++","-c","{f}","-I","{}"]}}"#, self.root, self.root))
             .collect();
         let cdb = CompileDb::from_json(&format!("[{}]", entries.join(","))).unwrap();
-        Index::build(cdb, IndexConfig::default())
+        Index::build(cdb, cfg)
     }
 }
 

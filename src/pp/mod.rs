@@ -34,12 +34,12 @@ mod expr;
 pub(crate) mod macros;
 pub mod vfs;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use hashbrown::HashMap;
 use rustc_hash::{FxBuildHasher, FxHashSet};
 
-use crate::workspace::compile_commands::{FlagSet, IncludeDir};
+use crate::workspace::compile_commands::{FlagSet, ForceInclude, IncludeDir, is_absolute_path};
 use crate::base::hash::FieldHasher;
 use crate::lexer::{Keyword, Token, TokenKind, lex_into};
 use expand::{Ctx, ExpTok, F_ARENA, F_BOL, F_MACRO, F_SPACE, Texts};
@@ -444,6 +444,15 @@ impl SharedHeaders {
         self.prologues.get_or_init(key, || Arc::new(build())).0
     }
 
+    /// Drops the force-include prologues; returns `(flag sets, bytes)` freed. Workers that still hold one
+    /// keep it alive, and a later flag set switch just recomputes it.
+    pub fn clear_prologues(&self) -> (usize, usize) {
+        let all = self.prologues.ready();
+        let bytes = all.iter().map(|(_, p)| p.heap_bytes()).sum();
+        self.prologues.retain(|_| false);
+        (all.len(), bytes)
+    }
+
     /// `(entries, text bytes, token bytes)` currently cached.
     pub fn stats(&self) -> (usize, usize, usize) {
         let mut s = (0, 0, 0);
@@ -473,8 +482,33 @@ impl SharedHeaders {
 
     /// Forgets one file (it changed on disk).
     pub fn invalidate(&self, key: u64) {
-        self.prologues.retain(|p| !p.deps.contains(&key));
+        self.prologues.retain(|p| p.deps.binary_search(&key).is_err());
         self.headers.remove(key);
+    }
+
+    /// Drops shared prologues whose dependency list contains `key` (e.g. a
+    /// `name_key` recorded for a previously missing file).
+    pub fn invalidate_prologues(&self, key: u64) {
+        self.prologues.retain(|p| p.deps.binary_search(&key).is_err());
+    }
+
+    /// Pre-populates the cached directive stream of `path` from `src` if not already present.
+    pub fn warm_header(&self, path: &str, src: &str) {
+        let key = path_key(path);
+        let _ = self.headers.get_or_init(key, || {
+            let mut toks = Vec::new();
+            lex_into(src, &mut toks);
+            let guard = directives::detect_guard(src, &toks).map(str::to_owned);
+            let mut e = HeaderEntry {
+                text: String::new(),
+                toks: Vec::new(),
+                guard,
+                path: path.to_owned(),
+                hash: crate::base::hash::hash_bytes(src.as_bytes()),
+            };
+            directives::compact_directives(src, &toks, &mut e.text, &mut e.toks);
+            Some(Arc::new(e))
+        });
     }
 }
 
@@ -525,12 +559,28 @@ struct Snapshot {
     stats: PpStats,
 }
 
+fn log_unresolved_force_include(name: &str, base: &str) {
+    static LOGGED: OnceLock<Mutex<FxHashSet<(String, String)>>> = OnceLock::new();
+    let mut set = LOGGED.get_or_init(|| Mutex::new(FxHashSet::default())).lock().unwrap();
+    if set.insert((name.to_owned(), base.to_owned())) {
+        if base.is_empty() {
+            crate::log!("lightspeed: unresolved force-include: {name}");
+        } else {
+            crate::log!("lightspeed: unresolved force-include: {name} (base: {base})");
+        }
+    }
+}
+
 /// What a flag set's force-includes leave behind: the macro table every TU
 /// starts from, plus the records and state replayed at the start of each TU.
 /// Computed once per flag set and shared by all workers.
 struct Prologue {
     base: MacroTable,
     once: FxHashSet<u64>,
+    /// Files actually entered while running the force-includes; when one of
+    /// them is later preprocessed as the main file, its own include guard must
+    /// be undefined so its body is not skipped.
+    entered: FxHashSet<u64>,
     counter: u32,
     deps: Vec<u64>,
     includes: Vec<IncludeRecord>,
@@ -541,11 +591,26 @@ struct Prologue {
     stats: PpStats,
 }
 
+impl Prologue {
+    fn heap_bytes(&self) -> usize {
+        self.base.heap_bytes()
+            + self.once.capacity() * 8
+            + self.entered.capacity() * 8
+            + self.deps.capacity() * 8
+            + self.includes.capacity() * std::mem::size_of::<IncludeRecord>()
+            + self.defines.capacity() * std::mem::size_of::<DefineRecord>()
+            + self.skipped.capacity() * 8
+            + self.diagnostics.capacity() * std::mem::size_of::<PpDiag>()
+            + self.pool.capacity()
+    }
+}
+
 impl Default for Prologue {
     fn default() -> Self {
         Self {
             base: MacroTable::new(),
             once: FxHashSet::default(),
+            entered: FxHashSet::default(),
             counter: 0,
             deps: Vec::new(),
             includes: Vec::new(),
@@ -574,7 +639,8 @@ pub struct Preprocessor<'fs, P: FileProvider> {
     prologue_stale: bool,
     base_key: Option<u64>,
     pub(super) dirs: Vec<IncludeDir>,
-    force_includes: Vec<String>,
+    force_includes: Vec<ForceInclude>,
+    prologue_entered: Option<FxHashSet<u64>>,
 
     /// Working macro table for the current TU.
     pub(super) t: MacroTable,
@@ -643,6 +709,7 @@ impl<'fs, P: FileProvider> Preprocessor<'fs, P> {
             base_key: None,
             dirs: Vec::new(),
             force_includes: Vec::new(),
+            prologue_entered: None,
             t: MacroTable::new(),
             ctx: Vec::new(),
             vec_pool: Vec::new(),
@@ -803,6 +870,12 @@ impl<'fs, P: FileProvider> Preprocessor<'fs, P> {
             let p = &*self.prologue;
             self.deps.extend_from_slice(&p.deps);
             self.once.clone_from(&p.once);
+            if p.entered.contains(&key) {
+                self.once.remove(&key);
+                if let Some(guard) = directives::main_file_guard(src, &toks) {
+                    self.t.undef(guard);
+                }
+            }
             self.counter = p.counter;
             out.includes.extend_from_slice(&p.includes);
             out.defines.extend_from_slice(&p.defines);
@@ -876,19 +949,31 @@ impl<'fs, P: FileProvider> Preprocessor<'fs, P> {
         }
         let mut out = PpOutput::default();
         self.reset_tu_state();
-        self.set_file(0, "<command-line>", 0, NONE);
         self.deps.clear();
+        self.prologue_entered = Some(FxHashSet::default());
         for k in 0..self.force_includes.len() {
-            self.path_buf.clear();
-            self.path_buf.push_str(&self.force_includes[k]);
-            normalize_path(&mut self.path_buf);
-            let key = path_key(&self.path_buf);
-            self.deps.push(key);
-            if self.fs.exists_keyed(&self.path_buf, key) {
-                self.enter_file(key, NONE, &mut out);
+            let name = self.force_includes[k].name.clone();
+            let base = self.force_includes[k].base.clone();
+            self.file_depth = 0;
+            let quote = is_absolute_path(&base);
+            if quote {
+                let mut virt = base.clone();
+                if !virt.ends_with('/') {
+                    virt.push('/');
+                }
+                virt.push_str("<command-line>");
+                self.set_file(0, &virt, 0, NONE);
+            } else {
+                self.set_file(0, "<command-line>", 0, NONE);
+            }
+            if let Some(r) = self.resolve(&name, quote, false) {
+                self.enter_file(r.key, r.dir_idx, &mut out);
+            } else {
+                log_unresolved_force_include(&name, &base);
             }
         }
         self.file_depth = 0;
+        p.entered = self.prologue_entered.take().unwrap_or_default();
         for c in &self.cond {
             out.diagnostics.push(PpDiag { loc: c.loc, kind: DiagKind::UnterminatedIf });
         }
@@ -1105,10 +1190,19 @@ impl<'fs, P: FileProvider> Preprocessor<'fs, P> {
                     });
                     self.guards.insert(key, g);
                 }
+                if let Some(name) = e.guard.as_deref()
+                    && self.t.lookup(name).is_some()
+                {
+                    out.stats.skipped_guard += 1;
+                    return;
+                }
                 e
             }
         };
         out.stats.headers_entered += 1;
+        if let Some(entered) = self.prologue_entered.as_mut() {
+            entered.insert(key);
+        }
         let path = std::mem::take(&mut self.path_buf);
         self.set_file(depth, &path, key, dir_idx);
         self.path_buf = path;
@@ -1132,6 +1226,12 @@ impl<'fs, P: FileProvider> Preprocessor<'fs, P> {
     /// depended on a file of that name being absent.
     pub fn invalidate_path(&mut self, path: &str) {
         let name = vfs::name_key(path);
+        if self.prologue.deps.binary_search(&name).is_ok() {
+            self.prologue_stale = true;
+        }
+        if let Some(s) = &self.shared {
+            s.invalidate_prologues(name);
+        }
         self.snapshots.retain(|_, s| !s.deps.contains(&name));
         self.invalidate_file(path_key(path));
     }
@@ -1140,6 +1240,14 @@ impl<'fs, P: FileProvider> Preprocessor<'fs, P> {
     /// on disk). Resolutions are dropped wholesale because a created or
     /// deleted file can change any include search.
     pub fn invalidate_file(&mut self, key: u64) {
+        self.invalidate_content(key);
+        self.clear_resolve_cache();
+    }
+
+    /// Forgets cached directives and snapshots that depended on the contents of
+    /// `key`, keeping `#include` path resolutions intact (an existing file's
+    /// bytes changing cannot alter where `#include` paths resolve).
+    pub fn invalidate_content(&mut self, key: u64) {
         if let Some(e) = self.header_cache.remove(&key) {
             self.header_cache_bytes -= e.size();
         }
@@ -1147,11 +1255,10 @@ impl<'fs, P: FileProvider> Preprocessor<'fs, P> {
             s.invalidate(key);
         }
         self.guards.remove(&key);
-        if self.prologue.deps.contains(&key) {
+        if self.prologue.deps.binary_search(&key).is_ok() {
             self.prologue_stale = true;
         }
         self.snapshots.retain(|&k, s| k == key || !s.deps.contains(&key));
-        self.clear_resolve_cache();
     }
 
     /// Drops all cached header and resolution state.
@@ -1185,7 +1292,7 @@ impl<'fs, P: FileProvider> Preprocessor<'fs, P> {
             0
         };
         let includer = self.files[d].path.as_str();
-        let includer_dir = if quote && !next { includer.rfind('/').map_or("", |s| &includer[..s]) } else { "" };
+        let includer_dir = if quote && !next { includer.rfind('/').map_or("", |s| if s == 0 { "/" } else { &includer[..s] }) } else { "" };
         let mut h = FieldHasher::new();
         h.u64(self.base_key.unwrap_or(0)).str(includer_dir).str(name).u64(quote as u64 | (start as u64) << 1);
         let ck = h.finish();
@@ -1218,7 +1325,9 @@ impl<'fs, P: FileProvider> Preprocessor<'fs, P> {
                 self.path_buf.clear();
                 if !includer_dir.is_empty() {
                     self.path_buf.push_str(includer_dir);
-                    self.path_buf.push('/');
+                    if !includer_dir.ends_with('/') {
+                        self.path_buf.push('/');
+                    }
                 }
                 self.path_buf.push_str(name);
                 normalize_path(&mut self.path_buf);

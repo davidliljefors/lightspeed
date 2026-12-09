@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 hashbrown = "0.17.1"
+libmimalloc-sys = { version = "0.1.49", features = ["extended"] }
 lz4_flex = "0.11"
 memchr = "2.8.3"
 memmap2 = "0.9.12"

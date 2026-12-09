@@ -135,7 +135,6 @@ pub(super) fn index_cmd(threads: usize, args: &[String]) -> i32 {
 
 pub(super) fn refs_cmd(threads: usize, args: &[String]) -> i32 {
     use lightspeed::query::Query;
-    use std::sync::atomic::Ordering::Relaxed;
     let [cdb_path, file, line, col] = args else {
         eprintln!("usage: lightspeed refs <compile_commands.json> <file> <line> <col>   (1-based)");
         return 2;
@@ -176,29 +175,10 @@ pub(super) fn refs_cmd(threads: usize, args: &[String]) -> i32 {
         return 0;
     }
     for run in 0..2 {
-        for p in lightspeed::query::refs::PROF.iter() {
-            p.store(0, Relaxed);
-        }
         let t = Instant::now();
         let r = pool.install(|| q.symbol_refs(&path, &text, off));
-        let wall = t.elapsed().as_secs_f64() * 1e3;
-        let p = |i: usize| lightspeed::query::refs::PROF[i].load(Relaxed);
         let (c, u) = r.map_or((0, 0), |r| (r.certain.len(), r.uncertain.len()));
-        println!(
-            "run {run}: wall {wall:.0} ms | certain {c} uncertain {u} | candidates {} read {} files w/ name {} | {:.0} MB | thread-time: read {:.0} ms, lex {:.0} ms, resolve {:.0} ms",
-            p(6), p(4), p(5), p(3) as f64 / 1e6, p(0) as f64 / 1e6, p(1) as f64 / 1e6, p(2) as f64 / 1e6
-        );
-        println!(
-            "   definition_in calls {} (member {}), avg cands {:.0} | thread-time: local_in {:.0} ms, scopes {:.0} ms, lookup {:.0} ms, receiver {:.0} ms",
-            p(7), p(11), p(12) as f64 / p(7).max(1) as f64, p(13) as f64 / 1e6, p(8) as f64 / 1e6, p(9) as f64 / 1e6, p(10) as f64 / 1e6
-        );
-        let ms = |i: usize| p(i) as f64 / 1e6;
-        let n = p(7).max(1) as f64;
-        println!(
-            "   stages ms: sort/dedup {:.0}, qualifier {:.0}, drop_fwd {:.0}, spec {:.0}, unqual {:.0}, score {:.0}, overloads {:.0} | avg cands after: dedup {:.0}, drop_fwd {:.0}, pre-score {:.0}, picked {:.1} | qualified calls {}, unqualified {}",
-            ms(14), ms(15), ms(16), ms(17), ms(18), ms(19), ms(20),
-            p(24) as f64 / n, p(26) as f64 / n, p(28) as f64 / n, p(29) as f64 / n, p(25), p(27)
-        );
+        println!("run {run}: wall {:.0} ms | certain {c} uncertain {u}", t.elapsed().as_secs_f64() * 1e3);
     }
     0
 }

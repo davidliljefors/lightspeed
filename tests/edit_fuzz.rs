@@ -321,6 +321,16 @@ fn storm_with(name: &str, mut idx: Index, iters: u64, seed: u64, every: u64) {
     assert!(dirty_skips <= checked, "{name}: too many full rebuilds ({dirty_skips} vs {checked} patched)");
 }
 
+/// A real project: set LIGHTSPEED_REAL_CDB to a (subset) compile_commands.json. Edits are applied
+/// as buffers, so nothing on disk is modified.
+#[test]
+#[ignore = "heavy: set LIGHTSPEED_REAL_CDB, cargo test --release --test edit_fuzz -- --ignored"]
+fn edit_storm_real_project() {
+    let Some(p) = std::env::var_os("LIGHTSPEED_REAL_CDB") else { return };
+    let idx = Index::build(CompileDb::load(Path::new(&p)).expect("readable cdb"), IndexConfig::default());
+    storm("real project", idx);
+}
+
 #[test]
 #[ignore = "heavy: cargo test --release --test edit_fuzz -- --ignored"]
 fn edit_storm_eastl() {

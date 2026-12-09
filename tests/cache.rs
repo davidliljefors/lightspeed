@@ -178,6 +178,19 @@ fn new_header_shadowing_an_earlier_include_dir_invalidates_includers() {
 }
 
 #[test]
+fn a_missing_nested_include_directory_appearing_invalidates_includers() {
+    let ws = Ws::new(&[("inc/keep.h", "struct Keep {};\n"), ("x.cpp", "#include \"deep/er/dep.h\"\nstruct X {};\n"), ("z.cpp", "struct Z {};\n")]);
+    let tus = &["x.cpp", "z.cpp"];
+    drop(ws.launch(tus, &flags()));
+    ws.write("inc/deep/er/dep.h", "struct Deep {};\n");
+    let warm = ws.launch(tus, &flags());
+    assert_eq!(cs(&warm).dirty, 1, "only x.cpp probed the missing directory");
+    let sig = signature(&warm);
+    assert!(sig.iter().any(|l| l.contains("Deep")));
+    assert_eq!(sig, signature(&ws.launch_with(tus, &flags(), false)));
+}
+
+#[test]
 fn creating_a_missing_include_and_deleting_it_again() {
     let ws = Ws::new(&[
         ("x.cpp", "#include \"opt.h\"\n#if __has_include(\"opt2.h\")\nstruct HasOpt2 {};\n#endif\nstruct X {};\n"),
@@ -355,6 +368,22 @@ fn successive_partial_invalidations_stay_consistent() {
         let next = ws.launch(TUS, &flags());
         assert_eq!(cs(&next).hits, 5, "round {round}: cache rewritten with fresh and reused records");
     }
+}
+
+#[test]
+fn drop_index_waits_for_background_cache_save() {
+    let files: Vec<(String, String)> = (0..8).map(|t| (format!("t{t}.cpp"), (0..20000).map(|f| format!("int f{t}_{f}(int a) {{ return a + {f}; }}\n")).collect())).collect();
+    let refs: Vec<(&str, &str)> = files.iter().map(|(n, t)| (n.as_str(), t.as_str())).collect();
+    let ws = Ws::new(&refs);
+    clear_dir_cache();
+    let entries: Vec<String> = files.iter().map(|(t, _)| format!(r#"{{"directory":"{}","file":"{t}","arguments":["clang++","-c","{t}"]}}"#, ws.root)).collect();
+    let cdb = CompileDb::from_json(&format!("[{}]", entries.join(","))).unwrap();
+    let mut cache = CacheConfig::at(ws.cache.path());
+    cache.background_save = true;
+    drop(Index::build(cdb, IndexConfig { cache: Some(cache), ..IndexConfig::default() }));
+    assert!(ws.cache_file().exists(), "the cache must be complete once the index is dropped");
+    let tmps: Vec<_> = std::fs::read_dir(ws.cache.path()).unwrap().flatten().filter(|e| e.path().extension().is_some_and(|x| x == "tmp")).collect();
+    assert!(tmps.is_empty(), "{tmps:?}");
 }
 
 #[test]

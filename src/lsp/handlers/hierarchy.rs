@@ -32,14 +32,15 @@ impl Server {
             });
             let Some((t, li, uri)) = entry else { continue };
             let sym = idx.db.symbol(s);
-            let range = Self::range_json(t.as_str(), li, (loc.start, loc.end));
+            let sel = (loc.start, loc.end);
+            let ext = (sym.extent_start.min(sel.0), sym.extent_end.max(sel.1));
             out.push(json!({
                 "name": idx.db.name(s),
                 "kind": lsp_symbol_kind(sym.kind),
                 "detail": idx.db.qualified_name(s),
                 "uri": uri,
-                "range": range,
-                "selectionRange": range,
+                "range": Self::range_json(t.as_str(), li, ext),
+                "selectionRange": Self::range_json(t.as_str(), li, sel),
                 "data": {"id": s.index()},
             }));
         }

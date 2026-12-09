@@ -128,6 +128,27 @@ impl Query<'_> {
         }
     }
 
+    /// Fast boolean check for whether `toks[hit]` in file `fi` is a template parameter.
+    pub(super) fn is_template_param_in(&self, toks: &[Token], fi: usize, text: &str, hit: usize) -> bool {
+        let name = toks[hit].text(text);
+        let offset = toks[hit].start;
+        if hit > 0 && matches!(toks[hit - 1].kind, K::Dot | K::Arrow | K::ColonColon) {
+            return false;
+        }
+        let db = &self.idx.db;
+        for id in self.idx.file_symbols(fi) {
+            let s = db.symbol(id);
+            if !s.flags.contains(SymbolFlags::TEMPLATE) || s.extent_start.saturating_sub(4000) > offset || offset > s.extent_end {
+                continue;
+            }
+            let Some(h) = template_header(text, s.extent_start as usize) else { continue };
+            if offset >= h.open && h.params.iter().any(|p| p.name == name) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// The template parameter the identifier `toks[hit]` refers to, with all
     /// its occurrences: the innermost enclosing template that declares the name.
     pub(super) fn template_param_in(&self, toks: &[Token], path: &str, text: &str, hit: usize) -> Option<Local> {

@@ -5,17 +5,21 @@ use serde_json::{Value, json};
 use crate::lsp::{Overlay, Server};
 use crate::lsp::position::path_to_uri;
 use crate::query::{Query, identifier_at};
-use crate::base::source::LineIndex;
 
 impl Server {
     /// Parameter/local at the request position: its occurrences as ranges in the same document.
-    pub(in crate::lsp) fn local_ranges(&self, params: &Value) -> Option<(Value, Vec<Value>, String)> {
+    pub(in crate::lsp) fn local_ranges(&self, params: &Value, include_decl: bool) -> Option<(Value, Vec<Value>, String)> {
         let (path, text, off) = self.cursor(params)?;
         let idx = self.index.as_ref()?;
         let overlay = Overlay(&self.docs, self.index.as_ref());
         let l = Query::new(idx, &overlay).local_at(&path, text.as_str(), off)?;
         let now = self.now(&path)?;
-        let uses = l.uses.iter().filter_map(|&(a, b)| now.range(a, b)).collect();
+        let uses = l
+            .uses
+            .iter()
+            .filter(|&&u| include_decl || u != l.decl)
+            .filter_map(|&(a, b)| now.range(a, b))
+            .collect();
         Some((now.range(l.hovered.0, l.hovered.1)?, uses, l.name))
     }
 
@@ -26,19 +30,19 @@ impl Server {
     }
 
     pub(in crate::lsp) fn prepare_rename(&self, params: &Value) -> Option<Value> {
-        if let Some((range, _, name)) = self.local_ranges(params) {
+        if let Some((range, _, name)) = self.local_ranges(params, true) {
             return Some(json!({"range": range, "placeholder": name}));
         }
         let (path, text, off) = self.cursor(params)?;
         let idx = self.index.as_ref()?;
         let overlay = Overlay(&self.docs, self.index.as_ref());
         let q = Query::new(idx, &overlay);
-        let seeds = q.definition(&path, text.as_str(), off);
-        if seeds.is_empty() || seeds.iter().any(|&s| !self.inside_root(idx.db.files.path(idx.db.symbol(s).file))) {
+        let targets = q.rename_targets(&path, text.as_str(), off)?;
+        if targets.iter().any(|&s| !self.inside_root(idx.db.files.path(idx.db.symbol(s).file))) {
             return None;
         }
         let (a, b) = identifier_at(text.as_str(), off)?;
-        let range = Self::range_json(text.as_str(), &LineIndex::new(text.as_str()), (a, b));
+        let range = self.now(&path)?.range(a, b)?;
         Some(json!({"range": range, "placeholder": &text.as_str()[a as usize..b as usize]}))
     }
 
@@ -50,14 +54,22 @@ impl Server {
         if !valid {
             return Err(format!("`{new_name}` is not a valid identifier"));
         }
-        if let Some((_, uses, _)) = self.local_ranges(params) {
+        if crate::lexer::is_reserved_keyword(new_name) {
+            return Err(format!("`{new_name}` is a reserved C++ keyword"));
+        }
+        if let Some((_, uses, _)) = self.local_ranges(params, true) {
             let edits: Vec<Value> = uses.into_iter().map(|r| json!({"range": r, "newText": new_name})).collect();
             return Ok((json!({"changes": {uri: edits}}), None));
         }
         let (path, text, off) = self.cursor(params).ok_or("cannot read document")?;
         let idx = self.index.as_ref().ok_or("not initialized")?;
         let overlay = Overlay(&self.docs, self.index.as_ref());
-        let refs = Query::new(idx, &overlay).symbol_refs(&path, text.as_str(), off).ok_or("cannot resolve a symbol here")?;
+        let cancel = self.cancel_check();
+        let refs = Query::new(idx, &overlay).with_cancel(&cancel).rename_refs(&path, text.as_str(), off);
+        if cancel() {
+            return Err(super::super::CANCELLED.into());
+        }
+        let refs = refs.ok_or("cannot resolve a symbol here")?;
         if let Some(&t) = refs.targets.iter().find(|&&t| !self.inside_root(idx.db.files.path(idx.db.symbol(t).file))) {
             return Err(format!("`{}` is declared outside the workspace ({}); not renaming", refs.name, idx.db.files.path(idx.db.symbol(t).file)));
         }
@@ -68,14 +80,15 @@ impl Server {
             let j = i + refs.certain[i..].iter().take_while(|l| l.file == file).count();
             let fpath = &idx.files[file as usize].path;
             if self.inside_root(fpath)
-                && let Some(t) = self.text_of(fpath)
+                && let Some(now) = self.now(fpath)
             {
-                let li = LineIndex::new(t.as_str());
                 let edits: Vec<Value> = refs.certain[i..j]
                     .iter()
-                    .map(|l| json!({"range": Self::range_json(t.as_str(), &li, (l.start, l.end)), "newText": new_name}))
+                    .filter_map(|l| now.range(l.start, l.end).map(|range| json!({"range": range, "newText": new_name})))
                     .collect();
-                changes.insert(path_to_uri(fpath), Value::Array(edits));
+                if !edits.is_empty() {
+                    changes.insert(path_to_uri(fpath), Value::Array(edits));
+                }
             }
             i = j;
         }

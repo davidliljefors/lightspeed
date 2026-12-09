@@ -9,6 +9,15 @@ impl Query<'_> {
     /// Completion candidates for the cursor at `offset`. Returns symbols and
     /// whether the list was truncated.
     pub fn completions(&self, path: &str, text: &str, offset: u32, limit: usize) -> (Vec<SymbolId>, bool) {
+        let (ranked, truncated) = self.completions_ranked(path, text, offset, limit);
+        (ranked.into_iter().map(|(id, _)| id).collect(), truncated)
+    }
+
+    /// Ranked completion candidates `(symbol, tier)` for the cursor at `offset`,
+    /// where `1` = direct members / innermost scope, `2` = inherited bases /
+    /// outer scopes, and `3` = global & namespace symbols / unknown-receiver fallback.
+    /// Returns whether the list is incomplete (including empty unqualified prefix).
+    pub fn completions_ranked(&self, path: &str, text: &str, offset: u32, limit: usize) -> (Vec<(SymbolId, u8)>, bool) {
         let b = text.as_bytes();
         let off = (offset as usize).min(b.len());
         let mut ps = off;
@@ -22,23 +31,26 @@ impl Query<'_> {
         }
         let fi = self.idx.file_index(path);
         let scopes = self.scopes_at(fi, offset);
-        let mut out: Vec<SymbolId> = Vec::new();
+        let mut out: Vec<(SymbolId, u8)> = Vec::new();
         let mut truncated = false;
         let db = &self.idx.db;
-        let push_members = |out: &mut Vec<SymbolId>, owner: SymbolId, truncated: &mut bool| {
-            let mut chain = vec![owner];
-            if db.symbol(owner).kind.is_record() {
-                self.idx.hier.all_bases(owner, &mut chain);
-            }
-            for o in chain {
-                for &m in db.children(o) {
-                    if db.name(m).starts_with(prefix) {
-                        if out.len() >= limit {
-                            *truncated = true;
-                            return;
-                        }
-                        out.push(m);
+        let push_children = |out: &mut Vec<(SymbolId, u8)>, owner: SymbolId, tier: u8, truncated: &mut bool| {
+            for &m in db.children(owner) {
+                if db.name(m).starts_with(prefix) {
+                    if out.len() >= limit {
+                        *truncated = true;
+                        return;
                     }
+                    out.push((m, tier));
+                }
+            }
+        };
+        let push_bases = |out: &mut Vec<(SymbolId, u8)>, owner: SymbolId, tier: u8, truncated: &mut bool| {
+            if db.symbol(owner).kind.is_record() {
+                let mut bases = Vec::new();
+                self.idx.hier.all_bases(owner, &mut bases);
+                for base in bases {
+                    push_children(out, base, tier, truncated);
                 }
             }
         };
@@ -68,6 +80,7 @@ impl Query<'_> {
             if let Some(&last) = qual.last() {
                 let want = qual.join("::");
                 let mut buf = String::new();
+                let mut matched = Vec::new();
                 for &c in db.lookup(last) {
                     let c = self.idx.hier.canonical(c);
                     if !db.symbol(c).kind.is_scope() {
@@ -76,8 +89,14 @@ impl Query<'_> {
                     buf.clear();
                     db.write_qualified_name(c, &mut buf);
                     if buf == want || buf.strip_suffix(want.as_str()).is_some_and(|r| r.ends_with("::")) {
-                        push_members(&mut out, c, &mut truncated);
+                        matched.push(c);
                     }
+                }
+                for &c in &matched {
+                    push_children(&mut out, c, 1, &mut truncated);
+                }
+                for &c in &matched {
+                    push_bases(&mut out, c, 2, &mut truncated);
                 }
             }
         } else if k >= 1 && (b[k - 1] == b'.' || (k >= 2 && &b[k - 2..k] == b"->")) {
@@ -85,7 +104,7 @@ impl Query<'_> {
             let types = self.receiver_types(path, text, recv_end as u32, &scopes);
             if types.is_empty() {
                 // Unknown receiver: members of any class with a matching name.
-                for (n, s) in db.names.iter() {
+                'unknown: for (n, s) in db.names.iter() {
                     if !s.starts_with(prefix) {
                         continue;
                     }
@@ -93,44 +112,57 @@ impl Query<'_> {
                         if db.symbol(m).parent.is_some_and(|p| db.symbol(p).kind.is_record()) {
                             if out.len() >= limit {
                                 truncated = true;
-                                break;
+                                break 'unknown;
                             }
-                            out.push(m);
+                            out.push((m, 3));
                         }
-                    }
-                    if truncated {
-                        break;
                     }
                 }
             } else {
-                for t in types {
-                    push_members(&mut out, t, &mut truncated);
+                for &t in &types {
+                    push_children(&mut out, t, 1, &mut truncated);
+                }
+                for &t in &types {
+                    push_bases(&mut out, t, 2, &mut truncated);
                 }
             }
         } else {
-            let (in_scope, in_bases) = self.scope_set(&scopes);
-            for s in in_scope.into_iter().chain(in_bases) {
-                push_members(&mut out, s, &mut truncated);
+            if let Some((&inner, outer)) = scopes.split_first() {
+                push_children(&mut out, inner, 1, &mut truncated);
+                push_bases(&mut out, inner, 2, &mut truncated);
+                for &s in outer {
+                    push_children(&mut out, s, 2, &mut truncated);
+                    push_bases(&mut out, s, 2, &mut truncated);
+                }
             }
-            if !prefix.is_empty() {
+            if prefix.is_empty() {
+                truncated = true;
+            } else {
                 'outer: for (n, s) in db.names.iter() {
                     if !s.starts_with(prefix) {
                         continue;
                     }
                     for &m in db.lookup_id(n) {
-                        if db.symbol(m).parent.is_none_or(|p| db.symbol(p).kind == SymbolKind::Namespace) {
+                        let sym = db.symbol(m);
+                        if matches!(sym.kind, SymbolKind::Method | SymbolKind::Constructor | SymbolKind::Destructor) {
+                            continue;
+                        }
+                        let canon = self.idx.hier.canonical(m);
+                        if db.symbol(canon).parent.is_none_or(|p| db.symbol(p).kind == SymbolKind::Namespace) {
                             if out.len() >= limit {
                                 truncated = true;
                                 break 'outer;
                             }
-                            out.push(m);
+                            out.push((m, 3));
                         }
                     }
                 }
             }
         }
-        out.sort_unstable();
-        out.dedup();
+        // Keep minimum tier per SymbolId while preserving tier ordering.
+        out.sort_unstable_by_key(|&(id, tier)| (id, tier));
+        out.dedup_by_key(|x| x.0);
+        out.sort_unstable_by_key(|&(id, tier)| (tier, id));
         (out, truncated)
     }
 

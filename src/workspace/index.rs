@@ -48,13 +48,16 @@ pub struct IndexConfig {
     pub index_headers: bool,
     /// Compact once tombstones exceed this fraction (numerator over 100) of all symbols.
     pub compact_percent: usize,
+    /// Idle housekeeping also compacts once this many dead symbols pile up, however
+    /// large the index is (0 disables); bounds tombstones and hierarchy overrides.
+    pub compact_max_dead: usize,
     /// Reuse and refresh the on-disk cache (see [`crate::store`]).
     pub cache: Option<CacheConfig>,
 }
 
 impl Default for IndexConfig {
     fn default() -> Self {
-        Self { index_headers: true, compact_percent: 30, cache: None }
+        Self { index_headers: true, compact_percent: 30, compact_max_dead: 65_536, cache: None }
     }
 }
 
@@ -71,6 +74,10 @@ pub struct FileInfo {
     /// Sorted, deduplicated [`ident_hash`]es of every identifier in the file.
     pub idents: Vec<u32>,
     pub content_hash: u64,
+    /// [`directive_hash`] of the on-disk version dependents were last analysed against; 0 when unknown.
+    pub disk_directives: u64,
+    /// A header it includes changed its macro-relevant directives since this file was analysed.
+    pub stale: bool,
     /// [`path_key`]s of the files this one includes directly.
     pub includes: Vec<u64>,
     /// Using-directives and namespace aliases at namespace level.
@@ -82,6 +89,26 @@ impl FileInfo {
         self.idents.binary_search(&ident_hash(name)).is_ok()
     }
 }
+
+/// Hash of the preprocessor directives of `text` (never 0). Only they can change what a file that
+/// includes this one declares; a header whose directives are unchanged does not invalidate its includers.
+pub fn directive_hash(text: &str) -> u64 {
+    let mut h = FxHasher::default();
+    let mut continued = false;
+    for line in text.lines() {
+        let t = line.trim();
+        if continued || t.starts_with('#') {
+            h.write(t.as_bytes());
+            h.write_u8(b'\n');
+            continued = t.ends_with('\\');
+        }
+    }
+    h.finish().max(1)
+}
+
+/// More dependents than this are only flagged: re-analysing them all in the background would
+/// take minutes, so each is refreshed when it is opened instead.
+const STALE_EAGER_LIMIT: usize = 256;
 
 #[inline]
 pub fn ident_hash(s: &str) -> u32 {
@@ -170,6 +197,10 @@ pub struct BuildStats {
     pub biggest_result: (usize, String),
     /// Resident bytes right after the parallel phase of the last wave.
     pub rss_after_analyze: usize,
+    /// Resident bytes after the analysis workers were dropped and the allocator released their memory.
+    pub rss_after_compact: usize,
+    /// (flag sets, bytes) of the force-include prologues dropped when the build finished.
+    pub prologues: (usize, usize),
     pub waves: u32,
     pub parallel_wall_ms: f64,
     pub absorb_wall_ms: f64,
@@ -220,6 +251,8 @@ struct Analysis {
     includes: Vec<String>,
     decls: crate::scope_decls::ScopeDecls,
     content_hash: u64,
+    /// [`directive_hash`] of the analysed text; 0 when it came from the cache.
+    directives: u64,
     /// load, preprocess, parse, lex+idents, using/alias scan, record encode (µs).
     times: [u32; 6],
     decode_us: u32,
@@ -260,6 +293,24 @@ const OUTPUT_TRIM_BYTES: usize = 48 << 20;
 /// Files analyzed per wave: enough to keep 64+ cores busy through the tail, small enough to cap held results.
 const WAVE_JOBS: usize = 4096;
 static OUTPUT_TRIMS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Drops the per-thread analysis workers (header caches, macro tables, scratch buffers: gigabytes on a
+/// large project) and hands the freed pages back to the OS. Single-file updates use their own worker,
+/// so only a later bulk analysis pays to rebuild them. Returns the resident bytes afterwards.
+pub fn release_workers() -> usize {
+    rayon::broadcast(|_| {
+        WORKER.with(|w| *w.borrow_mut() = None);
+        // SAFETY: mi_collect only returns this thread's free memory to the allocator.
+        unsafe { libmimalloc_sys::mi_collect(true) };
+    });
+    // The calling thread may be outside the pool.
+    unsafe { libmimalloc_sys::mi_collect(true) };
+    crate::base::mem::process_bytes().0
+}
+
+thread_local! {
+    static WORKER: std::cell::RefCell<Option<(u64, Worker)>> = const { std::cell::RefCell::new(None) };
+}
 
 impl Drop for Worker {
     fn drop(&mut self) {
@@ -357,7 +408,8 @@ impl Worker {
         });
         let t_enc = t.elapsed().as_micros() as u32;
         let outcome = if rec.is_some() { Outcome::Absent } else { Outcome::Off };
-        let a = Analysis { shard, idents, includes, decls, content_hash, times: [0, t_pp, t_parse, t_lex, t_scope, t_enc], decode_us: 0, outcome, rec };
+        let directives = directive_hash(text);
+        let a = Analysis { shard, idents, includes, decls, content_hash, directives, times: [0, t_pp, t_parse, t_lex, t_scope, t_enc], decode_us: 0, outcome, rec };
         if self.out.heap_bytes() > OUTPUT_TRIM_BYTES {
             OUTPUT_TRIMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.out.trim(OUTPUT_TRIM_BYTES);
@@ -407,7 +459,7 @@ pub struct Index {
     cfg: IndexConfig,
     by_path: HashMap<u64, u32, FxBuildHasher>,
     worker: Worker,
-    shared: std::sync::Arc<crate::pp::SharedHeaders>,
+    pub(crate) shared: std::sync::Arc<crate::pp::SharedHeaders>,
     scope_cache: std::sync::RwLock<std::collections::HashMap<usize, std::sync::Arc<crate::scope_decls::ScopeDecls>>>,
     reach_cache: std::sync::RwLock<std::collections::HashMap<usize, std::sync::Arc<hashbrown::HashSet<u32, FxBuildHasher>>>>,
     pub(crate) param_cache: crate::query::types::ParamCache,
@@ -415,6 +467,8 @@ pub struct Index {
     pub texts: std::sync::Arc<super::textstore::TextStore>,
     dirty: bool,
     dead_symbols: usize,
+    /// Inside [`Self::build_with`]: per-file diagnostics would be one stderr line per file.
+    bulk: bool,
     /// Files that could not be read during the last build.
     pub unreadable: usize,
     pub stats: BuildStats,
@@ -424,6 +478,18 @@ pub struct Index {
     saver: Option<std::thread::JoinHandle<()>>,
     /// Include links of the open buffers, keyed by [`path_key`].
     links: HashMap<u64, Vec<IncludeLink>, FxBuildHasher>,
+    /// Inactive `#if`/`#ifdef` byte ranges of open buffers, keyed by [`path_key`].
+    skipped: HashMap<u64, Vec<(u32, u32)>, FxBuildHasher>,
+    /// Who includes whom, built on demand to find the dependents of a changed header.
+    rev_includes: Option<HashMap<u64, Vec<u32>, FxBuildHasher>>,
+    /// Stale files to refresh in the background (see [`STALE_EAGER_LIMIT`]).
+    stale_queue: Vec<u32>,
+}
+
+impl Drop for Index {
+    fn drop(&mut self) {
+        self.wait_for_cache();
+    }
 }
 
 impl Index {
@@ -450,6 +516,7 @@ impl Index {
             worker,
             dirty: false,
             dead_symbols: 0,
+            bulk: false,
             unreadable: 0,
             stats: BuildStats::default(),
             generation,
@@ -457,6 +524,9 @@ impl Index {
             default_fp: 0,
             saver: None,
             links: HashMap::with_hasher(FxBuildHasher),
+            skipped: HashMap::with_hasher(FxBuildHasher),
+            rev_includes: None,
+            stale_queue: Vec::new(),
         }
     }
 
@@ -474,20 +544,57 @@ impl Index {
                 Some(IncludeLink { start, end, path })
             })
             .collect();
-        self.links.insert(path_key(path), links);
+        let key = path_key(path);
+        self.links.insert(key, links);
+        self.skipped.insert(key, out.skipped.clone());
+    }
+
+    /// True if inactive regions have been captured for this open buffer.
+    pub fn has_inactive_regions(&self, path: &str) -> bool {
+        let key = if crate::pp::vfs::needs_normalize(path) {
+            let mut p = path.to_owned();
+            normalize_path(&mut p);
+            path_key(&p)
+        } else {
+            path_key(path)
+        };
+        self.skipped.contains_key(&key)
+    }
+
+    /// Inactive `#if`/`#ifdef` byte ranges of an open buffer, in source order.
+    pub fn inactive_regions(&self, path: &str) -> &[(u32, u32)] {
+        let key = if crate::pp::vfs::needs_normalize(path) {
+            let mut p = path.to_owned();
+            normalize_path(&mut p);
+            path_key(&p)
+        } else {
+            path_key(path)
+        };
+        self.skipped.get(&key).map_or(&[], Vec::as_slice)
     }
 
     /// Resolved includes of an open buffer, in source order.
     pub fn include_links(&self, path: &str) -> &[IncludeLink] {
-        let mut p = path.to_owned();
-        normalize_path(&mut p);
-        self.links.get(&path_key(&p)).map_or(&[], Vec::as_slice)
+        let key = if crate::pp::vfs::needs_normalize(path) {
+            let mut p = path.to_owned();
+            normalize_path(&mut p);
+            path_key(&p)
+        } else {
+            path_key(path)
+        };
+        self.links.get(&key).map_or(&[], Vec::as_slice)
     }
 
     pub fn forget_links(&mut self, path: &str) {
-        let mut p = path.to_owned();
-        normalize_path(&mut p);
-        self.links.remove(&path_key(&p));
+        let key = if crate::pp::vfs::needs_normalize(path) {
+            let mut p = path.to_owned();
+            normalize_path(&mut p);
+            path_key(&p)
+        } else {
+            path_key(path)
+        };
+        self.links.remove(&key);
+        self.skipped.remove(&key);
     }
 
     /// Blocks until a background cache write (if any) finished.
@@ -515,6 +622,7 @@ impl Index {
         let mut idx = Self::empty(cdb, cfg);
         // Bulk build: skip per-file patching; one flush builds the indexes and hierarchy.
         idx.dirty = true;
+        idx.bulk = true;
         idx.flag_fps = idx.cdb.flag_sets.iter().map(FlagSet::hash).collect();
         idx.default_fp = FlagSet::default().hash();
         let cache_cfg = idx.cfg.cache.clone();
@@ -606,7 +714,11 @@ impl Index {
                     st.slowest.sort_unstable_by(|a, b| b.cmp(a));
                     st.slowest.truncate(8);
                 }
+                let directives = a.directives;
                 let inc = idx.absorb(&job.path, job.flag_entry, job.is_tu, a);
+                if let Some(&i) = idx.by_path.get(&path_key(&job.path)) {
+                    idx.files[i as usize].disk_directives = directives;
+                }
                 if idx.cfg.index_headers {
                     for h in inc {
                         if seen.insert(path_key(&h)) {
@@ -622,9 +734,14 @@ impl Index {
             rest.append(&mut next);
             jobs = rest;
         }
+        idx.bulk = false;
         let t = std::time::Instant::now();
         idx.flush();
         idx.stats.flush_wall_ms = t.elapsed().as_secs_f64() * 1e3;
+        // Each flag set keeps its force-include macro table (gigabytes on a game engine) for the workers;
+        // single-file updates recompute the one they need.
+        idx.stats.prologues = idx.shared.clear_prologues();
+        idx.stats.rss_after_compact = release_workers();
         if let (Some(c), Some(cs)) = (cache_cfg, cstats) {
             idx.stats.cache = Some(cs);
             if spill_failed {
@@ -639,13 +756,9 @@ impl Index {
     }
 
     fn analyze_jobs(&self, jobs: &[Job], progress: Option<&Progress>, snap: Option<&Snapshot>, caching: bool) -> Vec<Option<Analysis>> {
-        use std::cell::RefCell;
         // One long-lived worker per pool thread (rayon's `map_init` would create
         // one per work split and throw the header caches away). A new build
         // generation drops stale caches in case files changed in between.
-        thread_local! {
-            static WORKER: RefCell<Option<(u64, Worker)>> = const { RefCell::new(None) };
-        }
         let generation = self.generation;
         let shared = &self.shared;
         let cdb = &self.cdb;
@@ -665,6 +778,7 @@ impl Index {
                                     includes: d.includes,
                                     decls: d.decls,
                                     content_hash: d.content_hash,
+                                    directives: 0,
                                     times: [0; 6],
                                     decode_us: t.elapsed().as_micros() as u32,
                                     outcome: Outcome::Hit,
@@ -778,6 +892,7 @@ impl Index {
                 f.is_tu |= is_tu;
                 f.idents = a.idents;
                 f.content_hash = a.content_hash;
+                f.stale = false;
                 let includes: Vec<_> = a.includes.iter().map(|p| path_key(p)).collect();
                 // The include-graph caches are costly to refill, so keep them
                 // when the file's includes and scope declarations are unchanged.
@@ -787,21 +902,25 @@ impl Index {
                 if graph_changed {
                     self.scope_cache.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
                     self.reach_cache.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
+                    self.rev_includes = None;
                 }
-                self.param_cache.clear();
+                self.param_cache.remove_range(s as usize..e as usize);
                 return a.includes.into_iter().filter(|p| !self.by_path.contains_key(&path_key(p))).collect();
             }
         }
         let was_clean = !self.dirty;
         let t0 = std::time::Instant::now();
         let mut old_range = 0..0;
+        let includes: Vec<_> = a.includes.iter().map(|p| path_key(p)).collect();
+        let mut graph_changed = true;
         let slot = match self.by_path.get(&key) {
             Some(&i) => {
                 let f = &self.files[i as usize];
                 if f.alive {
                     old_range = f.syms.0 as usize..f.syms.1 as usize;
+                    graph_changed = f.includes != includes || f.decls != a.decls;
                 }
-                self.kill(i as usize);
+                self.kill_slot(i as usize);
                 i as usize
             }
             None => {
@@ -823,26 +942,32 @@ impl Index {
         f.syms = (base as u32, (base + a.shard.len()) as u32);
         f.idents = a.idents;
         f.content_hash = a.content_hash;
-        f.includes = a.includes.iter().map(|p| path_key(p)).collect();
+        f.stale = false;
+        f.includes = includes;
         f.decls = a.decls;
         let t2 = std::time::Instant::now();
         let old_len = old_range.len();
         let patched = was_clean;
         if patched {
-            self.patch_in_place(old_range, base..base + n_new);
+            self.patch_in_place(old_range.clone(), base..base + n_new);
         }
         self.dirty = !patched;
-        crate::log!(
-            "lightspeed: absorb {path}: kill {kill_ms:.1} ms, merge {merge_ms:.1} ms, patch {:.1} ms ({} old / {n_new} new symbols, {}; dead {} of {})",
-            t2.elapsed().as_secs_f64() * 1e3,
-            old_len,
-            if patched { "patched in place" } else { "skipped: index already dirty" },
-            self.dead_symbols,
-            self.db.len(),
-        );
-        self.scope_cache.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
-        self.reach_cache.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
-        self.param_cache.clear();
+        if !self.bulk {
+            crate::log!(
+                "lightspeed: absorb {path}: kill {kill_ms:.1} ms, merge {merge_ms:.1} ms, patch {:.1} ms ({} old / {n_new} new symbols, {}; dead {} of {})",
+                t2.elapsed().as_secs_f64() * 1e3,
+                old_len,
+                if patched { "patched in place" } else { "skipped: index already dirty" },
+                self.dead_symbols,
+                self.db.len(),
+            );
+        }
+        if graph_changed {
+            self.scope_cache.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
+            self.reach_cache.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
+            self.rev_includes = None;
+        }
+        self.param_cache.remove_range(old_range);
         a.includes.into_iter().filter(|p| !self.by_path.contains_key(&path_key(p))).collect()
     }
 
@@ -857,7 +982,7 @@ impl Index {
         crate::log!("lightspeed: patch: indexes {idx_ms:.1} ms, hierarchy {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
     }
 
-    fn kill(&mut self, slot: usize) {
+    fn kill_slot(&mut self, slot: usize) {
         let f = &mut self.files[slot];
         if f.alive && f.syms.1 > f.syms.0 {
             self.db.kill_range(f.syms.0 as usize, f.syms.1 as usize);
@@ -869,9 +994,15 @@ impl Index {
         f.decls = Default::default();
         f.alive = false;
         self.dirty = true;
+    }
+
+    fn kill(&mut self, slot: usize) {
+        let old = self.files[slot].syms.0 as usize..self.files[slot].syms.1 as usize;
+        self.kill_slot(slot);
+        self.rev_includes = None;
         self.scope_cache.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
         self.reach_cache.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
-        self.param_cache.clear();
+        self.param_cache.remove_range(old);
     }
 
     /// Using-directives and namespace aliases that files included (directly
@@ -888,10 +1019,11 @@ impl Index {
         let idents: usize = self.files.iter().map(|f| f.idents.len()).sum();
         let (rss, peak) = process_bytes();
         let mut s = format!(
-            "  memory: rss {} (peak {}, after analyze {}) | peak wave results {} (biggest file {}: {})\n  header cache: {hn} entries, text {}, tokens {}\n  symbol db {}:",
+            "  memory: rss {} (peak {}, after analyze {}, after compaction {}) | peak wave results {} (biggest file {}: {})\n  header cache: {hn} entries, text {}, tokens {}\n  symbol db {}:",
             mib(rss),
             mib(peak),
             mib(self.stats.rss_after_analyze),
+            mib(self.stats.rss_after_compact),
             mib(self.stats.peak_wave_bytes),
             mib(self.stats.biggest_result.0),
             self.stats.biggest_result.1,
@@ -903,6 +1035,7 @@ impl Index {
             s.push_str(&format!(" {label} {},", mib(b)));
         }
         s.push_str(&format!("\n  hierarchy {} | per-file info {} ({} files, {idents} ident hashes)", mib(self.hier.heap_bytes()), mib(files), self.files.len()));
+        s.push_str(&format!("\n  force-include prologues dropped after the build: {} flag sets, {}", self.stats.prologues.0, mib(self.stats.prologues.1)));
         s.push_str("\n  workers (all threads):");
         for (label, m) in WORKER_MEM_LABELS.iter().zip(&WORKER_MEM) {
             s.push_str(&format!(" {label} {},", mib(m.load(std::sync::atomic::Ordering::Relaxed))));
@@ -966,9 +1099,14 @@ impl Index {
     }
 
     pub fn file_index(&self, path: &str) -> Option<usize> {
-        let mut p = path.to_owned();
-        normalize_path(&mut p);
-        self.by_path.get(&path_key(&p)).map(|&i| i as usize).filter(|&i| self.files[i].alive)
+        let key = if crate::pp::vfs::needs_normalize(path) {
+            let mut p = path.to_owned();
+            normalize_path(&mut p);
+            path_key(&p)
+        } else {
+            path_key(path)
+        };
+        self.by_path.get(&key).map(|&i| i as usize).filter(|&i| self.files[i].alive)
     }
 
     /// Entry whose directory shares the longest prefix with `path`: the best
@@ -987,7 +1125,10 @@ impl Index {
         let mut pending: Vec<(String, Option<u32>)> = vec![(root, None)];
         let mut first = true;
         while let Some((p, inherited)) = pending.pop() {
-            crate::pp::vfs::invalidate_dir_of(&p);
+            let is_buffer = text.is_some() && first;
+            // What dependents saw of this file on disk, to tell whether a change to it reaches them.
+            let seen_dir = self.by_path.get(&path_key(&p)).map(|&i| &self.files[i as usize]).filter(|f| f.alive).map(|f| f.disk_directives);
+            let prior = seen_dir.filter(|&d| d == 0 && !is_buffer).and_then(|_| self.texts.peek(&p));
             let loaded;
             let src = match text.filter(|_| first) {
                 Some(t) => {
@@ -995,21 +1136,26 @@ impl Index {
                     self.texts.remove(&p);
                     t
                 }
-                None => match SourceFile::load(&p) {
-                    Ok(s) => {
-                        loaded = s;
-                        self.texts.put(&p, loaded.text());
-                        loaded.text()
+                None => {
+                    crate::pp::vfs::invalidate_dir_of(&p);
+                    match SourceFile::load(&p) {
+                        Ok(s) => {
+                            loaded = s;
+                            self.texts.put(&p, loaded.text());
+                            loaded.text()
+                        }
+                        Err(_) => {
+                            self.worker.pp.invalidate_path(&p);
+                            self.remove(&p);
+                            first = false;
+                            continue;
+                        }
                     }
-                    Err(_) => {
-                        self.remove(&p);
-                        first = false;
-                        continue;
-                    }
-                },
+                }
             };
             let is_root = std::mem::replace(&mut first, false);
             let existing = self.by_path.get(&path_key(&p)).map(|&i| i as usize);
+            let was_alive = existing.is_some_and(|i| self.files[i].alive);
             let (flag_entry, is_tu) = match existing {
                 Some(i) => (self.files[i].flag_entry, self.files[i].is_tu),
                 None => {
@@ -1017,7 +1163,12 @@ impl Index {
                     (entry, self.cdb.get(&p).is_some())
                 }
             };
-            self.worker.pp.invalidate_path(&p);
+            if is_buffer && was_alive {
+                self.worker.pp.invalidate_content(path_key(&p));
+            } else {
+                crate::pp::vfs::invalidate_dir_of(&p);
+                self.worker.pp.invalidate_path(&p);
+            }
             let (flags, hash) = flags_of(&self.cdb, flag_entry);
             let t = std::time::Instant::now();
             let a = self.worker.analyze(&p, src, flags, hash, None);
@@ -1028,7 +1179,19 @@ impl Index {
             let [_, pp_us, parse_us, lex_us, scope_us, _] = a.times;
             let t = std::time::Instant::now();
             let was_dirty = self.dirty;
+            let new_dir = a.directives;
             let inc = self.absorb(&p, flag_entry, is_tu, a);
+            if !is_buffer {
+                if let Some(&i) = self.by_path.get(&path_key(&p)) {
+                    self.files[i as usize].disk_directives = new_dir;
+                }
+                // Unknown history (loaded from the cache, not stored) counts as changed.
+                if let Some(old) = seen_dir.map(|d| if d != 0 { d } else { prior.as_deref().map_or(0, directive_hash) })
+                    && old != new_dir
+                {
+                    self.mark_dependents_stale(&p);
+                }
+            }
             crate::log!(
                 "lightspeed: reindex {p}: analyze {analyze_ms:.1} ms (preprocess {:.1}, parse {:.1}, lex {:.1}, scopes {:.1}), absorb {:.1} ms, {}",
                 pp_us as f64 / 1e3,
@@ -1044,6 +1207,62 @@ impl Index {
         }
     }
 
+    /// Flags every file that includes `path`, directly or not, as analysed against an out-of-date header.
+    fn mark_dependents_stale(&mut self, path: &str) {
+        let rev = self.rev_includes.get_or_insert_with(|| {
+            let mut m: HashMap<u64, Vec<u32>, FxBuildHasher> = HashMap::with_hasher(FxBuildHasher);
+            for (i, f) in self.files.iter().enumerate().filter(|(_, f)| f.alive) {
+                for &k in &f.includes {
+                    m.entry(k).or_default().push(i as u32);
+                }
+            }
+            m
+        });
+        let start = path_key(path);
+        let mut seen: hashbrown::HashSet<u32, FxBuildHasher> = Default::default();
+        let mut found = Vec::new();
+        let mut stack = vec![start];
+        while let Some(k) = stack.pop() {
+            for &f in rev.get(&k).into_iter().flatten() {
+                let info = &self.files[f as usize];
+                if info.alive && seen.insert(f) {
+                    let key = path_key(&info.path);
+                    if key != start {
+                        found.push(f);
+                        stack.push(key);
+                    }
+                }
+            }
+        }
+        let eager = found.len() <= STALE_EAGER_LIMIT;
+        for f in found {
+            if !std::mem::replace(&mut self.files[f as usize].stale, true) && eager {
+                self.stale_queue.push(f);
+            }
+        }
+    }
+
+    /// Whether `path` was analysed against a header that has since changed. Clears the flag: the caller refreshes it.
+    pub fn take_stale(&mut self, path: &str) -> bool {
+        self.file_index(path).is_some_and(|i| std::mem::replace(&mut self.files[i].stale, false))
+    }
+
+    /// Whether stale files are waiting to be refreshed in the background.
+    pub fn has_queued_stale(&self) -> bool {
+        !self.stale_queue.is_empty()
+    }
+
+    /// The next stale file to refresh in the background, with its flag cleared.
+    pub fn next_stale(&mut self) -> Option<String> {
+        while let Some(f) = self.stale_queue.pop() {
+            let info = &mut self.files[f as usize];
+            if info.alive && std::mem::replace(&mut info.stale, false) {
+                return Some(info.path.clone());
+            }
+        }
+        None
+    }
+
     /// Pre-processes `path` so the first edit after opening it is as cheap as
     /// the later ones (header directives are cached, the prologue snapshotted).
     /// Does not touch the symbol database.
@@ -1057,6 +1276,26 @@ impl Index {
         let (flags, hash) = flags_of(&self.cdb, flag_entry);
         self.worker.warm(&p, text, flags, hash);
         self.capture_links(&p, text);
+    }
+
+    /// Warms the compressed text store, shared header directive streams and
+    /// force-include prologues in parallel across the thread pool.
+    pub fn warm_caches(&self) {
+        let files: Vec<(String, bool)> = self.live_files().map(|(_, f)| (f.path.clone(), f.is_tu)).collect();
+        let store = &self.texts;
+        let shared = &self.shared;
+        files.par_iter().for_each(|(p, is_tu)| {
+            if let Some(text) = store.get(p)
+                && !*is_tu
+            {
+                shared.warm_header(p, &text);
+            }
+        });
+        let flag_sets: Vec<&FlagSet> = self.cdb.flag_sets.iter().filter(|f| !f.force_includes.is_empty()).collect();
+        flag_sets.par_iter().for_each(|flags| {
+            let mut w = Worker::new(shared);
+            w.warm("", "", flags, flags.hash());
+        });
     }
 
     pub fn remove(&mut self, path: &str) {
@@ -1080,10 +1319,12 @@ impl Index {
     /// Housekeeping for idle moments: compacts when tombstones pile up (this renumbers
     /// symbols and rebuilds the indexes, O(symbols)). True if it did.
     pub fn maintain(&mut self) -> bool {
-        if self.dead_symbols * 100 <= self.db.len() * self.cfg.compact_percent {
+        let over_cap = self.cfg.compact_max_dead > 0 && self.dead_symbols >= self.cfg.compact_max_dead;
+        if !over_cap && self.dead_symbols * 100 <= self.db.len() * self.cfg.compact_percent {
             return false;
         }
-        self.rebuild_all();
+        self.dirty = true;
+        self.flush_with(true);
         true
     }
 
@@ -1097,15 +1338,20 @@ impl Index {
     /// Rebuilds name/children indexes and the hierarchy if anything changed,
     /// compacting first when tombstones pile up. O(symbols).
     pub fn flush(&mut self) {
+        self.flush_with(false);
+    }
+
+    fn flush_with(&mut self, force_compact: bool) {
         if !self.dirty {
             return;
         }
-        if self.dead_symbols * 100 > self.db.len() * self.cfg.compact_percent {
+        if force_compact || self.dead_symbols * 100 > self.db.len() * self.cfg.compact_percent {
             let map = self.db.compact();
             for f in self.files.iter_mut().filter(|f| f.alive) {
                 f.syms = (map[f.syms.0 as usize], map[f.syms.1 as usize]);
             }
             self.dead_symbols = 0;
+            self.param_cache.clear();
         }
         let t = std::time::Instant::now();
         self.db.rebuild_indexes();

@@ -251,20 +251,61 @@ impl FileProvider for MemFs {
     }
 }
 
+#[inline]
+pub fn needs_normalize(p: &str) -> bool {
+    let b = p.as_bytes();
+    if b.len() > 1 && b.last() == Some(&b'/') {
+        return true;
+    }
+    let unc = b.len() > 2 && b[0] == b'/' && b[1] == b'/' && b[2] != b'/';
+    if unc && b[2] == b'?' && b.get(3) == Some(&b'/') {
+        return true;
+    }
+    let mut seg_start = 0;
+    for (i, &c) in b.iter().enumerate() {
+        match c {
+            b'\\' => return true,
+            b'/' => {
+                let seg = &b[seg_start..i];
+                if (i > 0 && seg.is_empty() && !(unc && i == 1)) || seg == b"." || seg == b".." {
+                    return true;
+                }
+                seg_start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    let last = &b[seg_start..];
+    last == b"." || last == b".."
+}
+
 /// Lexically normalizes a path in place: `\` becomes `/`, `.` segments and
 /// duplicate slashes vanish, and `a/b/..` collapses to `a`. Leading `..`
 /// segments of relative paths are kept. No file system access.
 pub fn normalize_path(p: &mut String) {
-    if !p.contains(['\\', '.']) && !p.contains("//") {
+    if !needs_normalize(p) {
         return;
     }
-    let src = std::mem::take(p);
+    let mut src = std::mem::take(p);
+    // `\\?\C:\x` / `//?/C:/x` is a drive path and `\\?\UNC\server\share` a UNC path.
+    let sep = |c: u8| matches!(c, b'/' | b'\\');
+    let b = src.as_bytes();
+    if b.len() >= 4 && sep(b[0]) && sep(b[1]) && b[2] == b'?' && sep(b[3]) {
+        let r = &src[4..];
+        src = match r.get(..4) {
+            Some(u) if u[..3].eq_ignore_ascii_case("UNC") && sep(u.as_bytes()[3]) => format!("//{}", &r[4..]),
+            _ => r.to_owned(),
+        };
+    }
     let rooted = src.starts_with(['/', '\\']);
+    let b = src.as_bytes();
+    let unc = b.len() > 2 && sep(b[0]) && sep(b[1]) && !sep(b[2]);
     let mut segs: Vec<&str> = Vec::new();
     for s in src.split(['/', '\\']) {
         match s {
             "" | "." => {}
             ".." => match segs.last() {
+                _ if unc && segs.len() <= 2 => {}
                 Some(&l) if l != ".." && !l.ends_with(':') => {
                     segs.pop();
                 }
@@ -275,7 +316,9 @@ pub fn normalize_path(p: &mut String) {
             _ => segs.push(s),
         }
     }
-    if rooted {
+    if unc {
+        p.push_str("//");
+    } else if rooted {
         p.push('/');
     }
     for (i, s) in segs.iter().enumerate() {
@@ -283,6 +326,10 @@ pub fn normalize_path(p: &mut String) {
             p.push('/');
         }
         p.push_str(s);
+    }
+    // A bare drive root keeps its slash; `C:` alone would be drive-relative.
+    if let [d] = segs[..] && d.len() == 2 && d.as_bytes()[0].is_ascii_alphabetic() && d.ends_with(':') {
+        p.push('/');
     }
 }
 

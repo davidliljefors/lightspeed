@@ -57,12 +57,20 @@ impl Query<'_> {
         let &id = cands.first()?;
         let (db, hier) = (&self.idx.db, &self.idx.hier);
         let s = db.symbol(id);
+        let canon = hier.canonical(id);
+        let cs = db.symbol(canon);
         let decl_path = db.files.path(s.file);
         let signature = self.summaries(&[id]).remove(0).unwrap_or_else(|| db.name(id).to_owned());
-        let doc = self.texts.text(decl_path).and_then(|t| doc_comment(t.as_str(), s.extent_start as usize));
+        let doc = self
+            .texts
+            .text(decl_path)
+            .and_then(|t| doc_comment(t.as_str(), s.extent_start as usize))
+            .or_else(|| (canon != id).then(|| self.texts.text(db.files.path(cs.file)).and_then(|t| doc_comment(t.as_str(), cs.extent_start as usize))).flatten());
 
         let mut notes = Vec::new();
+        let all_flags = s.flags | cs.flags;
         let flag_names = [
+            (SymbolFlags::EXPLICIT, "explicit"),
             (SymbolFlags::VIRTUAL, "virtual"),
             (SymbolFlags::PURE, "pure"),
             (SymbolFlags::OVERRIDE, "override"),
@@ -70,7 +78,7 @@ impl Query<'_> {
             (SymbolFlags::STATIC, "static"),
             (SymbolFlags::DELETED, "deleted"),
         ];
-        let flags: Vec<&str> = flag_names.iter().filter(|(f, _)| s.flags.contains(*f)).map(|&(_, n)| n).collect();
+        let flags: Vec<&str> = flag_names.iter().filter(|(f, _)| all_flags.contains(*f)).map(|&(_, n)| n).collect();
         if !flags.is_empty() {
             notes.push(flags.join(", "));
         }
@@ -101,7 +109,7 @@ impl Query<'_> {
             end,
             signature,
             kind: format!("{:?}", s.kind).to_lowercase(),
-            container: s.parent.map(|p| db.qualified_name(p)).unwrap_or_default(),
+            container: s.parent.or(cs.parent).map(|p| db.qualified_name(p)).unwrap_or_default(),
             path: decl_path.to_owned(),
             offset: s.name_offset,
             doc,
@@ -112,7 +120,7 @@ impl Query<'_> {
 }
 
 /// The `//` lines or `/* */` block directly above the declaration at `start`.
-fn doc_comment(src: &str, start: usize) -> Option<String> {
+pub(super) fn doc_comment(src: &str, start: usize) -> Option<String> {
     let before = src.get(..start)?;
     let line_start = before.rfind('\n').map_or(0, |i| i + 1);
     let mut lines = src[..line_start].lines().rev().peekable();

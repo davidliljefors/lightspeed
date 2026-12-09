@@ -8,7 +8,7 @@
 
 use super::{LocalKind, Query, sig_tokens};
 use crate::lexer::{Keyword, TokenKind as K};
-use crate::symbols::{SymbolFlags, SymbolId, SymbolKind};
+use crate::symbols::{FileId, SymbolFlags, SymbolId, SymbolKind};
 
 pub const TOKEN_TYPES: [&str; 14] = ["namespace", "class", "struct", "enum", "enumMember", "function", "method", "property", "macro", "type", "variable", "parameter", "typeParameter", "string"];
 pub const MODIFIERS: [&str; 4] = ["static", "readonly", "abstract", "declaration"];
@@ -62,31 +62,65 @@ fn token_type(k: SymbolKind) -> u8 {
 }
 
 impl Query<'_> {
-    /// The symbol that colours `toks[i]` among the same-named `cands` that `fits`.
-    fn pick_candidate(&self, toks: &[crate::lexer::Token], path: &str, text: &str, i: usize, cands: &[SymbolId], fits: &dyn Fn(SymbolKind) -> bool) -> Option<SymbolId> {
+    /// The symbol that colours `toks[i]` among the same-named `cands` that `fits`,
+    /// without per-token resolution or `TextStore` access: prefer the exact declaration
+    /// at `tok_start`, then symbols in the current file, then `#include`-reachable files,
+    /// breaking ties in favour of definitions over forward declarations.
+    fn pick_candidate(
+        &self,
+        fi: Option<usize>,
+        reach: Option<&hashbrown::HashSet<u32, rustc_hash::FxBuildHasher>>,
+        file_ranks: &mut rustc_hash::FxHashMap<FileId, u8>,
+        tok_start: u32,
+        is_decl: bool,
+        cands: &[SymbolId],
+        fits: &dyn Fn(SymbolKind) -> bool,
+    ) -> Option<SymbolId> {
         let db = &self.idx.db;
-        let mut fit = cands.iter().copied().filter(|&c| fits(db.symbol(c).kind));
-        let first = fit.next()?;
-        let first_ty = token_type(db.symbol(first).kind);
-        // Same-named symbols of different kinds: resolve the name by scope instead of guessing.
-        if fit.any(|c| token_type(db.symbol(c).kind) != first_ty)
-            && let Some(c) = self.definition_of_kind(toks, path, text, i, fits).into_iter().find(|&c| fits(db.symbol(c).kind))
-        {
-            return Some(c);
+        let mut best: Option<(u8, SymbolId)> = None;
+        for &c in cands {
+            let s = db.symbol(c);
+            if !fits(s.kind) {
+                continue;
+            }
+            // Translate `db.files` FileId -> `idx.files` slot once per unique FileId, since
+            // `db.files` is case-sensitive while `idx.files` normalizes by `path_key`.
+            let file_rank = *file_ranks.entry(s.file).or_insert_with(|| match self.idx.file_index(db.files.path(s.file)) {
+                Some(sym_fi) if fi == Some(sym_fi) => 2,
+                Some(sym_fi) if reach.is_some_and(|r| r.contains(&(sym_fi as u32))) => 1,
+                _ => 0,
+            });
+            if is_decl && file_rank == 2 && db.name_range(c).0 == tok_start {
+                return Some(c);
+            }
+            let score = (file_rank << 1) | u8::from(s.flags.contains(SymbolFlags::DEFINITION));
+            if best.is_none_or(|(b, _)| score > b) {
+                best = Some((score, c));
+                if !is_decl && score == 5 {
+                    break;
+                }
+            }
         }
-        // Prefer the definition: a forward declaration may use another class-key (`class A;` vs `struct A {}`), which would colour the same type differently.
-        let definition = cands.iter().copied().find(|&c| fits(db.symbol(c).kind) && db.symbol(c).flags.contains(SymbolFlags::DEFINITION));
-        definition.or(Some(first))
+        best.map(|(_, c)| c)
     }
 
     /// Classified identifiers of `text` that start inside `range` (all if `None`), in source order.
     pub fn semantic_tokens(&self, path: &str, text: &str, range: Option<(u32, u32)>) -> Vec<SemTok> {
+        if self.cancelled() {
+            return Vec::new();
+        }
         let db = &self.idx.db;
         let toks = sig_tokens(text);
         let (lo, hi) = range.unwrap_or((0, u32::MAX));
         let locals = self.local_kinds(&toks, text, path, lo, hi);
+        if self.cancelled() {
+            return Vec::new();
+        }
+        let fi = self.idx.file_index(path);
+        let reach = fi.map(|f| self.idx.reachable_files(f));
+        let mut file_ranks: rustc_hash::FxHashMap<FileId, u8> = Default::default();
         // Name offsets of the symbols this file declares, sorted.
-        let mut declared: Vec<u32> = self.idx.file_index(path).map(|fi| self.idx.file_symbols(fi).map(|id| db.name_range(id).0).collect()).unwrap_or_default();
+        let mut declared: Vec<u32> = fi.map(|f| self.idx.file_symbols(f).map(|id| db.name_range(id).0).collect()).unwrap_or_default();
         declared.sort_unstable();
         let first = toks.partition_point(|t| t.end() <= lo);
         let mut out = Vec::new();
@@ -94,6 +128,9 @@ impl Query<'_> {
         let includes = include_names(&toks, text);
         out.extend(includes.iter().filter(|&&(s, e)| s < hi && e > lo).map(|&(s, e)| SemTok { start: s, len: e - s, ty: STRING, mods: 0 }));
         for i in first..toks.len() {
+            if (i - first) % 256 == 255 && self.cancelled() {
+                return Vec::new();
+            }
             let t = &toks[i];
             if t.start >= hi {
                 break;
@@ -123,25 +160,26 @@ impl Query<'_> {
             let member = matches!(prev, Some(K::Dot | K::Arrow));
             let call = next == Some(K::LParen);
             let scope = next == Some(K::ColonColon);
+            let is_decl = declared.binary_search(&t.start).is_ok();
             // `class X;` / `struct X` name a type, whatever else shares the name.
             let elaborated = i > 0 && matches!(toks[i - 1].keyword, Keyword::Class | Keyword::Struct | Keyword::Union | Keyword::Enum);
             let fits = |k: SymbolKind| {
                 if elaborated {
-                    k.is_type()
+                    k.is_type() || k == SymbolKind::Macro
                 } else if member {
                     matches!(k, SymbolKind::Field | SymbolKind::Method | SymbolKind::Variable)
                 } else if scope {
                     k.is_scope() || k == SymbolKind::TypeAlias
                 } else if call {
-                    k.is_callable() || k.is_type() || k == SymbolKind::Macro
+                    (k.is_callable() && (is_decl || !matches!(k, SymbolKind::Constructor | SymbolKind::Destructor))) || k.is_type() || k == SymbolKind::Macro
                 } else {
                     // A bare name is not a constructor, which shares its class's name.
                     !matches!(k, SymbolKind::Constructor | SymbolKind::Destructor)
                 }
             };
-            let Some(c) = self.pick_candidate(&toks, path, text, i, cands, &fits) else { continue };
+            let Some(c) = self.pick_candidate(fi, reach.as_deref(), &mut file_ranks, t.start, is_decl, cands, &fits) else { continue };
             let s = db.symbol(c);
-            let mut mods = if declared.binary_search(&t.start).is_ok() { DECLARATION } else { 0 };
+            let mut mods = if is_decl { DECLARATION } else { 0 };
             for (bit, flag) in [(1, SymbolFlags::STATIC), (2, SymbolFlags::CONST), (4, SymbolFlags::PURE)] {
                 if s.flags.contains(flag) {
                     mods |= bit;

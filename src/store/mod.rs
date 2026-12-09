@@ -417,10 +417,16 @@ impl Snapshot {
         let files = parse_files(&b[fo..dof], fnn)?;
         let dirs = parse_dirs(&b[dof..tstart], dn)?;
 
+        let probe = ExistingDirs { shards: (0..ExistingDirs::SHARDS).map(|_| Default::default()).collect() };
         // Directory listings: any name that appeared or vanished is a dirty key.
         let dir_dirty: Vec<Vec<u64>> = dirs
             .par_iter()
             .map(|d| {
+                // Most recorded directories never existed (include candidates); the tree of existing ones answers that without a syscall each.
+                if d.keys.is_empty() && !probe.may_have_files(d.path) {
+                    seed_dir(d.path, &[]);
+                    return Vec::new();
+                }
                 let ents = list_dir_entries(d.path);
                 let now: Vec<u64> = ents.iter().map(|e| e.0).collect();
                 seed_dir(d.path, &now);
@@ -509,6 +515,60 @@ impl Snapshot {
     /// Files whose content was verified (or re-read) at open, for carrying into the next snapshot.
     pub fn carried_files(&self) -> &[(u64, String, u64)] {
         &self.carry
+    }
+}
+
+/// The subdirectory names of the directories that exist, read lazily and at most once each, so that
+/// "can this path be a directory?" costs one `read_dir` per existing ancestor instead of one per query.
+#[derive(Default)]
+struct ExistingDirs {
+    shards: Vec<std::sync::Mutex<hashbrown::HashMap<String, Option<Arc<HashSet<String, FxBuildHasher>>>, FxBuildHasher>>>,
+}
+
+impl ExistingDirs {
+    const SHARDS: usize = 64;
+
+    /// Lowercased names, so a case-insensitive file system can only cause extra listings, never missed ones.
+    fn read(path: &str) -> Option<Arc<HashSet<String, FxBuildHasher>>> {
+        let p = match path {
+            "" => "/".to_owned(),
+            d if d.ends_with(':') => format!("{d}/"),
+            d => d.to_owned(),
+        };
+        let mut names = HashSet::default();
+        for e in std::fs::read_dir(&p).ok()?.flatten() {
+            // Symlinks and junctions may lead to directories.
+            if e.file_type().is_ok_and(|t| t.is_file()) {
+                continue;
+            }
+            if let Some(n) = e.file_name().to_str() {
+                names.insert(n.to_lowercase());
+            }
+        }
+        Some(Arc::new(names))
+    }
+
+    /// Subdirectory names of `path`; `None` when it does not exist (or `path` is not a plain path).
+    fn subdirs(&self, path: &str) -> Option<Arc<HashSet<String, FxBuildHasher>>> {
+        let shard = &self.shards[crate::base::hash::hash_bytes(path.as_bytes()) as usize % Self::SHARDS];
+        if let Some(hit) = shard.lock().ok()?.get(path) {
+            return hit.clone();
+        }
+        let found = match path.rsplit_once('/') {
+            // A `~` may be a Windows short name, which a directory listing does not show under that spelling.
+            Some((parent, name)) if !name.contains('~') => self.subdirs(parent).filter(|p| p.contains(&name.to_lowercase())).and_then(|_| Self::read(path)),
+            _ => Self::read(path),
+        };
+        shard.lock().ok()?.insert(path.to_owned(), found.clone());
+        found
+    }
+
+    /// Whether `dir` could hold files now; `true` whenever unsure.
+    fn may_have_files(&self, dir: &str) -> bool {
+        if dir.split('/').any(|c| c == "." || c == "..") {
+            return true;
+        }
+        self.subdirs(dir).is_some()
     }
 }
 

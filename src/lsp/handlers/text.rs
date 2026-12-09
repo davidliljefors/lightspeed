@@ -24,7 +24,11 @@ impl Server {
         let overlay = Overlay(&self.docs, self.index.as_ref());
         let mut paths: Vec<&str> = idx.live_files().map(|(_, f)| f.path.as_str()).collect();
         paths.sort_unstable();
-        let found = textsearch::search(&paths, &|p| overlay.text(p), &matcher, max);
+        let cancel = self.cancel_check();
+        let found = textsearch::search_cancellable(&paths, &|p| overlay.text(p), &matcher, max, &cancel);
+        if cancel() {
+            return Err(super::super::CANCELLED.into());
+        }
 
         let mut matches = Vec::with_capacity(found.hits.len());
         let mut cur: Option<(usize, crate::query::Text, LineIndex, String)> = None;

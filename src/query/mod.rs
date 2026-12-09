@@ -11,10 +11,17 @@
 //! Resolution is deliberately approximate: names are matched lexically and
 //! narrowed by scope, qualifier, member access and call arity.
 
+mod calls;
+mod counterpart;
 mod completion;
 mod consteval;
+pub(crate) mod ctor_syntax;
 mod definition;
 mod hover;
+mod implement;
+mod include;
+mod overrides;
+mod relocate;
 mod locals;
 mod occurrences;
 pub use occurrences::{FileOccurrences, OccurrenceStats};
@@ -25,8 +32,11 @@ mod semantic;
 mod templates;
 pub(crate) mod types;
 
+pub use calls::CallSite;
+pub use implement::{Implementation, Insertion, Replacement};
+pub use include::{IncludeFix, IncludePreview};
 pub use hover::Hover;
-pub use locals::{Local, LocalKind};
+pub use locals::{Local, LocalCompletion, LocalKind};
 pub use refs::SymbolRefs;
 pub use semantic::{MODIFIERS as SEMANTIC_MODIFIERS, SemTok, TOKEN_TYPES as SEMANTIC_TYPES};
 pub use types::signature::{SigHelp, SigInfo};
@@ -58,6 +68,12 @@ impl Text {
 /// Where query code gets file contents; the LSP overlays open buffers on disk.
 pub trait TextSource: Sync {
     fn text(&self, path: &str) -> Option<Text>;
+
+    /// Same as `text`, but verified against the disk where that is cheap enough to do per file
+    /// (whole-project scans), so a change the file watcher missed is never answered from.
+    fn text_checked(&self, path: &str) -> Option<Text> {
+        self.text(path)
+    }
 }
 
 pub struct DiskText;
@@ -86,15 +102,34 @@ fn sig_tokens(text: &str) -> Vec<Token> {
 /// Byte range of the identifier touching `offset`.
 pub fn identifier_at(text: &str, offset: u32) -> Option<(u32, u32)> {
     let toks = sig_tokens(text);
-    let t = &toks[ident_at(&toks, offset)?];
+    let t = &toks[ident_at(&toks, text, offset)?];
     Some((t.start, t.start + t.len))
 }
 
-/// Index of the identifier token touching `offset`.
-fn ident_at(toks: &[Token], offset: u32) -> Option<usize> {
-    let i = toks.partition_point(|t| t.start <= offset).checked_sub(1)?;
+/// Byte range of the navigable token touching `offset`, including `'~'` on destructors (`~Widget`, `~ /* c */ Widget`).
+pub fn origin_span_at(text: &str, offset: u32) -> Option<(u32, u32)> {
+    let toks = sig_tokens(text);
+    let i = ident_at(&toks, text, offset)?;
     let t = &toks[i];
-    (t.kind == TokenKind::Ident && t.keyword != crate::lexer::Keyword::Reserved && offset <= t.start + t.len).then_some(i)
+    if definition::ctor_refs_enabled()
+        && i > 0
+        && toks[i - 1].kind == TokenKind::Tilde
+        && ctor_syntax::dtor_ident_at(&toks, text, toks[i - 1].start) == Some(i)
+    {
+        return Some((toks[i - 1].start, t.start + t.len));
+    }
+    Some((t.start, t.start + t.len))
+}
+
+/// Index of the identifier token touching `offset` (stepping past `'~'` on `~ClassName`).
+fn ident_at(toks: &[Token], text: &str, offset: u32) -> Option<usize> {
+    if let Some(i) = toks.partition_point(|t| t.start <= offset).checked_sub(1) {
+        let t = &toks[i];
+        if t.kind == TokenKind::Ident && t.keyword != crate::lexer::Keyword::Reserved && offset <= t.start + t.len {
+            return Some(i);
+        }
+    }
+    definition::ctor_refs_enabled().then(|| ctor_syntax::dtor_ident_at(toks, text, offset)).flatten()
 }
 
 /// Using-directives and namespace aliases in effect at one point: those in
@@ -165,39 +200,144 @@ fn call_arity(toks: &[Token], open: usize) -> u32 {
     if empty { 0 } else { commas + 1 }
 }
 
+static NEXT_QUERY_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+struct CachedScopeCursor {
+    key: Option<(u64, usize, usize, usize, usize, bool)>,
+    path: String,
+    cursor: crate::scope_decls::ScopeDeclCursor,
+}
+
+impl Default for CachedScopeCursor {
+    fn default() -> Self {
+        Self { key: None, path: String::new(), cursor: crate::scope_decls::ScopeDeclCursor::new(false) }
+    }
+}
+
+thread_local! {
+    /// Per-thread resumable `scope_decls` cursor keyed by `(query_id, toks, text, exported)` so
+    /// sequential lookups advance in O(Δtokens) without cross-thread contention in `par_iter`.
+    static SCOPE_DECL_CURSOR: std::cell::RefCell<CachedScopeCursor> = std::cell::RefCell::new(CachedScopeCursor::default());
+}
+
 pub struct Query<'a> {
     pub idx: &'a Index,
     pub texts: &'a dyn TextSource,
+    pub(super) query_id: u64,
+    /// Polled by long scans; once it returns true the answer is partial and must be discarded.
+    cancel: Option<&'a (dyn Fn() -> bool + Sync)>,
     /// Member accesses whose receiver type is unknown, and qualified names whose qualifier resolves to nothing,
     /// match every same-named symbol, and the answer only depends on the name, arity and which of the two it is;
     /// thousands of such sites in one request share it. Lives as long as this
     /// `Query`, which borrows the index and so can never outlive an index change.
     unknown_receiver: std::sync::Mutex<std::collections::HashMap<(crate::symbols::NameId, Option<u32>, bool), Arc<Vec<SymbolId>>>>,
+    /// Per-file elementary-interval table `(start, innermost_symbol)` for O(log S) `scopes_at`.
+    file_scopes: std::sync::RwLock<std::collections::HashMap<usize, Arc<Vec<(u32, Option<SymbolId>)>>>>,
 }
 
 impl<'a> Query<'a> {
     pub fn new(idx: &'a Index, texts: &'a dyn TextSource) -> Self {
-        Self { idx, texts, unknown_receiver: Default::default() }
+        let query_id = NEXT_QUERY_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self {
+            idx,
+            texts,
+            query_id,
+            cancel: None,
+            unknown_receiver: Default::default(),
+            file_scopes: Default::default(),
+        }
+    }
+
+    pub fn with_cancel(mut self, cancel: &'a (dyn Fn() -> bool + Sync)) -> Self {
+        self.cancel = Some(cancel);
+        self
+    }
+
+    pub(crate) fn cancelled(&self) -> bool {
+        self.cancel.is_some_and(|c| c())
+    }
+
+    /// `scope_decls::scan` using a thread-local resumable cursor keyed by `(query_id, path, toks, text, exported)`.
+    pub(super) fn scope_decls_at(&self, path: &str, toks: &[Token], text: &str, at: usize, exported: bool) -> crate::scope_decls::ScopeDecls {
+        let key = Some((self.query_id, toks.as_ptr() as usize, toks.len(), text.as_ptr() as usize, text.len(), exported));
+        SCOPE_DECL_CURSOR.with(|cell| {
+            let mut guard = cell.borrow_mut();
+            if guard.key != key || guard.path != path || !guard.cursor.can_advance_to(at, exported) {
+                guard.key = key;
+                guard.path.clear();
+                guard.path.push_str(path);
+                guard.cursor.reset(exported);
+            }
+            guard.cursor.advance_to(toks, text, at);
+            guard.cursor.snapshot()
+        })
+    }
+
+    /// Builds a sorted `(offset, best_symbol)` table covering all symbol extents in `fi`.
+    /// Each entry applies to `[offset, next_offset)` with the exact tie-breaking of a linear
+    /// `file_symbols(fi)` scan (shortest extent, breaking ties by highest `SymbolId`).
+    fn build_scope_table(&self, fi: usize) -> Vec<(u32, Option<SymbolId>)> {
+        use std::cmp::Reverse;
+        use std::collections::BinaryHeap;
+
+        let db = &self.idx.db;
+        let mut intervals: Vec<(u32, u32, SymbolId)> = Vec::new();
+        let mut pts: Vec<u32> = Vec::new();
+        for id in self.idx.file_symbols(fi) {
+            let s = db.symbol(id);
+            if s.extent_start < s.extent_end {
+                intervals.push((s.extent_start, s.extent_end, id));
+                pts.push(s.extent_start);
+                pts.push(s.extent_end);
+            }
+        }
+        if intervals.is_empty() {
+            return Vec::new();
+        }
+        intervals.sort_unstable_by_key(|&(start, _, id)| (start, id));
+        pts.sort_unstable();
+        pts.dedup();
+
+        let mut heap: BinaryHeap<(Reverse<u32>, SymbolId, u32)> = BinaryHeap::new();
+        let mut table: Vec<(u32, Option<SymbolId>)> = Vec::with_capacity(pts.len());
+        let mut next_iv = 0usize;
+        for p in pts {
+            while next_iv < intervals.len() && intervals[next_iv].0 == p {
+                let (start, end, id) = intervals[next_iv];
+                heap.push((Reverse(end - start), id, end));
+                next_iv += 1;
+            }
+            while heap.peek().is_some_and(|&(_, _, end)| end <= p) {
+                heap.pop();
+            }
+            let best = heap.peek().map(|&(_, id, _)| id);
+            if table.last().is_none_or(|&(_, prev)| prev != best) {
+                table.push((p, best));
+            }
+        }
+        table
     }
 
     /// Scope declarations enclosing `offset`, innermost first. Out-of-line
     /// definitions contribute their class through the in-class declaration.
     pub fn scopes_at(&self, fi: Option<usize>, offset: u32) -> Vec<SymbolId> {
         let (db, hier) = (&self.idx.db, &self.idx.hier);
-        let mut best: Option<(u32, SymbolId)> = None;
-        if let Some(fi) = fi {
-            for id in self.idx.file_symbols(fi) {
-                let s = db.symbol(id);
-                if s.extent_start <= offset && offset < s.extent_end {
-                    let len = s.extent_end - s.extent_start;
-                    if best.is_none_or(|(l, _)| len <= l) {
-                        best = Some((len, id));
-                    }
+        let best = if let Some(fi) = fi {
+            let cached = self.file_scopes.read().unwrap().get(&fi).cloned();
+            let table = match cached {
+                Some(t) => t,
+                None => {
+                    let built = Arc::new(self.build_scope_table(fi));
+                    self.file_scopes.write().unwrap().insert(fi, built.clone());
+                    built
                 }
-            }
-        }
+            };
+            table.partition_point(|&(start, _)| start <= offset).checked_sub(1).and_then(|k| table[k].1)
+        } else {
+            None
+        };
         let mut out = Vec::new();
-        let mut cur = best.map(|(_, id)| hier.canonical(id));
+        let mut cur = best.map(|id| hier.canonical(id));
         while let Some(x) = cur {
             if db.symbol(x).kind.is_scope() {
                 out.push(x);
@@ -217,22 +357,81 @@ impl<'a> Query<'a> {
         (scopes.to_vec(), bases)
     }
 
+    /// For a destructor symbol `id`, lexes past `'~'` and any trivia/comments to the real identifier span `(start, end)`.
+    pub(super) fn dtor_ident_range(&self, id: SymbolId) -> Option<(u32, u32)> {
+        let s = self.idx.db.symbol(id);
+        if s.kind != crate::symbols::SymbolKind::Destructor {
+            return None;
+        }
+        let path = self.idx.db.files.path(s.file);
+        let text = self.texts.text(path)?;
+        let src = text.as_str();
+        let base = s.name_offset as usize;
+        let tail = src.get(base..src.len().min(s.extent_end as usize))?;
+        let mut lex = crate::lexer::Lexer::new(tail);
+        let first = lex.next()?;
+        if first.kind != TokenKind::Tilde {
+            return None;
+        }
+        loop {
+            let tok = lex.next()?;
+            if tok.kind == TokenKind::Comment {
+                continue;
+            }
+            if tok.kind == TokenKind::Ident {
+                return Some((s.name_offset + tok.start, s.name_offset + tok.end()));
+            }
+            return None;
+        }
+    }
+
+    /// Full name span of `id` in its declaring file (spanning `'~'` through the end of the identifier on spaced/commented destructors).
+    pub(crate) fn symbol_name_range(&self, id: SymbolId) -> (u32, u32) {
+        let s = self.idx.db.symbol(id);
+        if definition::ctor_refs_enabled()
+            && s.kind == crate::symbols::SymbolKind::Destructor
+            && let Some((_, end)) = self.dtor_ident_range(id)
+        {
+            return (s.name_offset, end);
+        }
+        if s.kind.is_record() && self.idx.db.name(id).starts_with("<anon ") {
+            let len = self
+                .texts
+                .text(self.idx.db.files.path(s.file))
+                .and_then(|t| t.as_str().get(s.name_offset as usize..).and_then(|tail| crate::lexer::Lexer::new(tail).next()).map(|tok| tok.len))
+                .unwrap_or(match s.kind {
+                    crate::symbols::SymbolKind::Struct => 6,
+                    crate::symbols::SymbolKind::Class | crate::symbols::SymbolKind::Union => 5,
+                    _ => 0,
+                });
+            return (s.name_offset, s.name_offset.saturating_add(len).min(s.extent_end));
+        }
+        self.idx.db.name_range(id)
+    }
+
     /// Where `id`'s name is written.
     pub fn location(&self, id: SymbolId) -> Option<Location> {
         let s = self.idx.db.symbol(id);
         let file = self.idx.file_index(self.idx.db.files.path(s.file))?;
-        let (start, end) = self.idx.db.name_range(id);
+        let (start, end) = self.symbol_name_range(id);
         Some(Location { file: file as u32, start, end })
     }
 
     /// The class (or struct/union) named at `offset`, at a declaration or a use;
-    /// type aliases are followed to their record.
+    /// type aliases and constructors/destructors are followed to their record.
     pub fn class_at(&self, path: &str, text: &str, offset: u32) -> Option<SymbolId> {
         let db = &self.idx.db;
         let ids: Vec<SymbolId> = self.symbol_at(path, offset).into_iter().chain(self.definition(path, text, offset)).collect();
         ids.into_iter().find_map(|id| {
             let id = self.idx.hier.canonical(id);
-            if db.symbol(id).kind.is_record() { Some(id) } else { self.resolve_records([id]).first().copied() }
+            let s = db.symbol(id);
+            if s.kind.is_record() {
+                Some(id)
+            } else if definition::ctor_refs_enabled() && matches!(s.kind, crate::symbols::SymbolKind::Constructor | crate::symbols::SymbolKind::Destructor) {
+                s.parent.map(|p| self.idx.hier.canonical(p)).filter(|&p| db.symbol(p).kind.is_record())
+            } else {
+                self.resolve_records([id]).first().copied()
+            }
         })
     }
 
@@ -240,7 +439,7 @@ impl<'a> Query<'a> {
     pub fn symbol_at(&self, path: &str, offset: u32) -> Option<SymbolId> {
         let fi = self.idx.file_index(path)?;
         self.idx.file_symbols(fi).find(|&id| {
-            let (a, b) = self.idx.db.name_range(id);
+            let (a, b) = self.symbol_name_range(id);
             a <= offset && offset <= b
         })
     }
@@ -249,6 +448,9 @@ impl<'a> Query<'a> {
     /// index and scanning only candidate files, in parallel. Because virtual
     /// overrides share a name, references to a base method include its overriders.
     pub fn references(&self, name: &str) -> Vec<Location> {
+        if self.cancelled() {
+            return Vec::new();
+        }
         let files: Vec<(usize, &str)> =
             self.idx.live_files().filter(|(_, f)| f.may_contain(name)).map(|(i, f)| (i, f.path.as_str())).collect();
         let mut out: Vec<Location> = files
@@ -256,6 +458,9 @@ impl<'a> Query<'a> {
             .map_init(
                 || (Vec::<Token>::new(), Vec::<(u32, u32)>::new()),
                 |(toks, occ), &(fi, path)| {
+                    if self.cancelled() {
+                        return Vec::new();
+                    }
                     occ.clear();
                     if let Some(t) = self.texts.text(path) {
                         find_occurrences(t.as_str(), name, toks, occ);
@@ -265,6 +470,9 @@ impl<'a> Query<'a> {
             )
             .flatten_iter()
             .collect();
+        if self.cancelled() {
+            return Vec::new();
+        }
         out.sort_unstable();
         out
     }
