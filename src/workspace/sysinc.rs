@@ -3,7 +3,9 @@
 //! compile_commands.json normally omits them (clang finds the standard
 //! library and the Windows SDK on its own), so we ask the compiler.
 
+use std::collections::HashMap;
 use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock};
 
 /// Parses the `#include <...> search starts here:` block of `-v` output.
 pub fn parse_verbose(stderr: &str) -> Vec<String> {
@@ -35,7 +37,24 @@ fn from_env_include() -> Vec<String> {
 }
 
 /// Built-in include directories of `compiler`, best effort. Empty on failure.
+/// Results are cached in-process per `(compiler, std)` so incremental CDB reloads don't re-spawn the compiler.
 pub fn discover(compiler: &str, std: Option<&str>) -> Vec<String> {
+    static CACHE: OnceLock<Mutex<HashMap<(String, Option<String>), Vec<String>>>> = OnceLock::new();
+    let key = (compiler.to_owned(), std.map(str::to_owned));
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(cached) = guard.get(&key)
+    {
+        return cached.clone();
+    }
+    let dirs = discover_uncached(compiler, std);
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(key, dirs.clone());
+    }
+    dirs
+}
+
+fn discover_uncached(compiler: &str, std: Option<&str>) -> Vec<String> {
     let name = compiler.rsplit('/').next().unwrap_or(compiler).to_ascii_lowercase();
     if name == "cl.exe" || name == "cl" {
         return from_env_include();

@@ -148,6 +148,14 @@ impl Server {
             out.push(reply);
             return;
         }
+        if self.partial_index && matches!(method, "textDocument/rename" | "textDocument/prepareRename") {
+            let reply = match route {
+                Some(&(_, Pending::Busy, _)) => error(id, -32803, "Lightspeed is still indexing; try again in a moment"),
+                _ => respond(id, Value::Null),
+            };
+            out.push(reply);
+            return;
+        }
         let _active = self.cancel.enter(id);
         if method == "textDocument/completion" && self.should_fast_reject_completion(params) {
             out.push(respond(id, json!({"isIncomplete": false, "items": []})));
@@ -161,6 +169,11 @@ impl Server {
         self.apply(defer);
         if !defer {
             self.refresh_stale_target(params);
+        }
+        if method == "textDocument/documentLink"
+            && let Some(path) = params["textDocument"]["uri"].as_str().and_then(uri_to_path)
+        {
+            self.warm_doc_if_needed(&path);
         }
         if self.cancel.is_cancelled() {
             out.push(error(id, -32800, super::CANCELLED));
@@ -240,11 +253,20 @@ impl Server {
         {
             let key = path_key(&path);
             self.docs.insert(key, Doc::new(path.clone(), text, None));
+            if self.building.is_some()
+                && let Ok(mut open) = self.startup_open.lock()
+            {
+                open.insert(key, path.clone());
+            }
             // Index on open so the first query doesn't pay for it; when the content
             // was already indexed (even if another pending file updated), warm the
             // preprocessor snapshot so inactive regions and links are captured.
             self.apply_pending();
-            if let Some(idx) = self.index.as_mut()
+            if self.background {
+                if self.index.is_some() {
+                    self.warm_pending.insert(key);
+                }
+            } else if let Some(idx) = self.index.as_mut()
                 && !idx.has_inactive_regions(&path)
                 && let Some(d) = self.docs.get(&key)
             {
@@ -253,7 +275,7 @@ impl Server {
             if self.regions_dirty {
                 self.regions_dirty = false;
                 self.publish_all_inactive_regions(out);
-            } else {
+            } else if !self.background {
                 self.publish_inactive_regions(&path, out);
             }
         }
@@ -300,9 +322,15 @@ impl Server {
                     self.docs.insert(key, Doc::new(path.clone(), text, indexed));
                 }
             } else {
+                if self.building.is_some() {
+                    self.fs_dirty_during_build.insert(path.clone());
+                }
                 self.fs_dirty.insert(path.clone());
             }
         } else if !self.docs.contains_key(&key) {
+            if self.building.is_some() {
+                self.fs_dirty_during_build.insert(path.clone());
+            }
             self.fs_dirty.insert(path.clone());
         }
         crate::pp::vfs::invalidate_dir_of(&path);
@@ -429,10 +457,18 @@ impl Server {
 
     fn did_close(&mut self, params: &Value) {
         if let Some(path) = params["textDocument"]["uri"].as_str().and_then(uri_to_path) {
-            self.sem.docs.lock().unwrap().remove(&path_key(&path));
-            if self.docs.remove(&path_key(&path)).is_some() {
+            let key = path_key(&path);
+            self.sem.docs.lock().unwrap().remove(&key);
+            self.warm_pending.remove(&key);
+            if let Ok(mut open) = self.startup_open.lock() {
+                open.remove(&key);
+            }
+            if self.docs.remove(&key).is_some() {
                 if let Some(idx) = self.index.as_mut() {
                     idx.forget_links(&path);
+                }
+                if self.building.is_some() {
+                    self.fs_dirty_during_build.insert(path.clone());
                 }
                 self.fs_dirty.insert(path);
             }

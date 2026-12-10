@@ -495,6 +495,11 @@ impl Snapshot {
         None
     }
 
+    /// Returns whether the snapshot has a manifest entry for `(path_key, flags_fp)`.
+    pub fn has_record(&self, path_key: u64, flags_fp: u64) -> bool {
+        self.find(record_key(path_key, flags_fp)).is_some()
+    }
+
     /// Looks up and, if nothing it depends on changed, decodes the record of `path` analysed with `flags_fp`.
     pub fn probe(&self, path: &str, path_key: u64, flags_fp: u64) -> Probe {
         let Some((off, len)) = self.find(record_key(path_key, flags_fp)) else { return Probe::Absent };

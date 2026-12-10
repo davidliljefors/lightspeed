@@ -277,6 +277,7 @@ struct RawEntry<'a> {
 pub enum CompileDbError {
     Load(LoadError),
     Json(serde_json::Error),
+    Bin(String),
 }
 
 impl fmt::Display for CompileDbError {
@@ -284,6 +285,7 @@ impl fmt::Display for CompileDbError {
         match self {
             Self::Load(e) => write!(f, "{e}"),
             Self::Json(e) => write!(f, "invalid compile_commands.json: {e}"),
+            Self::Bin(e) => write!(f, "invalid compile_commands.bin: {e}"),
         }
     }
 }
@@ -311,10 +313,277 @@ fn hash_path(p: &str) -> u64 {
     FxBuildHasher.hash_one(p)
 }
 
+pub const BIN_MAGIC: &[u8; 8] = b"SKCDB001";
+pub const BIN_VERSION: u32 = 1;
+
+/// On-disk header for `compile_commands.bin` (little-endian, shared with Sudoku `compdb_bin.cpp`).
+/// Followed directly by naturally 4-byte-aligned tables, with `string_blob` last:
+/// `string_offsets[string_count + 1]` -> `arg_list_offsets[arg_list_count + 1]`
+/// -> `arg_string_ids[total_args]` -> `entries[entry_count]` -> `string_blob[string_blob_size]`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct BinHeader {
+    pub magic: [u8; 8],
+    pub version: u32,
+    pub flags: u32,
+    pub content_hash: u64,
+    pub string_count: u32,
+    pub arg_list_count: u32,
+    pub entry_count: u32,
+    pub string_blob_size: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct BinEntry {
+    pub file_id: u32,
+    pub dir_id: u32,
+    pub arg_list_id: u32,
+}
+
+const BIN_HEADER_LEN: usize = std::mem::size_of::<BinHeader>();
+const _: () = assert!(BIN_HEADER_LEN == 40);
+const _: () = assert!(std::mem::align_of::<BinHeader>() == 8);
+const _: () = assert!(std::mem::size_of::<BinEntry>() == 12);
+const _: () = assert!(std::mem::align_of::<BinEntry>() == 4);
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x00000100000001b3);
+    }
+    h
+}
+
+/// Zero-copy view when `bytes[off..]` is aligned for `T`, falling back to an owned copy otherwise.
+fn take_pod_slice<'a, T: Copy>(bytes: &'a [u8], off: &mut usize, count: usize) -> Result<Cow<'a, [T]>, CompileDbError> {
+    let byte_len = count.checked_mul(std::mem::size_of::<T>()).ok_or_else(|| CompileDbError::Bin("table size overflow".into()))?;
+    let end = off.checked_add(byte_len).ok_or_else(|| CompileDbError::Bin("offset overflow".into()))?;
+    let slice = bytes.get(*off..end).ok_or_else(|| CompileDbError::Bin("unexpected EOF in table".into()))?;
+    *off = end;
+    if slice.is_empty() {
+        return Ok(Cow::Borrowed(&[]));
+    }
+    if (slice.as_ptr() as usize).is_multiple_of(std::mem::align_of::<T>()) {
+        // SAFETY: `T` is plain-old-data (`u32` or `#[repr(C)] BinEntry`), little-endian host, length and alignment verified.
+        let typed = unsafe { std::slice::from_raw_parts(slice.as_ptr().cast::<T>(), count) };
+        Ok(Cow::Borrowed(typed))
+    } else {
+        let mut out = Vec::with_capacity(count);
+        for chunk in slice.chunks_exact(std::mem::size_of::<T>()) {
+            // SAFETY: `chunk` has exact size `size_of::<T>()` and `T: Copy`.
+            out.push(unsafe { std::ptr::read_unaligned(chunk.as_ptr().cast::<T>()) });
+        }
+        Ok(Cow::Owned(out))
+    }
+}
+
+fn push_pod_slice<T: Copy>(out: &mut Vec<u8>, slice: &[T]) {
+    let byte_len = std::mem::size_of_val(slice);
+    // SAFETY: `T` has no padding bytes (`BinHeader`, `BinEntry`, `u32`).
+    let bytes = unsafe { std::slice::from_raw_parts(slice.as_ptr().cast::<u8>(), byte_len) };
+    out.extend_from_slice(bytes);
+}
+
+fn looks_like_bin_file(path: &Path) -> bool {
+    if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("bin")) {
+        return true;
+    }
+    use std::io::Read;
+    let Ok(mut f) = std::fs::File::open(path) else { return false };
+    let mut magic = [0u8; 8];
+    f.read_exact(&mut magic).is_ok() && &magic == BIN_MAGIC
+}
+
 impl CompileDb {
     pub fn load(path: impl AsRef<Path>) -> Result<Self, CompileDbError> {
+        let path = path.as_ref();
+        if looks_like_bin_file(path) {
+            let bytes = std::fs::read(path).map_err(|e| CompileDbError::Load(LoadError::Io(e)))?;
+            return Self::from_bin(&bytes);
+        }
         let src = SourceFile::load(path).map_err(CompileDbError::Load)?;
         Self::from_json(src.text())
+    }
+
+    /// Parses a `SKCDB001` v1 binary compile database (interned strings + interned arg lists).
+    pub fn from_bin(bytes: &[u8]) -> Result<Self, CompileDbError> {
+        if bytes.len() < BIN_HEADER_LEN {
+            return Err(CompileDbError::Bin("file too small".into()));
+        }
+        // SAFETY: `bytes.len() >= size_of::<BinHeader>()` and `BinHeader` is `#[repr(C)]` POD.
+        let hdr: BinHeader = unsafe { std::ptr::read_unaligned(bytes.as_ptr().cast::<BinHeader>()) };
+        if &hdr.magic != BIN_MAGIC {
+            return Err(CompileDbError::Bin("bad magic".into()));
+        }
+        if hdr.version != BIN_VERSION {
+            return Err(CompileDbError::Bin(format!("unsupported version {}", hdr.version)));
+        }
+        if fnv1a_64(&bytes[BIN_HEADER_LEN..]) != hdr.content_hash {
+            return Err(CompileDbError::Bin("content hash mismatch".into()));
+        }
+
+        let string_count = hdr.string_count as usize;
+        let arg_list_count = hdr.arg_list_count as usize;
+        let entry_count = hdr.entry_count as usize;
+        let string_blob_size = hdr.string_blob_size as usize;
+
+        let mut off = BIN_HEADER_LEN;
+        let string_offsets = take_pod_slice::<u32>(bytes, &mut off, string_count + 1)?;
+        if string_offsets.first().copied() != Some(0) || string_offsets.last().copied() != Some(string_blob_size as u32) {
+            return Err(CompileDbError::Bin("invalid string offset bounds".into()));
+        }
+
+        let arg_list_offsets = take_pod_slice::<u32>(bytes, &mut off, arg_list_count + 1)?;
+        if arg_list_offsets.first().copied() != Some(0) {
+            return Err(CompileDbError::Bin("invalid arg list offset start".into()));
+        }
+        let total_args = *arg_list_offsets.last().unwrap() as usize;
+        let arg_string_ids = take_pod_slice::<u32>(bytes, &mut off, total_args)?;
+        for &sid in arg_string_ids.iter() {
+            if (sid as usize) >= string_count {
+                return Err(CompileDbError::Bin("arg string id out of bounds".into()));
+            }
+        }
+        for w in arg_list_offsets.windows(2) {
+            if w[0] > w[1] || (w[1] as usize) > total_args {
+                return Err(CompileDbError::Bin("invalid arg list offset range".into()));
+            }
+        }
+
+        let raw_entries = take_pod_slice::<BinEntry>(bytes, &mut off, entry_count)?;
+
+        let blob_end = off.checked_add(string_blob_size).ok_or_else(|| CompileDbError::Bin("blob overflow".into()))?;
+        let string_blob = bytes.get(off..blob_end).ok_or_else(|| CompileDbError::Bin("truncated string blob".into()))?;
+        if blob_end != bytes.len() {
+            return Err(CompileDbError::Bin("trailing bytes".into()));
+        }
+
+        let mut strings: Vec<&str> = Vec::with_capacity(string_count);
+        for w in string_offsets.windows(2) {
+            let (s, e) = (w[0] as usize, w[1] as usize);
+            if s > e || e > string_blob_size {
+                return Err(CompileDbError::Bin("invalid string offset range".into()));
+            }
+            let str_slice = std::str::from_utf8(&string_blob[s..e]).map_err(|_| CompileDbError::Bin("invalid UTF-8 in string table".into()))?;
+            strings.push(str_slice);
+        }
+
+        // Deduplicate (dir_id, arg_list_id) so parse_args only runs once per unique project config.
+        let mut pair_to_idx: hashbrown::HashMap<(u32, u32), usize, FxBuildHasher> = Default::default();
+        let mut unique_pairs: Vec<(u32, u32)> = Vec::new();
+        let mut entry_pairs: Vec<(u32, u32, usize)> = Vec::with_capacity(entry_count);
+        for &e in raw_entries.iter() {
+            if (e.file_id as usize) >= string_count || (e.dir_id as usize) >= string_count || (e.arg_list_id as usize) >= arg_list_count {
+                return Err(CompileDbError::Bin("entry id out of bounds".into()));
+            }
+            let pair_idx = *pair_to_idx.entry((e.dir_id, e.arg_list_id)).or_insert_with(|| {
+                let idx = unique_pairs.len();
+                unique_pairs.push((e.dir_id, e.arg_list_id));
+                idx
+            });
+            entry_pairs.push((e.file_id, e.dir_id, pair_idx));
+        }
+
+        let parsed_pairs: Vec<(FlagSet, u64)> = unique_pairs
+            .par_iter()
+            .map(|&(dir_id, arg_list_id)| {
+                let a0 = arg_list_offsets[arg_list_id as usize] as usize;
+                let a1 = arg_list_offsets[arg_list_id as usize + 1] as usize;
+                let args: Vec<String> = arg_string_ids[a0..a1].iter().map(|&sid| strings[sid as usize].to_owned()).collect();
+                let flags = parse_args(&args, strings[dir_id as usize]);
+                let hash = flags.hash();
+                (flags, hash)
+            })
+            .collect();
+
+        let mut db = Self::default();
+        let mut ids: hashbrown::HashMap<u64, FlagsId, FxBuildHasher> = Default::default();
+        let mut pair_to_flag_id: Vec<(FlagsId, u64)> = Vec::with_capacity(parsed_pairs.len());
+        for (flags, hash) in parsed_pairs {
+            let id = match ids.get(&hash) {
+                Some(&id) if db.flag_sets[id] == flags => id,
+                _ => {
+                    let id = db.flag_sets.push(flags);
+                    db.flag_hashes.push(hash);
+                    ids.insert(hash, id);
+                    id
+                }
+            };
+            pair_to_flag_id.push((id, hash));
+        }
+
+        db.entries.reserve(entry_count);
+        for (file_id, dir_id, pair_idx) in entry_pairs {
+            let (flags, flags_hash) = pair_to_flag_id[pair_idx];
+            let file = absolutize(strings[dir_id as usize], strings[file_id as usize]);
+            db.entries.push(CompileEntry { file, flags, flags_hash });
+        }
+        db.build_file_index();
+        Ok(db)
+    }
+
+    /// Encodes `(file, directory, arguments)` entries into `SKCDB001` v1 binary format.
+    pub fn encode_bin<'a>(entries: &[(&'a str, &'a str, &'a [&'a str])]) -> Vec<u8> {
+        let mut str_map: hashbrown::HashMap<&'a str, u32, FxBuildHasher> = Default::default();
+        let mut str_offsets: Vec<u32> = vec![0];
+        let mut str_blob: Vec<u8> = Vec::new();
+        let mut intern_str = |s: &'a str| -> u32 {
+            if let Some(&id) = str_map.get(s) {
+                return id;
+            }
+            let id = (str_offsets.len() - 1) as u32;
+            str_blob.extend_from_slice(s.as_bytes());
+            str_offsets.push(str_blob.len() as u32);
+            str_map.insert(s, id);
+            id
+        };
+
+        let mut arg_list_map: hashbrown::HashMap<Vec<u32>, u32, FxBuildHasher> = Default::default();
+        let mut arg_list_offsets: Vec<u32> = vec![0];
+        let mut arg_string_ids: Vec<u32> = Vec::new();
+        let mut encoded_entries: Vec<BinEntry> = Vec::with_capacity(entries.len());
+
+        for &(file, dir, args) in entries {
+            let file_id = intern_str(file);
+            let dir_id = intern_str(dir);
+            let trimmed = if args.len() > 1 && args.last().copied() == Some(file) { &args[..args.len() - 1] } else { args };
+            let arg_ids: Vec<u32> = trimmed.iter().map(|&a| intern_str(a)).collect();
+            let list_id = match arg_list_map.get(&arg_ids) {
+                Some(&id) => id,
+                None => {
+                    let id = (arg_list_offsets.len() - 1) as u32;
+                    arg_string_ids.extend_from_slice(&arg_ids);
+                    arg_list_offsets.push(arg_string_ids.len() as u32);
+                    arg_list_map.insert(arg_ids, id);
+                    id
+                }
+            };
+            encoded_entries.push(BinEntry { file_id, dir_id, arg_list_id: list_id });
+        }
+
+        let mut payload = Vec::new();
+        push_pod_slice(&mut payload, &str_offsets);
+        push_pod_slice(&mut payload, &arg_list_offsets);
+        push_pod_slice(&mut payload, &arg_string_ids);
+        push_pod_slice(&mut payload, &encoded_entries);
+        payload.extend_from_slice(&str_blob);
+
+        let hdr = BinHeader {
+            magic: *BIN_MAGIC,
+            version: BIN_VERSION,
+            flags: 0,
+            content_hash: fnv1a_64(&payload),
+            string_count: (str_offsets.len() - 1) as u32,
+            arg_list_count: (arg_list_offsets.len() - 1) as u32,
+            entry_count: encoded_entries.len() as u32,
+            string_blob_size: str_blob.len() as u32,
+        };
+        let mut out = Vec::with_capacity(BIN_HEADER_LEN + payload.len());
+        push_pod_slice(&mut out, std::slice::from_ref(&hdr));
+        out.extend_from_slice(&payload);
+        out
     }
 
     /// Loads a generated `.ninja` build file (see [`crate::workspace::ninja`]).
@@ -440,6 +709,43 @@ impl CompileDb {
             }
         }
         total
+    }
+
+    /// Returns a subset `CompileDb` containing only entries for `paths`.
+    /// Paths not directly listed (e.g. headers) inherit the flag set of the
+    /// nearest entry by longest common path prefix.
+    pub fn subset_for(&self, paths: &[String]) -> Self {
+        let mut out = Self::default();
+        if self.entries.is_empty() || paths.is_empty() {
+            return out;
+        }
+        let mut flag_map: hashbrown::HashMap<FlagsId, FlagsId, FxBuildHasher> = hashbrown::HashMap::default();
+        for raw in paths {
+            let mut p = raw.clone();
+            crate::pp::vfs::normalize_path(&mut p);
+            let h = hash_path(&p);
+            if out.by_file.find(h, |&j| out.entries[j as usize].file == p).is_some() {
+                continue;
+            }
+            let src_idx = self
+                .index_of(&p)
+                .or_else(|| self.entries.iter().position(|e| e.file.eq_ignore_ascii_case(&p)))
+                .or_else(|| {
+                    let common = |a: &str, b: &str| a.bytes().zip(b.bytes()).take_while(|(x, y)| x.eq_ignore_ascii_case(y)).count();
+                    self.entries.iter().enumerate().max_by_key(|(_, e)| common(&e.file, &p)).map(|(i, _)| i)
+                });
+            let Some(src_idx) = src_idx else { continue };
+            let src = &self.entries[src_idx];
+            let new_fid = *flag_map.entry(src.flags).or_insert_with(|| {
+                let fid = out.flag_sets.push(self.flag_sets[src.flags].clone());
+                out.flag_hashes.push(self.flag_hashes[src.flags]);
+                fid
+            });
+            let idx = out.entries.len() as u32;
+            out.entries.push(CompileEntry { file: p, flags: new_fid, flags_hash: src.flags_hash });
+            out.by_file.insert_unique(h, idx, |&j| hash_path(&out.entries[j as usize].file));
+        }
+        out
     }
 }
 
@@ -594,5 +900,60 @@ mod tests {
         assert_eq!(db.entries.len(), 3000);
         assert_eq!(db.flag_sets.len(), 12);
         assert!(db.get("/work/engine/src/file1234.cpp").is_some());
+    }
+
+    #[test]
+    fn subset_for_picks_exact_tu_and_nearest_header_flags() {
+        let json = r#"[
+          {"directory":"/p","file":"/p/mod_a/a.cpp","command":"clang++ -DMOD_A -Iinc_a -c mod_a/a.cpp"},
+          {"directory":"/p","file":"/p/mod_b/b.cpp","command":"clang++ -DMOD_B -Iinc_b -c mod_b/b.cpp"}
+        ]"#;
+        let db = CompileDb::from_json(json).unwrap();
+        assert!(db.subset_for(&[]).entries.is_empty());
+
+        let sub = db.subset_for(&[
+            "/p/mod_a/a.cpp".into(),
+            "/p/mod_a/a.cpp".into(), // duplicate
+            "/p/mod_b/sub/header.h".into(),
+        ]);
+        assert_eq!(sub.entries.len(), 2);
+        let a = sub.get("/p/mod_a/a.cpp").unwrap();
+        assert_eq!(sub.flags(a).macros[0].name, "MOD_A");
+        let h = sub.get("/p/mod_b/sub/header.h").unwrap();
+        assert_eq!(sub.flags(h).macros[0].name, "MOD_B");
+    }
+
+    #[test]
+    fn bin_roundtrip_dedupes_and_validates() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin_path = dir.path().join("compile_commands.bin");
+        let args_a = ["cl.exe", "/I", "inc_a", "/DMOD_A=1", "/std:c++20"];
+        let args_b = ["cl.exe", "/I", "inc_b", "/DMOD_B=2", "/std:c++20"];
+        let bytes = CompileDb::encode_bin(&[
+            ("a1.cpp", "/p", &args_a),
+            ("a2.cpp", "/p", &args_a),
+            ("b1.cpp", "/p", &args_b),
+        ]);
+        std::fs::write(&bin_path, &bytes).unwrap();
+
+        let db = CompileDb::load(&bin_path).unwrap();
+        assert_eq!(db.entries.len(), 3);
+        assert_eq!(db.flag_sets.len(), 2, "a1 and a2 share deduplicated flag set");
+        assert_eq!(db.entries[0].flags, db.entries[1].flags);
+        assert_ne!(db.entries[0].flags, db.entries[2].flags);
+        let a1 = db.get("/p/a1.cpp").unwrap();
+        assert_eq!(db.flags(a1).macros[0].name, "MOD_A");
+        assert_eq!(db.flags(a1).macros[0].value.as_deref(), Some("1"));
+        let b1 = db.get("/p/b1.cpp").unwrap();
+        assert_eq!(db.flags(b1).macros[0].name, "MOD_B");
+
+        // Corrupted payload byte must fail content hash validation.
+        let mut bad = bytes.clone();
+        *bad.last_mut().unwrap() ^= 0xff;
+        assert!(matches!(CompileDb::from_bin(&bad), Err(CompileDbError::Bin(_))));
+        // Bad magic must fail.
+        let mut bad_magic = bytes;
+        bad_magic[0] = b'X';
+        assert!(matches!(CompileDb::from_bin(&bad_magic), Err(CompileDbError::Bin(_))));
     }
 }

@@ -81,8 +81,10 @@ impl Server {
         loop {
             self.tick_progress(&mut out);
             // Leftover file changes (a branch switch) are worked off in slices between requests.
-            let wait = if (!self.fs_dirty.is_empty() || self.index.as_ref().is_some_and(|i| i.has_queued_stale())) && self.building.is_none() {
+            let wait = if (!self.fs_dirty.is_empty() || self.index.as_ref().is_some_and(|i| i.has_queued_stale())) && self.index.is_some() {
                 Duration::from_millis(1)
+            } else if !self.warm_pending.is_empty() && self.index.is_some() {
+                Duration::from_millis(25)
             } else if self.building.is_some() {
                 Duration::from_millis(100)
             } else {
@@ -125,36 +127,44 @@ impl Server {
                         let mut p = p.to_owned();
                         normalize_path(&mut p);
                         self.inc_cache.invalidate_dir_of(&p);
+                        if self.building.is_some() {
+                            self.fs_dirty_during_build.insert(p.clone());
+                        }
                         self.fs_dirty.insert(p);
                     }
                 }
                 Ok(Msg::Rescan) => {
                     self.inc_cache.clear();
+                    if self.building.is_some() {
+                        self.rescan_after_build = true;
+                    }
                     // The watcher lost events: compare every stored file with the disk.
                     if let Some(idx) = self.index.as_ref() {
                         let stale = idx.texts.stale_paths();
                         crate::log!("lightspeed: file watcher lost events; {} changed files found", stale.len());
                         for mut p in stale {
                             normalize_path(&mut p);
+                            if self.building.is_some() {
+                                self.fs_dirty_during_build.insert(p.clone());
+                            }
                             self.fs_dirty.insert(p);
                         }
                     }
                 }
+                Ok(Msg::CdbChanged) => {
+                    // Coalesce bursty filesystem events from an atomic rename.
+                    queue.retain(|m| !matches!(m, Msg::CdbChanged));
+                    if self.building.is_some() {
+                        self.cdb_reload_after_build = true;
+                    } else {
+                        self.reload_cdb(&mut out);
+                    }
+                }
+                Ok(Msg::PartialIndex(idx, ms)) => {
+                    self.install_partial_index(*idx, ms, &mut out);
+                }
                 Ok(Msg::Indexed(idx, ms)) => {
-                    self.install_index(*idx, ms);
-                    self.building = None;
-                    if std::mem::take(&mut self.progress_started) {
-                        out.push(json!({"jsonrpc": "2.0", "method": "$/progress", "params": {"token": PROGRESS_TOKEN, "value": {"kind": "end", "message": "done"}}}));
-                    }
-                    // Buffers opened while the build ran.
-                    self.apply_pending();
-                    self.refresh_tokens(&mut out);
-                    if let Some(idx) = self.index.as_mut() {
-                        for d in self.docs.values() {
-                            idx.warm(&d.path, &d.text);
-                        }
-                    }
-                    self.publish_all_inactive_regions(&mut out);
+                    self.finish_full_index(*idx, ms, &mut out);
                 }
                 Ok(Msg::Eof) | Err(RecvTimeoutError::Disconnected) => return i32::from(!self.shutdown),
                 Err(RecvTimeoutError::Timeout) => {
@@ -165,7 +175,10 @@ impl Server {
                             self.refresh_tokens(&mut out);
                         }
                         self.publish_all_inactive_regions(&mut out);
-                    } else if let Some(idx) = self.index.as_mut()
+                    } else if self.warm_one_pending(&mut out) {
+                        // Warmed one open document while idle; return to the loop so client requests aren't delayed.
+                    } else if !self.partial_index
+                        && let Some(idx) = self.index.as_mut()
                         && idx.maintain()
                     {
                         crate::log!("lightspeed: compacted the index while idle");
@@ -217,6 +230,181 @@ impl Server {
         }}}));
     }
 
+    pub(in crate::lsp) fn install_partial_index(&mut self, idx: Index, ms: f64, out: &mut Vec<Value>) {
+        // Never overwrite an already-installed full index with a late partial build.
+        if self.building.is_none() {
+            return;
+        }
+        crate::log!("lightspeed: partial index ready ({} files, {} symbols) in {:.0} ms", idx.live_files().count(), idx.db.len(), ms);
+        self.index = Some(idx);
+        self.partial_index = true;
+        for d in self.docs.values_mut() {
+            d.dirty = true;
+            d.indexed = None;
+        }
+        self.apply_pending();
+        self.refresh_tokens(out);
+        self.warm_pending.clear();
+        for &k in self.docs.keys() {
+            self.warm_pending.insert(k);
+        }
+    }
+
+    pub(in crate::lsp) fn finish_full_index(&mut self, idx: Index, ms: f64, out: &mut Vec<Value>) {
+        self.install_index(idx, ms);
+        self.partial_index = false;
+        self.building = None;
+        if let Ok(mut open) = self.startup_open.lock() {
+            open.clear();
+        }
+        if std::mem::take(&mut self.progress_started) {
+            out.push(json!({"jsonrpc": "2.0", "method": "$/progress", "params": {"token": PROGRESS_TOKEN, "value": {"kind": "end", "message": "done"}}}));
+        }
+        // Replay disk changes and watcher overflows observed while the full build ran.
+        self.fs_dirty.extend(self.fs_dirty_during_build.drain());
+        if std::mem::take(&mut self.rescan_after_build)
+            && let Some(idx) = self.index.as_ref()
+        {
+            for mut p in idx.texts.stale_paths() {
+                normalize_path(&mut p);
+                self.fs_dirty.insert(p);
+            }
+        }
+        // Force every open buffer to be reconciled against the newly installed full index,
+        // even if an earlier edit was already applied to the throwaway partial index.
+        for d in self.docs.values_mut() {
+            d.dirty = true;
+            d.indexed = None;
+        }
+        self.apply_pending();
+        self.refresh_tokens(out);
+        self.warm_pending.clear();
+        if self.background {
+            for &k in self.docs.keys() {
+                self.warm_pending.insert(k);
+            }
+        } else {
+            if let Some(idx) = self.index.as_mut() {
+                for d in self.docs.values() {
+                    idx.warm(&d.path, &d.text);
+                }
+            }
+            self.publish_all_inactive_regions(out);
+        }
+        if std::mem::take(&mut self.cdb_reload_after_build) {
+            self.reload_cdb(out);
+        }
+    }
+
+    /// Incrementally applies changes from the active compile database on disk.
+    /// Small diffs (<= 256 TUs) patch the live index in place without restarting or
+    /// re-indexing unchanged TUs; large diffs trigger a clean two-stage rebuild.
+    pub(in crate::lsp) fn reload_cdb(&mut self, out: &mut Vec<Value>) {
+        const INCREMENTAL_MAX_TUS: usize = 256;
+        let Some(cdb_path) = self.cdb_path.clone() else { return };
+        if !cdb_path.is_file() {
+            return;
+        }
+        let use_ninja = self.ninja.is_some();
+        let loaded = if use_ninja { CompileDb::load_ninja(&cdb_path) } else { CompileDb::load(&cdb_path) };
+        let mut new_cdb = match loaded {
+            Ok(db) => db,
+            Err(e) => {
+                crate::log!("lightspeed: CDB reload skipped ({}): {e}", cdb_path.display());
+                return;
+            }
+        };
+        new_cdb.add_system_includes();
+
+        let Some(idx) = self.index.as_mut() else {
+            let root = self.root.clone();
+            self.start_index(root.as_deref());
+            return;
+        };
+
+        let preview = idx.diff_cdb(&new_cdb);
+        if preview.is_empty() {
+            crate::log!("lightspeed: CDB reloaded with 0 TU changes");
+            return;
+        }
+        if preview.dirty_tus.len() + preview.removed_tus.len() > INCREMENTAL_MAX_TUS {
+            crate::log!(
+                "lightspeed: CDB changed {} TUs (> {}); rebuilding index",
+                preview.dirty_tus.len() + preview.removed_tus.len(),
+                INCREMENTAL_MAX_TUS
+            );
+            let root = self.root.clone();
+            self.start_index(root.as_deref());
+            return;
+        }
+
+        let t0 = std::time::Instant::now();
+        let diff = idx.apply_cdb(new_cdb);
+        let mut touched = hashbrown::HashSet::new();
+        for p in diff.dirty_tus.iter().chain(diff.dirty_headers.iter()) {
+            if !touched.insert(path_key(p)) {
+                continue;
+            }
+            let open = self.docs.get(&path_key(p)).map(|d| d.text.clone());
+            idx.update(p, open.as_deref());
+        }
+        idx.flush();
+        crate::log!(
+            "lightspeed: incremental CDB reload ({} dirty TUs, {} dirty headers, {} removed) in {:.1} ms",
+            diff.dirty_tus.len(),
+            diff.dirty_headers.len(),
+            diff.removed_tus.len(),
+            t0.elapsed().as_secs_f64() * 1e3
+        );
+        self.refresh_tokens(out);
+        for &k in self.docs.keys() {
+            self.warm_pending.insert(k);
+        }
+        if !self.background {
+            if let Some(idx) = self.index.as_mut() {
+                for d in self.docs.values() {
+                    idx.warm(&d.path, &d.text);
+                }
+            }
+            self.publish_all_inactive_regions(out);
+        }
+    }
+
+    /// Warms one pending open document while idle, returning true if work was done.
+    pub(in crate::lsp) fn warm_one_pending(&mut self, out: &mut Vec<Value>) -> bool {
+        while let Some(&key) = self.warm_pending.iter().next() {
+            self.warm_pending.remove(&key);
+            let Some((path, text)) = self.docs.get(&key).map(|d| (d.path.clone(), d.text.clone())) else {
+                continue;
+            };
+            let Some(idx) = self.index.as_mut() else {
+                self.warm_pending.clear();
+                return false;
+            };
+            if !idx.has_inactive_regions(&path) {
+                idx.warm(&path, &text);
+            }
+            self.publish_inactive_regions(&path, out);
+            return true;
+        }
+        false
+    }
+
+    /// Ensures `path` has its include links and inactive regions populated before a request
+    /// that relies on them (e.g. `textDocument/documentLink`).
+    pub(in crate::lsp) fn warm_doc_if_needed(&mut self, path: &str) {
+        let key = path_key(path);
+        self.warm_pending.remove(&key);
+        let Some(d) = self.docs.get(&key) else { return };
+        let Some(idx) = self.index.as_mut() else { return };
+        if !idx.has_inactive_regions(&d.path) {
+            idx.warm(&d.path, &d.text);
+            if self.caps.inactive_regions {
+                self.regions_dirty = true;
+            }
+        }
+    }
+
     pub(in crate::lsp) fn install_index(&mut self, idx: Index, ms: f64) {
         crate::log!("lightspeed: indexed {} files, {} symbols in {:.0} ms", idx.live_files().count(), idx.db.len(), ms);
         crate::log!("{}", idx.stats.report(rayon::current_num_threads()));
@@ -246,10 +434,17 @@ impl Server {
         self.root = root.map(|r| r.replace('\\', "/").trim_end_matches('/').to_owned());
         let found = |root: Option<&str>| {
             let root = Path::new(root?);
-            ["compile_commands.json", "build/compile_commands.json", "out/compile_commands.json"]
-                .iter()
-                .map(|r| root.join(r))
-                .find(|p| p.is_file())
+            [
+                "compile_commands.bin",
+                "build/compile_commands.bin",
+                "out/compile_commands.bin",
+                "compile_commands.json",
+                "build/compile_commands.json",
+                "out/compile_commands.json",
+            ]
+            .iter()
+            .map(|r| root.join(r))
+            .find(|p| p.is_file())
         };
         let use_ninja = self.ninja.is_some();
         let cdb_path = match (self.ninja.clone(), self.cdb_hint.clone()) {
@@ -265,8 +460,9 @@ impl Server {
             }
             (None, None) => found(root),
         };
+        self.cdb_path = cdb_path.clone();
         if cdb_path.is_none() && !use_ninja {
-            warning = Some("lightspeed: no compile_commands.json found (workspace root, build/, out/); nothing indexed".into());
+            warning = Some("lightspeed: no compile_commands.bin or compile_commands.json found (workspace root, build/, out/); nothing indexed".into());
         }
         if let Some(w) = &warning {
             eprintln!("{w}");
@@ -285,13 +481,27 @@ impl Server {
         };
         let t0 = std::time::Instant::now();
         let cfg = IndexConfig { cache: cdb_path.as_deref().and_then(crate::store::CacheConfig::for_project), ..IndexConfig::default() };
+        let cdb_watch_path = cdb_path.clone();
         match self.events.clone().filter(|_| self.background) {
             Some(tx) => {
                 let progress = Arc::new(Progress::default());
                 self.building = Some(progress.clone());
+                let startup_open = self.startup_open.clone();
+                let partial_min_tus = self.partial_min_tus;
                 // Parsing a huge compile database must not delay the `initialize` reply.
                 let spawned = std::thread::Builder::new().name("lightspeed-index".into()).stack_size(16 << 20).spawn(move || {
                     let cdb = load(cdb_path);
+                    if cdb.entries.len() >= partial_min_tus {
+                        let open_paths: Vec<String> = startup_open.lock().map(|g| g.values().cloned().collect()).unwrap_or_default();
+                        if !open_paths.is_empty() {
+                            let sub = cdb.subset_for(&open_paths);
+                            if !sub.entries.is_empty() {
+                                let tp = std::time::Instant::now();
+                                let partial = Index::build_with(sub, IndexConfig { cache: None, ..IndexConfig::default() }, None);
+                                let _ = tx.send(Msg::PartialIndex(Box::new(partial), tp.elapsed().as_secs_f64() * 1e3));
+                            }
+                        }
+                    }
                     let idx = Index::build_with(cdb, cfg, Some(&progress));
                     let _ = tx.send(Msg::Indexed(Box::new(idx), t0.elapsed().as_secs_f64() * 1e3));
                 });
@@ -305,7 +515,14 @@ impl Server {
                 self.install_index(idx, t0.elapsed().as_secs_f64() * 1e3);
             }
         }
-        if let (Some(root), Some(tx)) = (root, self.events.clone()) {
+        let cdb_key = cdb_watch_path.as_ref().and_then(|p| p.to_str()).map(|s| {
+            let mut norm = s.to_owned();
+            normalize_path(&mut norm);
+            path_key(&norm)
+        });
+        if self._watcher.is_none()
+            && let (Some(root), Some(tx)) = (root, self.events.clone())
+        {
             use notify::{EventKind, RecursiveMode, Watcher};
             let w = notify::recommended_watcher(move |ev: notify::Result<notify::Event>| {
                 let Ok(ev) = ev else {
@@ -318,8 +535,20 @@ impl Server {
                 if matches!(ev.kind, EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)) {
                     // A removed or renamed directory takes its files with it, and has no extension to filter on.
                     let moved = matches!(ev.kind, EventKind::Remove(_) | EventKind::Modify(notify::event::ModifyKind::Name(_)));
-                    for p in ev.paths.into_iter().filter(|p| is_source_ext(p) || (moved && p.extension().is_none())) {
-                        let _ = tx.send(Msg::Fs(p));
+                    for p in ev.paths {
+                        if let Some(ck) = cdb_key
+                            && let Some(s) = p.to_str()
+                        {
+                            let mut norm = s.to_owned();
+                            normalize_path(&mut norm);
+                            if path_key(&norm) == ck {
+                                let _ = tx.send(Msg::CdbChanged);
+                                continue;
+                            }
+                        }
+                        if is_source_ext(&p) || (moved && p.extension().is_none()) {
+                            let _ = tx.send(Msg::Fs(p));
+                        }
                     }
                 }
             });
@@ -327,6 +556,47 @@ impl Server {
                 && w.watch(Path::new(root), RecursiveMode::Recursive).is_ok()
             {
                 self._watcher = Some(w);
+            }
+        }
+        // Watch the CDB parent directory separately if it lives outside the workspace root (or if no root watcher exists).
+        if self._cdb_watcher.is_none()
+            && let (Some(cdb_p), Some(ck), Some(tx)) = (cdb_watch_path.as_ref(), cdb_key, self.events.clone())
+            && let Some(parent) = cdb_p.parent()
+        {
+            let under_root = self._watcher.is_some()
+                && root.is_some_and(|r| {
+                    let mut nr = r.to_owned();
+                    normalize_path(&mut nr);
+                    let mut np = parent.to_string_lossy().into_owned();
+                    normalize_path(&mut np);
+                    if cfg!(windows) {
+                        np.to_ascii_lowercase().starts_with(&nr.to_ascii_lowercase())
+                    } else {
+                        np.starts_with(&nr)
+                    }
+                });
+            if !under_root {
+                use notify::{EventKind, RecursiveMode, Watcher};
+                let w = notify::recommended_watcher(move |ev: notify::Result<notify::Event>| {
+                    let Ok(ev) = ev else { return };
+                    if matches!(ev.kind, EventKind::Create(_) | EventKind::Modify(_)) {
+                        for p in ev.paths {
+                            if let Some(s) = p.to_str() {
+                                let mut norm = s.to_owned();
+                                normalize_path(&mut norm);
+                                if path_key(&norm) == ck {
+                                    let _ = tx.send(Msg::CdbChanged);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+                if let Ok(mut w) = w
+                    && w.watch(parent, RecursiveMode::NonRecursive).is_ok()
+                {
+                    self._cdb_watcher = Some(w);
+                }
             }
         }
         warning

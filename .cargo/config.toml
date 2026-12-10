@@ -1,3 +1,6 @@
 [env]
 # Default rayon/test threads get 1-2 MB on Windows; deep include trees can need more.
 RUST_MIN_STACK = "16777216"
+
+[target.x86_64-pc-windows-msvc]
+linker = "lld-link.exe"

@@ -290,8 +290,8 @@ const WORKER_MEM_LABELS: [&str; 5] = ["include-resolve memo", "macro tables", "h
 
 /// A worker whose preprocessor output buffers grew past this after a file frees them.
 const OUTPUT_TRIM_BYTES: usize = 48 << 20;
-/// Files analyzed per wave: enough to keep 64+ cores busy through the tail, small enough to cap held results.
-const WAVE_JOBS: usize = 4096;
+/// Bounded channel capacity between analysis workers and the streaming absorber.
+const PIPELINE_CAP: usize = 1024;
 static OUTPUT_TRIMS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Drops the per-thread analysis workers (header caches, macro tables, scratch buffers: gigabytes on a
@@ -604,13 +604,6 @@ impl Index {
         }
     }
 
-    fn fp_of(&self, entry: Option<u32>) -> u64 {
-        match entry {
-            Some(i) => self.flag_fps[self.cdb.entries[i as usize].flags.index()],
-            None => self.default_fp,
-        }
-    }
-
     /// Indexes every compile entry and the headers they include, in parallel.
     pub fn build(cdb: CompileDb, cfg: IndexConfig) -> Self {
         Self::build_with(cdb, cfg, None)
@@ -657,83 +650,213 @@ impl Index {
         if let Some(p) = progress {
             p.total.store(jobs.len() as u32, Relaxed);
         }
-        while !jobs.is_empty() {
-            // Bound the results held between analyze and absorb.
-            let mut rest = jobs.split_off(jobs.len().min(WAVE_JOBS));
-            let t = std::time::Instant::now();
-            let results = idx.analyze_jobs(&jobs, progress, snapshot.as_ref(), cache_cfg.is_some());
-            idx.stats.parallel_wall_ms += t.elapsed().as_secs_f64() * 1e3;
-            idx.stats.waves += 1;
-            let wave_bytes: usize = results.iter().flatten().map(Analysis::heap_bytes).sum();
-            idx.stats.peak_wave_bytes = idx.stats.peak_wave_bytes.max(wave_bytes);
-            if let Some((b, j)) = results.iter().zip(&jobs).filter_map(|(r, j)| Some((r.as_ref()?.heap_bytes(), j))).max_by_key(|x| x.0)
-                && b > idx.stats.biggest_result.0
-            {
-                idx.stats.biggest_result = (b, j.path.clone());
+        let cdb_ro = std::mem::take(&mut idx.cdb);
+        let flag_fps_ro = std::mem::take(&mut idx.flag_fps);
+        let default_fp = idx.default_fp;
+        let generation = idx.generation;
+        let shared = idx.shared.clone();
+        let caching = cache_cfg.is_some();
+        let snap = snapshot.as_ref();
+
+        let mut completed: Vec<(Job, Analysis)> = Vec::with_capacity(jobs.len());
+        let mut deferred: hashbrown::HashMap<u64, Job, FxBuildHasher> = hashbrown::HashMap::default();
+        let collect_result = |idx: &mut Index,
+                              cstats: &mut Option<CacheStats>,
+                              recs: &mut Vec<(u64, RecSrc)>,
+                              spill: &mut Option<store::Spill>,
+                              spill_failed: &mut bool,
+                              seen: &mut hashbrown::HashSet<u64, FxBuildHasher>,
+                              deferred: &mut hashbrown::HashMap<u64, Job, FxBuildHasher>,
+                              completed: &mut Vec<(Job, Analysis)>,
+                              job: Job,
+                              res: Option<Analysis>|
+         -> Vec<Job> {
+            let Some(mut a) = res else {
+                idx.unreadable += 1;
+                return Vec::new();
+            };
+            let b = a.heap_bytes();
+            if b > idx.stats.biggest_result.0 {
+                idx.stats.biggest_result = (b, job.path.clone());
             }
-            idx.stats.rss_after_analyze = crate::base::mem::process_bytes().0.max(idx.stats.rss_after_analyze);
-            let t = std::time::Instant::now();
-            let mut next: Vec<Job> = Vec::new();
-            for (job, res) in jobs.iter().zip(results) {
-                let Some(a) = res else {
-                    idx.unreadable += 1;
-                    continue;
-                };
-                let mut a = a;
-                let [l, p, s, x, d, enc] = a.times.map(u64::from);
-                if let Some(cs) = cstats.as_mut() {
-                    match a.outcome {
-                        Outcome::Hit => cs.hits += 1,
-                        Outcome::Dirty => cs.dirty += 1,
-                        Outcome::Bad => cs.bad += 1,
-                        _ => cs.absent += 1,
-                    }
-                    cs.decode_us += u64::from(a.decode_us);
-                    cs.encode_us += enc;
+            let [l, p, s, x, d, enc] = a.times.map(u64::from);
+            if let Some(cs) = cstats.as_mut() {
+                match a.outcome {
+                    Outcome::Hit => cs.hits += 1,
+                    Outcome::Dirty => cs.dirty += 1,
+                    Outcome::Bad => cs.bad += 1,
+                    _ => cs.absent += 1,
                 }
-                if let Some((k, src)) = a.rec.take() {
-                    if let (RecSrc::Fresh(b), Some(cs)) = (&src, cstats.as_mut()) {
-                        cs.fresh_bytes += b.len() as u64;
-                        if b.len() as u64 > cs.biggest_rec.0 {
-                            cs.biggest_rec = (b.len() as u64, job.path.clone());
+                cs.decode_us += u64::from(a.decode_us);
+                cs.encode_us += enc;
+            }
+            if let Some((k, src)) = a.rec.take() {
+                if let (RecSrc::Fresh(b), Some(cs)) = (&src, cstats.as_mut()) {
+                    cs.fresh_bytes += b.len() as u64;
+                    if b.len() as u64 > cs.biggest_rec.0 {
+                        cs.biggest_rec = (b.len() as u64, job.path.clone());
+                    }
+                }
+                match (src, spill.as_mut()) {
+                    (RecSrc::Fresh(b), Some(s)) => match s.push(&b) {
+                        Ok((off, len)) => recs.push((k, RecSrc::Written { off, len })),
+                        Err(_) => *spill_failed = true,
+                    },
+                    (src, _) => recs.push((k, src)),
+                }
+            }
+            let st = &mut idx.stats;
+            (st.load_us, st.preprocess_us, st.parse_us, st.lex_idents_us) = (st.load_us + l, st.preprocess_us + p, st.parse_us + s, st.lex_idents_us + x);
+            st.scope_us += d;
+            st.slowest.push((l + p + s + x + d, job.path.clone()));
+            if st.slowest.len() > 64 {
+                st.slowest.sort_unstable_by(|a, b| b.cmp(a));
+                st.slowest.truncate(8);
+            }
+            let mut next = Vec::new();
+            if idx.cfg.index_headers {
+                let job_fp = match job.flag_entry {
+                    Some(i) => flag_fps_ro[cdb_ro.entries[i as usize].flags.index()],
+                    None => default_fp,
+                };
+                for h in &a.includes {
+                    let pk = path_key(h);
+                    if seen.contains(&pk) {
+                        continue;
+                    }
+                    // When a warm cache is present, defer headers that miss under this TU's flags
+                    // so a later TU whose flags match the cached record can claim them as a cache hit.
+                    if let Some(s) = snap
+                        && !s.has_record(pk, job_fp)
+                    {
+                        deferred
+                            .entry(pk)
+                            .and_modify(|prev| {
+                                if job.flag_entry < prev.flag_entry {
+                                    prev.flag_entry = job.flag_entry;
+                                }
+                            })
+                            .or_insert_with(|| Job { path: h.clone(), flag_entry: job.flag_entry, is_tu: false });
+                        continue;
+                    }
+                    deferred.remove(&pk);
+                    seen.insert(pk);
+                    next.push(Job { path: h.clone(), flag_entry: job.flag_entry, is_tu: false });
+                    if let Some(p) = progress {
+                        p.total.fetch_add(1, Relaxed);
+                    }
+                }
+            }
+            completed.push((job, a));
+            next
+        };
+
+        let t_pipe = std::time::Instant::now();
+        if !jobs.is_empty() {
+            idx.stats.waves = 1;
+            let pool_threads = rayon::current_num_threads();
+            let in_pool = rayon::current_thread_index().is_some();
+            let n_workers = if in_pool { pool_threads.saturating_sub(1) } else { pool_threads };
+            if n_workers == 0 {
+                let mut queue = std::collections::VecDeque::from(jobs);
+                loop {
+                    while let Some(job) = queue.pop_front() {
+                        let res = analyze_one(&job, &cdb_ro, &flag_fps_ro, default_fp, generation, &shared, snap, caching, progress);
+                        for h in collect_result(&mut idx, &mut cstats, &mut recs, &mut spill, &mut spill_failed, &mut seen, &mut deferred, &mut completed, job, res) {
+                            queue.push_back(h);
                         }
                     }
-                    match (src, spill.as_mut()) {
-                        (RecSrc::Fresh(b), Some(s)) => match s.push(&b) {
-                            Ok((off, len)) => recs.push((k, RecSrc::Written { off, len })),
-                            Err(_) => spill_failed = true,
-                        },
-                        (src, _) => recs.push((k, src)),
+                    if deferred.is_empty() {
+                        break;
                     }
-                }
-                let st = &mut idx.stats;
-                (st.load_us, st.preprocess_us, st.parse_us, st.lex_idents_us) = (st.load_us + l, st.preprocess_us + p, st.parse_us + s, st.lex_idents_us + x);
-                st.scope_us += d;
-                st.slowest.push((l + p + s + x + d, job.path.clone()));
-                if st.slowest.len() > 64 {
-                    st.slowest.sort_unstable_by(|a, b| b.cmp(a));
-                    st.slowest.truncate(8);
-                }
-                let directives = a.directives;
-                let inc = idx.absorb(&job.path, job.flag_entry, job.is_tu, a);
-                if let Some(&i) = idx.by_path.get(&path_key(&job.path)) {
-                    idx.files[i as usize].disk_directives = directives;
-                }
-                if idx.cfg.index_headers {
-                    for h in inc {
-                        if seen.insert(path_key(&h)) {
-                            next.push(Job { path: h, flag_entry: job.flag_entry, is_tu: false });
+                    for (pk, j) in deferred.drain() {
+                        if seen.insert(pk) {
+                            queue.push_back(j);
                             if let Some(p) = progress {
                                 p.total.fetch_add(1, Relaxed);
                             }
                         }
                     }
                 }
+            } else {
+                let initial = jobs.len();
+                let queue = (std::sync::Mutex::new((std::collections::VecDeque::from(jobs), initial)), std::sync::Condvar::new());
+                rayon::scope(|s| {
+                    let (res_tx, res_rx) = std::sync::mpsc::sync_channel::<(Job, Option<Analysis>)>(PIPELINE_CAP);
+                    for _ in 0..n_workers {
+                        let q = &queue;
+                        let tx = res_tx.clone();
+                        let cdb = &cdb_ro;
+                        let fps = &flag_fps_ro;
+                        let sh = &shared;
+                        s.spawn(move |_| {
+                            loop {
+                                let job = {
+                                    let mut g = q.0.lock().unwrap();
+                                    loop {
+                                        if let Some(j) = g.0.pop_front() {
+                                            break Some(j);
+                                        }
+                                        if g.1 == 0 {
+                                            break None;
+                                        }
+                                        g = q.1.wait(g).unwrap();
+                                    }
+                                };
+                                let Some(j) = job else { break };
+                                let res = analyze_one(&j, cdb, fps, default_fp, generation, sh, snap, caching, progress);
+                                if tx.send((j, res)).is_err() {
+                                    break;
+                                }
+                            }
+                        });
+                    }
+                    drop(res_tx);
+                    let mut remaining = initial;
+                    while remaining > 0 {
+                        let Ok((job, res)) = res_rx.recv() else { break };
+                        let mut next = collect_result(&mut idx, &mut cstats, &mut recs, &mut spill, &mut spill_failed, &mut seen, &mut deferred, &mut completed, job, res);
+                        remaining -= 1;
+                        if remaining == 0 && next.is_empty() && !deferred.is_empty() {
+                            for (pk, j) in deferred.drain() {
+                                if seen.insert(pk) {
+                                    next.push(j);
+                                    if let Some(p) = progress {
+                                        p.total.fetch_add(1, Relaxed);
+                                    }
+                                }
+                            }
+                        }
+                        let pushed = next.len();
+                        remaining += pushed;
+                        let mut g = queue.0.lock().unwrap();
+                        g.1 = g.1 - 1 + pushed;
+                        for h in next {
+                            g.0.push_back(h);
+                        }
+                        if g.1 == 0 || pushed > 1 {
+                            queue.1.notify_all();
+                        } else if pushed == 1 {
+                            queue.1.notify_one();
+                        }
+                    }
+                });
             }
-            idx.stats.absorb_wall_ms += t.elapsed().as_secs_f64() * 1e3;
-            rest.append(&mut next);
-            jobs = rest;
+            idx.stats.rss_after_analyze = crate::base::mem::process_bytes().0.max(idx.stats.rss_after_analyze);
         }
+        idx.stats.parallel_wall_ms = t_pipe.elapsed().as_secs_f64() * 1e3;
+        let t_absorb = std::time::Instant::now();
+        completed.sort_unstable_by(|a, b| a.0.path.cmp(&b.0.path));
+        for (job, a) in completed {
+            let directives = a.directives;
+            let _ = idx.absorb(&job.path, job.flag_entry, job.is_tu, a);
+            if let Some(&i) = idx.by_path.get(&path_key(&job.path)) {
+                idx.files[i as usize].disk_directives = directives;
+            }
+        }
+        idx.stats.absorb_wall_ms = t_absorb.elapsed().as_secs_f64() * 1e3;
+        idx.cdb = cdb_ro;
+        idx.flag_fps = flag_fps_ro;
         idx.bulk = false;
         let t = std::time::Instant::now();
         idx.flush();
@@ -753,68 +876,6 @@ impl Index {
         idx.stats.slowest.sort_unstable_by(|a, b| b.cmp(a));
         idx.stats.slowest.truncate(8);
         idx
-    }
-
-    fn analyze_jobs(&self, jobs: &[Job], progress: Option<&Progress>, snap: Option<&Snapshot>, caching: bool) -> Vec<Option<Analysis>> {
-        // One long-lived worker per pool thread (rayon's `map_init` would create
-        // one per work split and throw the header caches away). A new build
-        // generation drops stale caches in case files changed in between.
-        let generation = self.generation;
-        let shared = &self.shared;
-        let cdb = &self.cdb;
-        jobs.par_iter()
-            .map(|j| {
-                let r = (|| {
-                    let fp = self.fp_of(j.flag_entry);
-                    let mut outcome = Outcome::Absent;
-                    if let Some(s) = snap {
-                        let t = std::time::Instant::now();
-                        match s.probe(&j.path, path_key(&j.path), fp) {
-                            Probe::Hit { data, off, len } => {
-                                let d = *data;
-                                return Some(Analysis {
-                                    shard: d.shard,
-                                    idents: d.idents,
-                                    includes: d.includes,
-                                    decls: d.decls,
-                                    content_hash: d.content_hash,
-                                    directives: 0,
-                                    times: [0; 6],
-                                    decode_us: t.elapsed().as_micros() as u32,
-                                    outcome: Outcome::Hit,
-                                    rec: Some((store::record_key(path_key(&j.path), fp), RecSrc::Old { off, len })),
-                                });
-                            }
-                            Probe::Dirty => outcome = Outcome::Dirty,
-                            Probe::Bad => outcome = Outcome::Bad,
-                            Probe::Absent => {}
-                        }
-                    }
-                    let t = std::time::Instant::now();
-                    let src = SourceFile::load(&j.path).ok()?;
-                    let load = t.elapsed().as_micros() as u32;
-                    let (flags, hash) = flags_of(cdb, j.flag_entry);
-                    WORKER.with(|cell| {
-                        let mut slot = cell.borrow_mut();
-                        let (g, w) = slot.get_or_insert_with(|| (generation, Worker::new(shared)));
-                        if *g != generation {
-                            *w = Worker::new(shared);
-                            *g = generation;
-                        }
-                        let mut a = w.analyze(&j.path, src.text(), flags, hash, caching.then_some(fp));
-                        a.times[0] = load;
-                        if caching {
-                            a.outcome = outcome;
-                        }
-                        Some(a)
-                    })
-                })();
-                if let Some(p) = progress {
-                    p.done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                }
-                r
-            })
-            .collect()
     }
 
     /// Writes the next snapshot: records from this build, plus the content
@@ -1297,6 +1358,131 @@ impl Index {
             w.warm("", "", flags, flags.hash());
         });
     }
+}
+
+/// Result of diffing a new `CompileDb` against the currently indexed files.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CdbDiff {
+    /// TUs added or whose compilation flags changed.
+    pub dirty_tus: Vec<String>,
+    /// Headers whose effective compilation flags changed.
+    pub dirty_headers: Vec<String>,
+    /// TUs removed from the compile database.
+    pub removed_tus: Vec<String>,
+}
+
+impl CdbDiff {
+    pub fn is_empty(&self) -> bool {
+        self.dirty_tus.is_empty() && self.dirty_headers.is_empty() && self.removed_tus.is_empty()
+    }
+}
+
+fn nearest_entry_in(cdb: &CompileDb, path: &str) -> Option<u32> {
+    if cdb.entries.is_empty() {
+        return None;
+    }
+    let common = |a: &str, b: &str| a.bytes().zip(b.bytes()).take_while(|(x, y)| x.eq_ignore_ascii_case(y)).count();
+    cdb.entries.iter().enumerate().max_by_key(|(_, e)| common(&e.file, path)).map(|(i, _)| i as u32)
+}
+
+impl Index {
+    /// Computes which TUs/headers would be added, changed, or removed by switching to `new_cdb`.
+    pub fn diff_cdb(&self, new_cdb: &CompileDb) -> CdbDiff {
+        let mut diff = CdbDiff::default();
+        for f in &self.files {
+            if !f.alive {
+                continue;
+            }
+            let old_hash = flags_of(&self.cdb, f.flag_entry).1;
+            if f.is_tu {
+                match new_cdb.index_of(&f.path) {
+                    Some(new_i) => {
+                        if new_cdb.entries[new_i].flags_hash != old_hash {
+                            diff.dirty_tus.push(f.path.clone());
+                        }
+                    }
+                    None => diff.removed_tus.push(f.path.clone()),
+                }
+            } else {
+                let new_entry = f
+                    .flag_entry
+                    .and_then(|old_i| self.cdb.entries.get(old_i as usize))
+                    .and_then(|old_e| new_cdb.index_of(&old_e.file).map(|i| i as u32))
+                    .or_else(|| nearest_entry_in(new_cdb, &f.path));
+                let new_hash = flags_of(new_cdb, new_entry).1;
+                if new_hash != old_hash {
+                    diff.dirty_headers.push(f.path.clone());
+                }
+            }
+        }
+        for e in &new_cdb.entries {
+            let live_tu = self.by_path.get(&path_key(&e.file)).is_some_and(|&i| {
+                let f = &self.files[i as usize];
+                f.alive && f.is_tu
+            });
+            if !live_tu {
+                diff.dirty_tus.push(e.file.clone());
+            }
+        }
+        diff
+    }
+
+    /// Replaces `self.cdb` with `new_cdb`, remapping all unchanged `flag_entry` indices in-place,
+    /// removing TUs dropped from the CDB, and returning the remaining dirty TUs/headers to re-index.
+    pub fn apply_cdb(&mut self, new_cdb: CompileDb) -> CdbDiff {
+        let mut diff = CdbDiff::default();
+        for f in &mut self.files {
+            if !f.alive {
+                continue;
+            }
+            let old_hash = flags_of(&self.cdb, f.flag_entry).1;
+            if f.is_tu {
+                match new_cdb.index_of(&f.path) {
+                    Some(new_i) => {
+                        f.flag_entry = Some(new_i as u32);
+                        if new_cdb.entries[new_i].flags_hash != old_hash {
+                            diff.dirty_tus.push(f.path.clone());
+                        }
+                    }
+                    None => {
+                        f.flag_entry = None;
+                        diff.removed_tus.push(f.path.clone());
+                    }
+                }
+            } else {
+                let new_entry = f
+                    .flag_entry
+                    .and_then(|old_i| self.cdb.entries.get(old_i as usize))
+                    .and_then(|old_e| new_cdb.index_of(&old_e.file).map(|i| i as u32))
+                    .or_else(|| nearest_entry_in(&new_cdb, &f.path));
+                f.flag_entry = new_entry;
+                let new_hash = flags_of(&new_cdb, new_entry).1;
+                if new_hash != old_hash {
+                    diff.dirty_headers.push(f.path.clone());
+                }
+            }
+        }
+        for (new_i, e) in new_cdb.entries.iter().enumerate() {
+            match self.by_path.get(&path_key(&e.file)).copied() {
+                Some(idx) => {
+                    let f = &mut self.files[idx as usize];
+                    if !f.alive || !f.is_tu {
+                        f.flag_entry = Some(new_i as u32);
+                        f.is_tu = true;
+                        diff.dirty_tus.push(e.file.clone());
+                    }
+                }
+                None => {
+                    diff.dirty_tus.push(e.file.clone());
+                }
+            }
+        }
+        self.cdb = new_cdb;
+        for p in &diff.removed_tus {
+            self.remove(p);
+        }
+        diff
+    }
 
     pub fn remove(&mut self, path: &str) {
         self.texts.remove(path);
@@ -1378,6 +1564,72 @@ impl Index {
 }
 
 use crate::base::ids::Idx;
+
+#[allow(clippy::too_many_arguments)]
+fn analyze_one(
+    j: &Job,
+    cdb: &CompileDb,
+    flag_fps: &[u64],
+    default_fp: u64,
+    generation: u64,
+    shared: &std::sync::Arc<crate::pp::SharedHeaders>,
+    snap: Option<&Snapshot>,
+    caching: bool,
+    progress: Option<&Progress>,
+) -> Option<Analysis> {
+    let r = (|| {
+        let fp = match j.flag_entry {
+            Some(i) => flag_fps[cdb.entries[i as usize].flags.index()],
+            None => default_fp,
+        };
+        let mut outcome = Outcome::Absent;
+        if let Some(s) = snap {
+            let t = std::time::Instant::now();
+            match s.probe(&j.path, path_key(&j.path), fp) {
+                Probe::Hit { data, off, len } => {
+                    let d = *data;
+                    return Some(Analysis {
+                        shard: d.shard,
+                        idents: d.idents,
+                        includes: d.includes,
+                        decls: d.decls,
+                        content_hash: d.content_hash,
+                        directives: 0,
+                        times: [0; 6],
+                        decode_us: t.elapsed().as_micros() as u32,
+                        outcome: Outcome::Hit,
+                        rec: Some((store::record_key(path_key(&j.path), fp), RecSrc::Old { off, len })),
+                    });
+                }
+                Probe::Dirty => outcome = Outcome::Dirty,
+                Probe::Bad => outcome = Outcome::Bad,
+                Probe::Absent => {}
+            }
+        }
+        let t = std::time::Instant::now();
+        let src = SourceFile::load(&j.path).ok()?;
+        let load = t.elapsed().as_micros() as u32;
+        let (flags, hash) = flags_of(cdb, j.flag_entry);
+        WORKER.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let (g, w) = slot.get_or_insert_with(|| (generation, Worker::new(shared)));
+            if *g != generation {
+                *w = Worker::new(shared);
+                *g = generation;
+            }
+            let mut a = w.analyze(&j.path, src.text(), flags, hash, caching.then_some(fp));
+            a.times[0] = load;
+            if caching {
+                a.outcome = outcome;
+            }
+            Some(a)
+        })
+    })();
+    if let Some(p) = progress {
+        p.done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    r
+}
 
 fn flags_of(cdb: &CompileDb, entry: Option<u32>) -> (&FlagSet, u64) {
     static DEFAULT: std::sync::OnceLock<FlagSet> = std::sync::OnceLock::new();

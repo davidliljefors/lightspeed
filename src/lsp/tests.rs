@@ -528,3 +528,583 @@ fn inactive_regions_published_on_open_and_cleared_when_enabled() {
     assert_eq!(regions2[0]["end"]["line"], 4);
 }
 
+fn build_index_for(cdb_path: &str, subset: Option<&[String]>) -> crate::workspace::index::Index {
+    let cdb = crate::workspace::compile_commands::CompileDb::load(cdb_path).unwrap();
+    let cdb = match subset {
+        Some(paths) => cdb.subset_for(paths),
+        None => cdb,
+    };
+    crate::workspace::index::Index::build(cdb, crate::workspace::index::IndexConfig { cache: None, ..Default::default() })
+}
+
+fn doc_symbol_names(s: &mut Server, path: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    s.handle(json!({"id": 500, "method": "textDocument/documentSymbol", "params": {"textDocument": {"uri": path_to_uri(path)}}}), &mut out);
+    out.last()
+        .and_then(|m| m["result"].as_array())
+        .map(|arr| arr.iter().filter_map(|v| v["name"].as_str().map(str::to_owned)).collect())
+        .unwrap_or_default()
+}
+
+#[test]
+fn partial_index_serves_semantic_tokens_and_gates_rename_until_full() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_str().unwrap().replace('\\', "/");
+    let hdr = format!("{root}/common.h");
+    let a = format!("{root}/a.cpp");
+    let b = format!("{root}/b.cpp");
+    let cdb_path = format!("{root}/compile_commands.json");
+    let a_src = "#include \"common.h\"\nint use_a(Shared s) { return s.val; }\n";
+    std::fs::write(&hdr, "struct Shared { int val; };\n").unwrap();
+    std::fs::write(&a, a_src).unwrap();
+    std::fs::write(&b, "#include \"common.h\"\nint use_b(Shared s) { return s.val; }\n").unwrap();
+    std::fs::write(
+        &cdb_path,
+        serde_json::to_string(&json!([
+            {"directory": root, "file": "a.cpp", "arguments": ["clang++", "-c", "a.cpp"]},
+            {"directory": root, "file": "b.cpp", "arguments": ["clang++", "-c", "b.cpp"]},
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut s = Server::new(None);
+    s.background = true;
+    s.building = Some(std::sync::Arc::default());
+    s.caps.token_refresh = true;
+    s.caps.progress = true;
+    s.progress_started = true;
+    s.root = Some(root.clone());
+
+    let mut out = Vec::new();
+    s.handle(json!({"method": "textDocument/didOpen", "params": {"textDocument": {"uri": path_to_uri(&a), "text": a_src}}}), &mut out);
+
+    // Install partial index containing only a.cpp + common.h.
+    let partial = build_index_for(&cdb_path, Some(&[a.clone()]));
+    s.install_partial_index(partial, 10.0, &mut out);
+    assert!(s.partial_index);
+    assert!(out.iter().any(|m| m["method"] == "workspace/semanticTokens/refresh"), "partial index must request token refresh");
+    assert!(!out.iter().any(|m| m["method"] == "$/progress" && m["params"]["value"]["kind"] == "end"), "partial index must not end progress");
+
+    // Semantic tokens and definition work immediately on the partial index.
+    out.clear();
+    s.handle(json!({"id": 2, "method": "textDocument/semanticTokens/full", "params": {"textDocument": {"uri": path_to_uri(&a)}}}), &mut out);
+    let data = out[0]["result"]["data"].as_array().expect("semantic tokens data");
+    assert!(!data.is_empty(), "partial index must produce semantic tokens");
+
+    let shared_col = a_src.lines().nth(1).unwrap().find("Shared").unwrap();
+    out.clear();
+    s.handle(
+        json!({"id": 3, "method": "textDocument/definition", "params": {"textDocument": {"uri": path_to_uri(&a)}, "position": {"line": 1, "character": shared_col}}}),
+        &mut out,
+    );
+    assert!(out[0]["result"].is_object() || out[0]["result"].as_array().is_some_and(|v| !v.is_empty()), "definition must resolve in partial index: {}", out[0]);
+
+    // Rename & prepareRename MUST be blocked while partial_index is active.
+    out.clear();
+    s.handle(
+        json!({"id": 4, "method": "textDocument/prepareRename", "params": {"textDocument": {"uri": path_to_uri(&a)}, "position": {"line": 1, "character": shared_col}}}),
+        &mut out,
+    );
+    assert_eq!(out[0]["result"], json!(null), "prepareRename must return null during partial index");
+    out.clear();
+    s.handle(
+        json!({"id": 5, "method": "textDocument/rename", "params": {"textDocument": {"uri": path_to_uri(&a)}, "position": {"line": 1, "character": shared_col}, "newName": "Renamed"}}),
+        &mut out,
+    );
+    assert_eq!(out[0]["error"]["code"], -32803, "rename must be busy-rejected during partial index: {}", out[0]);
+
+    // Swap in the full index: progress ends, refresh fires, and rename now succeeds across a.cpp + b.cpp + common.h.
+    out.clear();
+    let full = build_index_for(&cdb_path, None);
+    s.finish_full_index(full, 25.0, &mut out);
+    assert!(!s.partial_index && s.building.is_none());
+    assert!(out.iter().any(|m| m["method"] == "$/progress" && m["params"]["value"]["kind"] == "end"));
+    assert!(out.iter().any(|m| m["method"] == "workspace/semanticTokens/refresh"));
+
+    out.clear();
+    s.handle(
+        json!({"id": 6, "method": "textDocument/rename", "params": {"textDocument": {"uri": path_to_uri(&a)}, "position": {"line": 1, "character": shared_col}, "newName": "Renamed"}}),
+        &mut out,
+    );
+    let changes = out[0]["result"]["changes"].as_object().expect("rename must succeed after full index");
+    assert!(changes.contains_key(&path_to_uri(&b)), "full rename must update b.cpp too: {changes:?}");
+}
+
+#[test]
+fn edits_before_and_during_partial_index_survive_full_index_swap() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_str().unwrap().replace('\\', "/");
+    let a = format!("{root}/a.cpp");
+    let b = format!("{root}/b.cpp");
+    let cdb_path = format!("{root}/compile_commands.json");
+    std::fs::write(&a, "int disk_val = 1;\n").unwrap();
+    std::fs::write(&b, "int other_tu = 2;\n").unwrap();
+    std::fs::write(
+        &cdb_path,
+        serde_json::to_string(&json!([
+            {"directory": root, "file": "a.cpp", "arguments": ["clang++", "-c", "a.cpp"]},
+            {"directory": root, "file": "b.cpp", "arguments": ["clang++", "-c", "b.cpp"]},
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut s = Server::new(None);
+    s.background = true;
+    s.building = Some(std::sync::Arc::default());
+    let mut out = Vec::new();
+
+    // Unsaved edits arrive BEFORE partial index lands.
+    s.handle(json!({"method": "textDocument/didOpen", "params": {"textDocument": {"uri": path_to_uri(&a), "text": "int open_edit = 1;\n"}}}), &mut out);
+    s.handle(
+        json!({"method": "textDocument/didChange", "params": {"textDocument": {"uri": path_to_uri(&a)}, "contentChanges": [{"text": "int pre_partial = 2;\n"}]}}),
+        &mut out,
+    );
+
+    let partial = build_index_for(&cdb_path, Some(&[a.clone()]));
+    s.install_partial_index(partial, 5.0, &mut out);
+    assert_eq!(doc_symbol_names(&mut s, &a), vec!["pre_partial"]);
+
+    // Edit WHILE partial index is active and apply it (d.dirty becomes false, d.indexed = Some(v3)).
+    let v3 = "int stable = 0;\nint during_partial_applied = 3;\n";
+    s.handle(
+        json!({"method": "textDocument/didChange", "params": {"textDocument": {"uri": path_to_uri(&a)}, "contentChanges": [{"text": v3}]}}),
+        &mut out,
+    );
+    assert_eq!(doc_symbol_names(&mut s, &a), vec!["stable", "during_partial_applied"]);
+    assert!(!s.docs[&crate::pp::vfs::path_key(&a)].dirty);
+
+    // Another edit on line 1 left pending: hovering unchanged `stable` on line 0 is deferred (d.dirty stays true).
+    let v4 = "int stable = 0;\nint during_partial_deferred = 4;\n";
+    s.handle(
+        json!({"method": "textDocument/didChange", "params": {"textDocument": {"uri": path_to_uri(&a)}, "contentChanges": [{"text": v4}]}}),
+        &mut out,
+    );
+    out.clear();
+    s.handle(
+        json!({"id": 10, "method": "textDocument/hover", "params": {"textDocument": {"uri": path_to_uri(&a)}, "position": {"line": 0, "character": 5}}}),
+        &mut out,
+    );
+    assert!(s.docs[&crate::pp::vfs::path_key(&a)].dirty, "hover on unchanged line must stay deferred");
+
+    // Full index (built from disk: `disk_val`) swaps in; v4 MUST win over disk_val and v3!
+    let full = build_index_for(&cdb_path, None);
+    s.finish_full_index(full, 15.0, &mut out);
+    assert_eq!(doc_symbol_names(&mut s, &a), vec!["stable", "during_partial_deferred"]);
+    assert_eq!(doc_symbol_names(&mut s, &b), vec!["other_tu"]);
+    let d = &s.docs[&crate::pp::vfs::path_key(&a)];
+    assert!(!d.dirty);
+    assert_eq!(d.indexed.as_deref(), Some(v4));
+}
+
+#[test]
+fn header_edit_during_partial_index_invalidates_closed_dependents_on_full_swap() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_str().unwrap().replace('\\', "/");
+    let cfg = format!("{root}/cfg.h");
+    let types = format!("{root}/types.h");
+    let a = format!("{root}/a.cpp");
+    let b = format!("{root}/b.cpp");
+    let cdb_path = format!("{root}/compile_commands.json");
+    std::fs::write(&cfg, "#define ENABLED 0\n").unwrap();
+    std::fs::write(&types, "struct DiskType {};\n").unwrap();
+    std::fs::write(&a, "#include \"cfg.h\"\n#include \"types.h\"\nint a_fn() { return 0; }\n").unwrap();
+    std::fs::write(&b, "#include \"cfg.h\"\n#if ENABLED\nstruct OnlyWhenEnabled {};\n#endif\n").unwrap();
+    std::fs::write(
+        &cdb_path,
+        serde_json::to_string(&json!([
+            {"directory": root, "file": "a.cpp", "arguments": ["clang++", "-c", "a.cpp"]},
+            {"directory": root, "file": "b.cpp", "arguments": ["clang++", "-c", "b.cpp"]},
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Full index is built from disk BEFORE cfg.h flips on disk and BEFORE types.h is edited in-buffer.
+    let full = build_index_for(&cdb_path, None);
+
+    let mut s = Server::new(None);
+    s.background = true;
+    s.building = Some(std::sync::Arc::default());
+    let mut out = Vec::new();
+    s.handle(json!({"method": "textDocument/didOpen", "params": {"textDocument": {"uri": path_to_uri(&a), "text": "#include \"cfg.h\"\n#include \"types.h\"\nint a_fn() { return 0; }\n"}}}), &mut out);
+    s.handle(json!({"method": "textDocument/didOpen", "params": {"textDocument": {"uri": path_to_uri(&types), "text": "struct DiskType {};\n"}}}), &mut out);
+
+    // Partial index only has a.cpp + headers (b.cpp is closed and not indexed yet).
+    let partial = build_index_for(&cdb_path, Some(&[a.clone()]));
+    s.install_partial_index(partial, 5.0, &mut out);
+
+    // 1. Unsaved edit to open header types.h, already applied on partial index.
+    s.handle(
+        json!({"method": "textDocument/didChange", "params": {"textDocument": {"uri": path_to_uri(&types)}, "contentChanges": [{"text": "struct UnsavedHdrSym {};\n"}]}}),
+        &mut out,
+    );
+    s.apply_pending();
+    assert!(!s.docs[&crate::pp::vfs::path_key(&types)].dirty);
+
+    // 2. Disk change to closed header cfg.h (#define ENABLED 1) observed while partial index is active.
+    std::fs::write(&cfg, "#define ENABLED 1\n").unwrap();
+    s.fs_dirty_during_build.insert(cfg.clone());
+    s.fs_dirty.insert(cfg.clone());
+    s.apply_pending();
+
+    // Swap in the full index built from the old disk state.
+    s.finish_full_index(full, 15.0, &mut out);
+
+    // Both the unsaved open-header symbol AND the closed dependent b.cpp invalidated by cfg.h must be present!
+    out.clear();
+    s.handle(json!({"id": 20, "method": "workspace/symbol", "params": {"query": "UnsavedHdrSym"}}), &mut out);
+    let syms1 = out[0]["result"].as_array().unwrap();
+    assert!(syms1.iter().any(|v| v["name"] == "UnsavedHdrSym"), "unsaved header edit lost on swap: {syms1:?}");
+
+    out.clear();
+    s.handle(json!({"id": 21, "method": "workspace/symbol", "params": {"query": "OnlyWhenEnabled"}}), &mut out);
+    let syms2 = out[0]["result"].as_array().unwrap();
+    assert!(syms2.iter().any(|v| v["name"] == "OnlyWhenEnabled"), "expected OnlyWhenEnabled in b.cpp after full swap: {syms2:?}");
+}
+
+#[test]
+fn close_and_disk_changes_during_partial_index_replayed_on_full_swap() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_str().unwrap().replace('\\', "/");
+    let a = format!("{root}/a.cpp");
+    let c = format!("{root}/c.cpp");
+    let cdb_path = format!("{root}/compile_commands.json");
+    std::fs::write(&a, "struct DiskA {};\n").unwrap();
+    std::fs::write(&c, "struct OldC {};\n").unwrap();
+    std::fs::write(
+        &cdb_path,
+        serde_json::to_string(&json!([
+            {"directory": root, "file": "a.cpp", "arguments": ["clang++", "-c", "a.cpp"]},
+            {"directory": root, "file": "c.cpp", "arguments": ["clang++", "-c", "c.cpp"]},
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Build full index from initial disk state BEFORE c.cpp changes on disk (simulating a build in flight).
+    let full_snapshot = build_index_for(&cdb_path, None);
+
+    let mut s = Server::new(None);
+    s.background = true;
+    s.building = Some(std::sync::Arc::default());
+    let mut out = Vec::new();
+    s.handle(json!({"method": "textDocument/didOpen", "params": {"textDocument": {"uri": path_to_uri(&a), "text": "struct UnsavedA {};\n"}}}), &mut out);
+    let partial = build_index_for(&cdb_path, Some(&[a.clone()]));
+    s.install_partial_index(partial, 5.0, &mut out);
+    assert_eq!(doc_symbol_names(&mut s, &a), vec!["UnsavedA"]);
+
+    // Close a.cpp without saving while still on partial index.
+    s.handle(json!({"method": "textDocument/didClose", "params": {"textDocument": {"uri": path_to_uri(&a)}}}), &mut out);
+    // Modify c.cpp on disk while full build is in flight, and simulate watcher Msg::Fs consumed by partial index.
+    std::fs::write(&c, "struct NewC {};\n").unwrap();
+    s.fs_dirty_during_build.insert(c.clone());
+    s.fs_dirty.insert(c.clone());
+    s.apply_pending();
+    assert!(s.fs_dirty.is_empty(), "partial index consumed fs_dirty");
+
+    // Full index built from old disk lands; fs_dirty_during_build must replay c.cpp and a.cpp must reflect DiskA.
+    s.finish_full_index(full_snapshot, 15.0, &mut out);
+    assert_eq!(doc_symbol_names(&mut s, &a), vec!["DiskA"]);
+    assert_eq!(doc_symbol_names(&mut s, &c), vec!["NewC"]);
+}
+
+#[test]
+fn late_partial_index_after_full_index_is_ignored() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_str().unwrap().replace('\\', "/");
+    let a = format!("{root}/a.cpp");
+    let b = format!("{root}/b.cpp");
+    let cdb_path = format!("{root}/compile_commands.json");
+    std::fs::write(&a, "struct A {};\n").unwrap();
+    std::fs::write(&b, "struct B {};\n").unwrap();
+    std::fs::write(
+        &cdb_path,
+        serde_json::to_string(&json!([
+            {"directory": root, "file": "a.cpp", "arguments": ["clang++", "-c", "a.cpp"]},
+            {"directory": root, "file": "b.cpp", "arguments": ["clang++", "-c", "b.cpp"]},
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut s = Server::new(None);
+    s.background = true;
+    s.building = Some(std::sync::Arc::default());
+    let mut out = Vec::new();
+    let full = build_index_for(&cdb_path, None);
+    s.finish_full_index(full, 10.0, &mut out);
+    assert!(!s.partial_index && s.building.is_none());
+
+    // A delayed partial index must be discarded rather than overwriting the full index.
+    let partial = build_index_for(&cdb_path, Some(&[a.clone()]));
+    out.clear();
+    s.install_partial_index(partial, 5.0, &mut out);
+    assert!(!s.partial_index);
+    assert!(out.is_empty());
+    assert_eq!(doc_symbol_names(&mut s, &b), vec!["B"]);
+}
+
+#[test]
+fn deferred_warm_does_not_block_refresh_and_warms_on_idle_or_document_link() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_str().unwrap().replace('\\', "/");
+    let hdr = format!("{root}/common.h");
+    let a = format!("{root}/a.cpp");
+    let b = format!("{root}/b.cpp");
+    let cdb_path = format!("{root}/compile_commands.json");
+    let a_src = "#include \"common.h\"\n#if 0\nint dead_a;\n#endif\nint live_a;\n";
+    let b_src = "#if 0\nint dead_b;\n#endif\nint live_b;\n";
+    std::fs::write(&hdr, "int h = 1;\n").unwrap();
+    std::fs::write(&a, a_src).unwrap();
+    std::fs::write(&b, b_src).unwrap();
+    std::fs::write(
+        &cdb_path,
+        serde_json::to_string(&json!([
+            {"directory": root, "file": "a.cpp", "arguments": ["clang++", "-c", "a.cpp"]},
+            {"directory": root, "file": "b.cpp", "arguments": ["clang++", "-c", "b.cpp"]},
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut s = Server::new(None);
+    s.background = true;
+    s.building = Some(std::sync::Arc::default());
+    s.caps.token_refresh = true;
+    s.caps.inactive_regions = true;
+    let mut out = Vec::new();
+    s.handle(json!({"method": "textDocument/didOpen", "params": {"textDocument": {"uri": path_to_uri(&a), "text": a_src}}}), &mut out);
+    s.handle(json!({"method": "textDocument/didOpen", "params": {"textDocument": {"uri": path_to_uri(&b), "text": b_src}}}), &mut out);
+
+    let full = build_index_for(&cdb_path, None);
+    s.finish_full_index(full, 10.0, &mut out);
+    assert!(out.iter().any(|m| m["method"] == "workspace/semanticTokens/refresh"));
+    // Both docs are queued for idle warming rather than blocking finish_full_index.
+    assert!(!s.index().unwrap().has_inactive_regions(&a));
+    assert!(!s.index().unwrap().has_inactive_regions(&b));
+    assert_eq!(s.warm_pending.len(), 2);
+
+    // Requesting documentLink on a.cpp warms a.cpp on demand and publishes its inactive regions.
+    out.clear();
+    s.handle(json!({"id": 30, "method": "textDocument/documentLink", "params": {"textDocument": {"uri": path_to_uri(&a)}}}), &mut out);
+    let links = out[0]["result"].as_array().expect("documentLink array");
+    assert_eq!(links.len(), 1, "expected #include link to common.h: {links:?}");
+    assert_eq!(links[0]["target"], path_to_uri(&hdr));
+    assert!(out.iter().any(|m| m["method"] == "textDocument/inactiveRegions"), "on-demand warm must publish inactiveRegions");
+
+    // Idle warming warms remaining b.cpp and publishes its inactive regions.
+    out.clear();
+    assert!(s.warm_one_pending(&mut out));
+    assert!(s.index().unwrap().has_inactive_regions(&b));
+    assert!(out.iter().any(|m| m["method"] == "textDocument/inactiveRegions" && m["params"]["textDocument"]["uri"] == path_to_uri(&b)));
+    assert!(!s.warm_one_pending(&mut out));
+}
+
+#[test]
+fn background_two_stage_startup_delivers_partial_then_full_end_to_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_str().unwrap().replace('\\', "/");
+    let hdr = format!("{root}/common.h");
+    let a = format!("{root}/a.cpp");
+    let b = format!("{root}/b.cpp");
+    let c = format!("{root}/c.cpp");
+    let a_src = "#include \"common.h\"\nint fn_a(Common v) { return v.n; }\n";
+    std::fs::write(&hdr, "struct Common { int n; };\n").unwrap();
+    std::fs::write(&a, a_src).unwrap();
+    std::fs::write(&b, "int fn_b() { return 1; }\n").unwrap();
+    std::fs::write(&c, "int fn_c() { return 2; }\n").unwrap();
+    std::fs::write(
+        format!("{root}/compile_commands.json"),
+        serde_json::to_string(&json!([
+            {"directory": root, "file": "a.cpp", "arguments": ["clang++", "-c", "a.cpp"]},
+            {"directory": root, "file": "b.cpp", "arguments": ["clang++", "-c", "b.cpp"]},
+            {"directory": root, "file": "c.cpp", "arguments": ["clang++", "-c", "c.cpp"]},
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let (tx, rx) = channel();
+    let mut s = Server::new(None);
+    s.background = true;
+    s.partial_min_tus = 2;
+    s.events = Some(tx);
+    // Pre-populate startup_open (simulating didOpen arriving before cdb finishes loading).
+    s.startup_open.lock().unwrap().insert(crate::pp::vfs::path_key(&a), a.clone());
+
+    let mut out = Vec::new();
+    s.handle(
+        json!({"id": 1, "method": "initialize", "params": {
+            "rootUri": path_to_uri(&root),
+            "capabilities": {"workspace": {"semanticTokens": {"refreshSupport": true}}}
+        }}),
+        &mut out,
+    );
+    s.handle(json!({"method": "textDocument/didOpen", "params": {"textDocument": {"uri": path_to_uri(&a), "text": a_src}}}), &mut out);
+
+    let mut saw_partial = false;
+    let mut partial_result_id = None;
+    loop {
+        match rx.recv_timeout(Duration::from_secs(30)).unwrap() {
+            Msg::PartialIndex(idx, ms) => {
+                assert!(idx.file_index(&a).is_some() && idx.file_index(&hdr).is_some());
+                assert!(idx.file_index(&b).is_none() && idx.file_index(&c).is_none());
+                out.clear();
+                s.install_partial_index(*idx, ms, &mut out);
+                out.clear();
+                s.handle(json!({"id": 2, "method": "textDocument/semanticTokens/full", "params": {"textDocument": {"uri": path_to_uri(&a)}}}), &mut out);
+                partial_result_id = out[0]["result"]["resultId"].as_str().map(str::to_owned);
+                assert!(partial_result_id.is_some());
+                saw_partial = true;
+            }
+            Msg::Indexed(idx, ms) => {
+                out.clear();
+                s.finish_full_index(*idx, ms, &mut out);
+                break;
+            }
+            _ => continue,
+        }
+    }
+    assert!(saw_partial, "expected Msg::PartialIndex before Msg::Indexed");
+
+    // semanticTokens/full/delta using the partial resultId must succeed cleanly after full swap.
+    out.clear();
+    s.handle(
+        json!({"id": 3, "method": "textDocument/semanticTokens/full/delta", "params": {
+            "textDocument": {"uri": path_to_uri(&a)},
+            "previousResultId": partial_result_id.unwrap()
+        }}),
+        &mut out,
+    );
+    assert!(out[0].get("error").is_none(), "delta after swap must not error: {}", out[0]);
+    assert!(out[0]["result"].get("edits").is_some() || out[0]["result"].get("data").is_some());
+}
+
+#[test]
+fn prefers_compile_commands_bin_over_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_string_lossy().replace('\\', "/");
+    let a = format!("{root}/a.cpp");
+    std::fs::write(&a, "#ifdef FROM_BIN\nint bin_symbol = 1;\n#else\nint json_symbol = 2;\n#endif\n").unwrap();
+
+    // JSON defines nothing; BIN defines FROM_BIN.
+    let json = serde_json::json!([
+        {"directory": &root, "file": &a, "arguments": ["clang++", "-c", &a]}
+    ]);
+    std::fs::write(dir.path().join("compile_commands.json"), json.to_string()).unwrap();
+    let bin = crate::workspace::compile_commands::CompileDb::encode_bin(&[
+        (&a, &root, &["clang++", "-DFROM_BIN", "-c", &a]),
+    ]);
+    std::fs::write(dir.path().join("compile_commands.bin"), &bin).unwrap();
+
+    let mut s = Server::new(None);
+    let mut out = Vec::new();
+    s.handle(json!({"id": 1, "method": "initialize", "params": {"rootUri": path_to_uri(&root)}}), &mut out);
+    let idx = s.index.as_ref().unwrap();
+    assert!(!idx.db.lookup("bin_symbol").is_empty(), "compile_commands.bin must be preferred over .json");
+    assert!(idx.db.lookup("json_symbol").is_empty());
+}
+
+#[test]
+fn incremental_cdb_reload_adds_updates_and_removes_tus() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_string_lossy().replace('\\', "/");
+    let a = format!("{root}/a.cpp");
+    let b = format!("{root}/b.cpp");
+    let c = format!("{root}/c.cpp");
+    let d = format!("{root}/d.cpp");
+    std::fs::write(&a, "int stay_a = 1;\n").unwrap();
+    std::fs::write(&b, "#ifdef FLAG_V2\nint b_v2 = 2;\n#else\nint b_v1 = 1;\n#endif\n").unwrap();
+    std::fs::write(&c, "int added_c = 3;\n").unwrap();
+    std::fs::write(&d, "int removed_d = 4;\n").unwrap();
+
+    let bin_path = dir.path().join("compile_commands.bin");
+    let bin_v1 = crate::workspace::compile_commands::CompileDb::encode_bin(&[
+        (&a, &root, &["clang++", "-c", &a]),
+        (&b, &root, &["clang++", "-c", &b]),
+        (&d, &root, &["clang++", "-c", &d]),
+    ]);
+    std::fs::write(&bin_path, &bin_v1).unwrap();
+
+    let mut s = Server::new(Some(bin_path.clone()));
+    let mut out = Vec::new();
+    s.handle(
+        json!({"id": 1, "method": "initialize", "params": {
+            "rootUri": path_to_uri(&root),
+            "capabilities": {"workspace": {"semanticTokens": {"refreshSupport": true}}}
+        }}),
+        &mut out,
+    );
+    assert!(!s.index.as_ref().unwrap().db.lookup("stay_a").is_empty());
+    assert!(!s.index.as_ref().unwrap().db.lookup("b_v1").is_empty());
+    assert!(!s.index.as_ref().unwrap().db.lookup("removed_d").is_empty());
+    assert!(s.index.as_ref().unwrap().db.lookup("added_c").is_empty());
+
+    // Update compile_commands.bin: keep A unchanged, toggle B to -DFLAG_V2, add C, remove D.
+    let bin_v2 = crate::workspace::compile_commands::CompileDb::encode_bin(&[
+        (&a, &root, &["clang++", "-c", &a]),
+        (&b, &root, &["clang++", "-DFLAG_V2", "-c", &b]),
+        (&c, &root, &["clang++", "-c", &c]),
+    ]);
+    std::fs::write(&bin_path, &bin_v2).unwrap();
+
+    out.clear();
+    s.reload_cdb(&mut out);
+    let idx = s.index.as_ref().unwrap();
+    assert!(!idx.db.lookup("stay_a").is_empty(), "unchanged TU A must stay indexed");
+    assert!(!idx.db.lookup("b_v2").is_empty(), "flag-changed TU B must reflect new define");
+    assert!(idx.db.lookup("b_v1").is_empty(), "old TU B symbol must be gone");
+    assert!(!idx.db.lookup("added_c").is_empty(), "added TU C must be indexed");
+    assert!(idx.db.lookup("removed_d").is_empty(), "removed TU D must be dropped");
+    assert!(
+        out.iter().any(|m| m["method"] == "workspace/semanticTokens/refresh"),
+        "incremental CDB reload must trigger semanticTokens/refresh"
+    );
+
+    // Reloading again with no changes must be a no-op (no refresh).
+    out.clear();
+    s.reload_cdb(&mut out);
+    assert!(out.is_empty(), "unchanged CDB reload must be a no-op");
+}
+
+#[test]
+fn cdb_change_during_background_build_replays_after_finish() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_string_lossy().replace('\\', "/");
+    let a = format!("{root}/a.cpp");
+    let b = format!("{root}/b.cpp");
+    std::fs::write(&a, "int sym_a = 1;\n").unwrap();
+    std::fs::write(&b, "int sym_b = 2;\n").unwrap();
+
+    let bin_path = dir.path().join("compile_commands.bin");
+    let bin_v1 = crate::workspace::compile_commands::CompileDb::encode_bin(&[(&a, &root, &["clang++", "-c", &a])]);
+    std::fs::write(&bin_path, &bin_v1).unwrap();
+
+    let mut s = Server::new(Some(bin_path.clone()));
+    let mut out = Vec::new();
+    s.handle(json!({"id": 1, "method": "initialize", "params": {"rootUri": path_to_uri(&root)}}), &mut out);
+    assert!(s.index.as_ref().unwrap().db.lookup("sym_b").is_empty());
+
+    // Simulate a CDB change arriving while a full build is in flight.
+    let bin_v2 = crate::workspace::compile_commands::CompileDb::encode_bin(&[
+        (&a, &root, &["clang++", "-c", &a]),
+        (&b, &root, &["clang++", "-c", &b]),
+    ]);
+    std::fs::write(&bin_path, &bin_v2).unwrap();
+    s.cdb_reload_after_build = true;
+    let built_v1 = crate::workspace::index::Index::build(
+        crate::workspace::compile_commands::CompileDb::from_bin(&bin_v1).unwrap(),
+        crate::workspace::index::IndexConfig::default(),
+    );
+    out.clear();
+    s.finish_full_index(built_v1, 10.0, &mut out);
+
+    let idx = s.index.as_ref().unwrap();
+    assert!(!idx.db.lookup("sym_a").is_empty());
+    assert!(!idx.db.lookup("sym_b").is_empty(), "deferred CDB reload must replay after full index lands");
+    assert!(!s.cdb_reload_after_build);
+}
+
+

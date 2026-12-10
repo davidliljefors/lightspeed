@@ -49,10 +49,16 @@ harness = false
 
 [profile.release]
 opt-level = 3
-lto = "fat"
-codegen-units = 1
+lto = "off"
+incremental = true
 panic = "abort"
 debug = 1
+
+[profile.shipping]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+incremental = false
 
 [profile.bench]
 inherits = "release"

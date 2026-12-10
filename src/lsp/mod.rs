@@ -41,12 +41,18 @@ pub use position::{offset_to_position, path_to_uri, position_to_offset, uri_to_p
 pub use transport::{read_frame, serve_stdio, write_frame};
 
 const PROGRESS_TOKEN: &str = "lightspeed/index";
+/// Minimum compile-database TU count before building a quick partial index for open files.
+const PARTIAL_MIN_TUS: usize = 32;
 
 pub enum Msg {
     Rpc(Value),
     Fs(PathBuf),
     /// The file watcher lost events; verify the stored files against the disk.
     Rescan,
+    /// The active compile database file changed on disk; diff and incrementally update.
+    CdbChanged,
+    /// Quick active-file partial index ready while the full workspace build continues.
+    PartialIndex(Box<Index>, f64),
     /// Background build finished: the index and how long it took (ms).
     Indexed(Box<Index>, f64),
     Eof,
@@ -327,10 +333,27 @@ pub struct Server {
     /// A generated `.ninja` file used instead of a compile database; no workspace search.
     ninja: Option<PathBuf>,
     index: Option<Index>,
+    /// True while `index` is a quick active-file partial index and the full build is still running.
+    partial_index: bool,
+    /// Minimum compile-database TU count before building a quick partial index.
+    partial_min_tus: usize,
+    /// Open document paths shared with the background startup indexer so it can build a partial index.
+    startup_open: Arc<std::sync::Mutex<HashMap<u64, String>>>,
     docs: HashMap<u64, Doc>,
     fs_dirty: HashSet<String>,
+    /// Disk changes observed while a background build is in flight, replayed when the full index lands.
+    fs_dirty_during_build: HashSet<String>,
+    /// Watcher overflow occurred while a background build was in flight.
+    rescan_after_build: bool,
+    /// Open document keys waiting for idle `Index::warm` (inactive regions + include links).
+    warm_pending: HashSet<u64>,
+    /// Resolved compile database path currently loaded (watched for incremental reloads).
+    cdb_path: Option<PathBuf>,
+    /// Set when the compile database changes on disk while a full build is still running.
+    cdb_reload_after_build: bool,
     events: Option<Sender<Msg>>,
     _watcher: Option<notify::RecommendedWatcher>,
+    _cdb_watcher: Option<notify::RecommendedWatcher>,
     /// Workspace root (forward slashes); rename refuses to touch files outside it.
     root: Option<String>,
     /// Build the index on a background thread (set by [`Self::run`]); requests answer
@@ -356,10 +379,19 @@ impl Server {
             cancel: Arc::default(),
             ninja: None,
             index: None,
+            partial_index: false,
+            partial_min_tus: PARTIAL_MIN_TUS,
+            startup_open: Arc::default(),
             docs: HashMap::new(),
             fs_dirty: HashSet::new(),
+            fs_dirty_during_build: HashSet::new(),
+            rescan_after_build: false,
+            warm_pending: HashSet::new(),
+            cdb_path: None,
+            cdb_reload_after_build: false,
             events: None,
             _watcher: None,
+            _cdb_watcher: None,
             root: None,
             background: false,
             building: None,
