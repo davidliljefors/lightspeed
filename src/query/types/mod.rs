@@ -65,8 +65,9 @@ fn prim_family(name: &str) -> u8 {
     }
 }
 
-/// Parameter types with a has-default flag, and whether the function is variadic.
-type Params = (Vec<(Option<Ty>, bool)>, bool);
+/// Parameter types with a has-default flag, whether the function is variadic,
+/// and whether its last parameter is a C++ parameter pack (`T...`) rather than C-style `...`.
+type Params = (Vec<(Option<Ty>, bool)>, bool, bool);
 
 /// Parsed parameter lists by symbol; they depend only on the declaration's text.
 #[derive(Default)]
@@ -75,6 +76,13 @@ pub(crate) struct ParamCache(std::sync::RwLock<std::collections::HashMap<u32, Op
 impl ParamCache {
     pub(crate) fn clear(&mut self) {
         self.0.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+
+    pub(crate) fn remove_range(&mut self, range: std::ops::Range<usize>) {
+        let map = self.0.get_mut().unwrap_or_else(|e| e.into_inner());
+        for i in range {
+            map.remove(&(i as u32));
+        }
     }
 }
 
@@ -187,6 +195,9 @@ impl Query<'_> {
                 hits = scoped;
             }
         }
+        // Drop forward declarations when a full definition with the same qualified name exists,
+        // otherwise header visibility (`ty.vis`) can keep only the header's forward declaration.
+        super::drop_forward_declarations(db, &mut hits);
         // Of several same-named types, only those reachable through the includes can be meant.
         if ty.vis != 0 && hits.len() > 1 {
             let seen = self.idx.reachable_files(ty.vis as usize - 1);
@@ -305,20 +316,28 @@ impl Query<'_> {
         out
     }
 
-    /// What `name`, written inside the declaration of `from`, can refer to: the
-    /// symbols named `name` in the innermost enclosing scope that has any
+    /// What `target`, written inside the declaration of `from`, can refer to: the
+    /// symbols named `target` in the innermost enclosing scope that has any
     /// (`n::Foo::name`, then `n::name`, then `name`). Falls back to every symbol
     /// of that name when no enclosing scope declares it (using-directives, ADL).
-    fn scoped_candidates(&self, from: SymbolId, name: &str) -> Vec<SymbolId> {
+    fn scoped_candidates(&self, from: SymbolId, target: &str) -> Vec<SymbolId> {
         const MAX_SCAN: usize = 4096;
         let db = &self.idx.db;
+        let name = target.rsplit("::").next().unwrap_or(target);
         let all = db.lookup(name);
         if all.len() <= 1 || all.len() > MAX_SCAN {
             return all.to_vec();
         }
+        let parents: Vec<(SymbolId, String)> = all.iter().filter(|&&c| c != from).map(|&c| (c, db.qualified_name(c))).collect();
+        if target.contains("::") {
+            let tail = format!("::{target}");
+            let hits: Vec<SymbolId> = parents.iter().filter(|(_, q)| q == target || q.ends_with(&tail)).map(|&(c, _)| c).collect();
+            if !hits.is_empty() {
+                return hits;
+            }
+        }
         let qualified = db.qualified_name(from);
         let mut scope = qualified.rfind("::").map_or("", |i| &qualified[..i]);
-        let parents: Vec<(SymbolId, String)> = all.iter().filter(|&&c| c != from).map(|&c| (c, db.qualified_name(c))).collect();
         loop {
             let hits: Vec<SymbolId> = parents
                 .iter()
@@ -372,13 +391,16 @@ impl Query<'_> {
                     }
                     i += 1;
                 }
+                K::ColonColon => i += 1,
                 K::Ident => {
                     let mut j = i;
+                    let mut path = toks[i].text(src).to_owned();
                     while toks.get(j + 1).is_some_and(|t| t.kind == K::ColonColon) && toks.get(j + 2).is_some_and(|t| t.kind == K::Ident) {
                         j += 2;
+                        path.push_str("::");
+                        path.push_str(toks[j].text(src));
                     }
-                    let name = toks[j].text(src);
-                    return (name != db.name(id)).then(|| name.to_owned());
+                    return (toks[j].text(src) != db.name(id) || j > i).then_some(path);
                 }
                 _ => return None,
             }
@@ -428,7 +450,9 @@ impl Query<'_> {
         let mut start = 0;
         let mut derefs = 0;
         let mut addrs = 0u8;
-        while let Some(t) = expr.get(start).filter(|t| matches!(t.kind, K::Star | K::Amp | K::AmpAmp) || t.is_keyword(Keyword::Const)) {
+        while let Some(t) = expr.get(start).filter(|t| {
+            matches!(t.kind, K::Star | K::Amp | K::AmpAmp | K::Plus | K::Minus) || t.is_keyword(Keyword::Const)
+        }) {
             derefs += (t.kind == K::Star) as usize;
             addrs += (t.kind == K::Amp) as u8;
             start += 1;
@@ -489,6 +513,13 @@ impl Query<'_> {
                 _ => ("char", 0),
             };
             return Some((Ty { head: head.to_owned(), ptr, ..Ty::default() }, i + 1));
+        }
+        if let Some(t) = expr.get(i).filter(|t| t.kind == K::Ident && t.keyword == Keyword::Reserved) {
+            match tx(t) {
+                "true" | "false" => return Some((Ty { head: "bool".to_owned(), ptr: 0, ..Ty::default() }, i + 1)),
+                "nullptr" => return Some((Ty { head: "nullptr_t".to_owned(), ptr: 1, ..Ty::default() }, i + 1)),
+                _ => {}
+            }
         }
         if expr.get(i).is_some_and(|t| t.kind == K::LParen) {
             let j = matching_fwd(expr, i)?;
@@ -697,9 +728,16 @@ impl Query<'_> {
             let c = cx.scopes.iter().copied().find(|&c| db.symbol(c).kind.is_record())?;
             return Some(self.ty_of(c));
         }
-        match declared_before(prefix, cx.text, name) {
+        let local_prefix = match cx.scopes.iter().copied().find(|&sc| db.symbol(sc).kind.is_callable()) {
+            Some(fn_id) => {
+                let fn_start = db.symbol(fn_id).extent_start;
+                &prefix[prefix.partition_point(|t| t.start < fn_start)..]
+            }
+            None => prefix,
+        };
+        match declared_before(local_prefix, cx.text, name, self.query_id) {
             Some(Decl::Ty(t)) => return Some(self.qualify_at(cx, t)),
-            Some(d) => return self.auto_decl_ty(cx, prefix, d, depth),
+            Some(d) => return self.auto_decl_ty(cx, local_prefix, d, depth),
             None => {}
         }
         let (in_scope, in_bases) = self.scope_set(cx.scopes);
@@ -707,6 +745,32 @@ impl Query<'_> {
             for &m in db.children(owner) {
                 if db.name(m) == name && matches!(db.symbol(m).kind, SymbolKind::Field | SymbolKind::Variable) {
                     return self.decl_ty(cx, m);
+                }
+            }
+        }
+        if depth <= MAX_DEPTH {
+            for &id in db.lookup(name) {
+                let s = db.symbol(id);
+                if s.kind == SymbolKind::Variable && s.parent.is_none() {
+                    if let Some(ty) = self.decl_ty(cx, id) {
+                        return Some(ty);
+                    }
+                } else if s.kind == SymbolKind::Macro {
+                    let mty = self.source_of(cx, s, |src| {
+                        let body = src.get(s.name_offset as usize..(s.extent_end as usize).min(src.len()))?;
+                        let mtoks = sig_tokens(body);
+                        if mtoks.len() < 2 {
+                            return None;
+                        }
+                        // Function-like `#define F(x)` has `(` immediately abutting the macro name.
+                        if mtoks[1].kind == K::LParen && mtoks[1].start == mtoks[0].end() {
+                            return None;
+                        }
+                        self.expr_ty(cx, &[], &mtoks[1..], depth + 1)
+                    });
+                    if mty.is_some() {
+                        return mty;
+                    }
                 }
             }
         }
@@ -796,18 +860,36 @@ impl Query<'_> {
             let close = matching_fwd(&toks, open)?;
             let inner = &toks[open + 1..close];
             let mut out: Vec<(Option<Ty>, bool)> = Vec::new();
+            let mut has_pack = false;
             if !(inner.is_empty() || (inner.len() == 1 && inner[0].text(head) == "void")) {
                 for p in split_call_args(inner) {
+                    if p.len() == 1 && p[0].kind == K::Ellipsis {
+                        has_pack = false;
+                        continue; // C-style `...` adds variadicity, not a required parameter.
+                    }
                     let def = top_level(p, K::Eq);
                     let mut ty = &p[..def.unwrap_or(p.len())];
-                    let named = |t: &Token| matches!(t.kind, K::Ident | K::Gt | K::Star | K::Amp | K::AmpAmp);
-                    if ty.len() >= 2 && ty[ty.len() - 1].kind == K::Ident && named(&ty[ty.len() - 2]) {
-                        ty = &ty[..ty.len() - 1];
+                    let is_pack = ty.iter().any(|t| t.kind == K::Ellipsis);
+                    if is_pack {
+                        if ty.len() >= 2 && ty[ty.len() - 1].kind == K::Ident && ty[ty.len() - 2].kind == K::Ellipsis {
+                            ty = &ty[..ty.len() - 1];
+                        }
+                        if ty.last().is_some_and(|t| t.kind == K::Ellipsis) {
+                            ty = &ty[..ty.len() - 1];
+                        }
+                        out.push((declared_type_tail(ty, head), true));
+                        has_pack = true;
+                    } else {
+                        let named = |t: &Token| matches!(t.kind, K::Ident | K::Gt | K::Star | K::Amp | K::AmpAmp);
+                        if ty.len() >= 2 && ty[ty.len() - 1].kind == K::Ident && named(&ty[ty.len() - 2]) {
+                            ty = &ty[..ty.len() - 1];
+                        }
+                        out.push((declared_type_tail(ty, head), def.is_some()));
+                        has_pack = false;
                     }
-                    out.push((declared_type_tail(ty, head), def.is_some()));
                 }
             }
-            Some((out, inner.iter().any(|t| t.kind == K::Ellipsis)))
+            Some((out, inner.iter().any(|t| t.kind == K::Ellipsis), has_pack))
         })
     }
 
@@ -833,6 +915,9 @@ impl Query<'_> {
     /// 2 same type, 1 derived-to-base or compatible built-ins, 0 through an
     /// implicit conversion (when `conv`) or unknown, negative for a mismatch.
     fn arg_fit(&self, cx: &Cx, arg: &Ty, param: &Ty, conv: bool) -> i32 {
+        if arg.head == "nullptr_t" {
+            return if param.ptr > 0 || param.head == "nullptr_t" { 2 } else { -4 };
+        }
         let rec = |t: &Ty| self.resolve_records(self.lookup_ty(t)).first().copied();
         let (ra, rp) = (rec(arg), rec(param));
         if arg.ptr != param.ptr {
@@ -848,6 +933,9 @@ impl Query<'_> {
         }
         if arg.head == param.head && (ra.is_none() || rp.is_none() || ra == rp) {
             return 2;
+        }
+        if arg.ptr > 0 && param.head == "void" && param.ptr == 1 {
+            return 0;
         }
         let (ap, pp) = (PRIMS.contains(&arg.head.as_str()), PRIMS.contains(&param.head.as_str()));
         match (ra, rp) {
@@ -867,7 +955,13 @@ impl Query<'_> {
                 if conv && self.converts_via_ctor(cx, p, arg) { 0 } else { -3 }
             }
             (None, None) if ap && pp => {
-                if prim_family(&arg.head) == prim_family(&param.head) { 1 } else { -1 }
+                if arg.ptr > 0 {
+                    -4
+                } else if prim_family(&arg.head) == prim_family(&param.head) {
+                    1
+                } else {
+                    -1
+                }
             }
             _ => 0,
         }
@@ -908,6 +1002,17 @@ impl Query<'_> {
     /// parameters in the member's type are replaced by its arguments.
     fn member_ty(&self, cx: &Cx, owners: &[SymbolId], name: &str, recv: Option<&Ty>) -> Option<Ty> {
         self.member_ty_n(cx, owners, name, recv, None)
+    }
+
+    /// Record types that a non-pointer field `field` has (unwrapping type aliases and specializations).
+    pub(super) fn field_records(&self, path: &str, text: &str, offset: u32, field: SymbolId) -> Vec<SymbolId> {
+        let scopes = self.scopes_at(self.idx.file_index(path), offset);
+        let cx = Cx { path, text, scopes: &scopes };
+        let Some(ty) = self.decl_ty(&cx, field).filter(|t| t.ptr == 0) else { return Vec::new() };
+        let ty = self.expand_alias(&cx, ty);
+        let mut recs = self.resolve_records(self.lookup_ty(&ty));
+        self.choose_specialization(&mut recs, (!ty.args.is_empty()).then_some(&ty.args[..]));
+        recs
     }
 
     /// `(required, maximum)` argument counts of the function declared by `s`.
@@ -1357,12 +1462,14 @@ fn range_end(toks: &[Token], from: usize) -> usize {
     toks.len()
 }
 
-/// Where the initializer starting at `from` ends: the next top-level `;`.
+/// Where the initializer starting at `from` ends: the next top-level `;` or
+/// unmatched closing bracket (e.g. `if (auto* p = expr)`).
 fn init_end(toks: &[Token], from: usize) -> usize {
     let mut depth = 0i32;
     for (j, t) in toks.iter().enumerate().skip(from) {
         match t.kind {
             K::LParen | K::LBracket | K::LBrace => depth += 1,
+            K::RParen | K::RBracket | K::RBrace if depth == 0 => return j,
             K::RParen | K::RBracket | K::RBrace => depth -= 1,
             K::Semi if depth <= 0 => return j,
             _ => {}
@@ -1392,41 +1499,875 @@ fn binding_group(toks: &[Token], text: &str, i: usize) -> Option<(usize, usize)>
     Some((lb, matching_fwd(toks, lb).filter(|&rb| rb > i)?))
 }
 
+#[derive(Default)]
+struct DeclScanCache {
+    key: (u64, usize, usize, u32),
+    scanned_up_to: usize,
+    last_checked_start: u32,
+    by_name: std::collections::HashMap<String, Vec<usize>>,
+}
+
+std::thread_local! {
+    static DECL_SCAN_CACHE: std::cell::RefCell<DeclScanCache> = std::cell::RefCell::new(DeclScanCache::default());
+}
+
+fn is_decl_follower(kind: K) -> bool {
+    matches!(kind, K::Semi | K::Eq | K::LParen | K::LBrace | K::Comma | K::RParen | K::LBracket | K::RBracket | K::Colon)
+}
+
+fn decl_at_index(toks: &[Token], text: &str, i: usize) -> Option<Decl> {
+    if let Some((lb, rb)) = binding_group(toks, text, i) {
+        let n = toks[lb + 1..i].iter().filter(|t| t.kind == K::Ident).count();
+        let start = rb + 2;
+        let inner = match toks.get(rb + 1).map(|t| t.kind) {
+            Some(K::Colon) => Decl::Range { decl: lb, start, end: range_end(toks, start) },
+            Some(K::Eq) => Decl::Auto { decl: lb, start, end: init_end(toks, start) },
+            _ => return None,
+        };
+        return Some(Decl::Bind(n, Box::new(inner)));
+    }
+    let ty = declared_type_tail(&toks[..i], text)?;
+    // `typedef unsigned long size_t;` and `using Alias = T;` declare types, never value variables.
+    for back in (0..i).rev() {
+        let bt = &toks[back];
+        if matches!(bt.kind, K::Semi | K::LBrace | K::RBrace | K::LParen | K::RParen) {
+            break;
+        }
+        if bt.is_keyword(Keyword::Using) || bt.text(text) == "typedef" {
+            return None;
+        }
+    }
+    // `return x;` and the like are uses of `x`, not declarations of type `return`.
+    if matches!(ty.head.as_str(), "return" | "else" | "throw" | "delete" | "case" | "goto" | "co_return" | "co_yield" | "co_await" | "new" | "sizeof" | "typeid" | "do") {
+        return None;
+    }
+    if ty.head != "auto" {
+        return Some(Decl::Ty(ty));
+    }
+    match toks.get(i + 1).map(|n| n.kind) {
+        Some(K::Colon) => Some(Decl::Range { decl: i, start: i + 2, end: range_end(toks, i + 2) }),
+        Some(K::Eq) => Some(Decl::Auto { decl: i, start: i + 2, end: init_end(toks, i + 2) }),
+        _ => None,
+    }
+}
+
 /// Finds the nearest earlier declaration `Type [*&] name` of `name` in `toks`
-/// (tokens of `text` before the use).
-fn declared_before(toks: &[Token], text: &str, name: &str) -> Option<Decl> {
+/// (tokens of `text` before the use). Uses an incremental per-query token-index cache
+/// when repeatedly growing `toks` across a large file (`outgoing_calls` / `scan_file`).
+fn declared_before(toks: &[Token], text: &str, name: &str, query_id: u64) -> Option<Decl> {
+    if toks.len() <= 1 {
+        return None;
+    }
+    if query_id != 0 && toks.len() > 64 {
+        let last = toks.len() - 1;
+        if toks[last].kind == K::Ident && toks[last].text(text) == name {
+            if let Some(d) = decl_at_index(toks, text, last) {
+                return Some(d);
+            }
+        }
+        let key = (query_id, text.as_ptr() as usize, text.len(), toks[0].start);
+        return DECL_SCAN_CACHE.with(|cell| {
+            let mut st = cell.borrow_mut();
+            let same_stream = st.key == key
+                && (st.scanned_up_to <= 1
+                    || toks.get(st.scanned_up_to - 1).map(|t| t.start) == Some(st.last_checked_start));
+            if !same_stream {
+                st.key = key;
+                st.scanned_up_to = 1;
+                st.last_checked_start = 0;
+                st.by_name.clear();
+            }
+            if last > st.scanned_up_to {
+                for idx in st.scanned_up_to..last {
+                    if toks[idx].kind == K::Ident && is_decl_follower(toks[idx + 1].kind) {
+                        st.by_name.entry(toks[idx].text(text).to_owned()).or_default().push(idx);
+                    }
+                }
+                st.scanned_up_to = last;
+                st.last_checked_start = toks[last - 1].start;
+            }
+            let positions = st.by_name.get(name)?;
+            let cut = positions.partition_point(|&p| p < last);
+            for &idx in positions[..cut].iter().rev() {
+                if let Some(d) = decl_at_index(toks, text, idx) {
+                    return Some(d);
+                }
+            }
+            None
+        });
+    }
     for i in (1..toks.len()).rev() {
         let t = &toks[i];
         if t.kind != K::Ident || t.text(text) != name {
             continue;
         }
-        let follows = toks.get(i + 1).is_none_or(|n| matches!(n.kind, K::Semi | K::Eq | K::LParen | K::LBrace | K::Comma | K::RParen | K::LBracket | K::RBracket | K::Colon));
+        let follows = toks.get(i + 1).is_none_or(|n| is_decl_follower(n.kind));
         if !follows {
             continue;
         }
-        if let Some((lb, rb)) = binding_group(toks, text, i) {
-            let n = toks[lb + 1..i].iter().filter(|t| t.kind == K::Ident).count();
-            let start = rb + 2;
-            let inner = match toks.get(rb + 1).map(|t| t.kind) {
-                Some(K::Colon) => Decl::Range { decl: lb, start, end: range_end(toks, start) },
-                Some(K::Eq) => Decl::Auto { decl: lb, start, end: init_end(toks, start) },
-                _ => continue,
-            };
-            return Some(Decl::Bind(n, Box::new(inner)));
-        }
-        let Some(ty) = declared_type_tail(&toks[..i], text) else { continue };
-        // `return x;` and the like are uses of `x`, not declarations of type `return`.
-        if matches!(ty.head.as_str(), "return" | "else" | "throw" | "delete" | "case" | "goto" | "co_return" | "co_yield" | "co_await" | "new" | "sizeof" | "typeid" | "do") {
-            continue;
-        }
-        if ty.head != "auto" {
-            return Some(Decl::Ty(ty));
-        }
-        match toks.get(i + 1).map(|n| n.kind) {
-            Some(K::Colon) => return Some(Decl::Range { decl: i, start: i + 2, end: range_end(toks, i + 2) }),
-            Some(K::Eq) => return Some(Decl::Auto { decl: i, start: i + 2, end: init_end(toks, i + 2) }),
-            _ => {}
+        if let Some(d) = decl_at_index(toks, text, i) {
+            return Some(d);
         }
     }
     None
+}
+
+const KNOWN_FORWARDERS: &[&str] = &[
+    "make_unique",
+    "make_shared",
+    "make_intrusive",
+    "allocate_shared",
+    "make_optional",
+    "construct_at",
+    "make_obj_using_allocator",
+    "uninitialized_construct_using_allocator",
+    "emplace",
+    "make_unique_for_overwrite",
+];
+
+impl Query<'_> {
+    /// Prefer an out-of-line or inline definition of a constructor/destructor declaration `decl`.
+    pub(super) fn prefer_ctor_def(&self, decl: SymbolId) -> SymbolId {
+        let s = self.idx.db.symbol(decl);
+        if s.flags.contains(crate::symbols::SymbolFlags::DEFINITION) {
+            return decl;
+        }
+        self.idx.hier.out_of_line_defs(decl).first().copied().unwrap_or(decl)
+    }
+
+    fn all_viable_ctors(&self, record: SymbolId) -> Vec<SymbolId> {
+        let db = &self.idx.db;
+        let out: Vec<SymbolId> = db
+            .children(record)
+            .iter()
+            .copied()
+            .filter(|&c| {
+                let s = db.symbol(c);
+                s.kind == SymbolKind::Constructor
+                    && !s.flags.contains(crate::symbols::SymbolFlags::DELETED)
+            })
+            .map(|c| self.prefer_ctor_def(c))
+            .collect();
+        if out.is_empty() { vec![record] } else { out }
+    }
+
+    /// True if `name` is a template parameter of an enclosing function/class template in `cx.scopes`.
+    fn is_enclosing_tparam(&self, cx: &Cx, name: &str) -> bool {
+        cx.scopes.iter().any(|&sc| {
+            self.idx.db.symbol(sc).flags.contains(crate::symbols::SymbolFlags::TEMPLATE)
+                && self.template_params(cx, sc).iter().any(|p| p == name)
+        })
+    }
+
+    fn is_concrete_arg(&self, cx: &Cx, arg: &Option<Ty>) -> bool {
+        let Some(a) = arg else { return false };
+        if a.qual.is_empty() && self.is_enclosing_tparam(cx, &a.head) {
+            return false;
+        }
+        PRIMS.contains(&a.head.as_str()) || a.head == "nullptr_t" || !self.lookup_ty(a).is_empty()
+    }
+
+    /// Cheap syntactic + symbol-table prefilter before calling `scopes_at` for vexing-parse checks.
+    fn could_be_vexing_type_param(&self, text: &str, seg: &[Token]) -> bool {
+        let mut k = 0usize;
+        while k < seg.len() && (matches!(seg[k].keyword, Keyword::Const | Keyword::Volatile) || seg[k].kind == K::ColonColon) {
+            k += 1;
+        }
+        let mut last_ident = None;
+        while k < seg.len() {
+            if seg[k].kind == K::ColonColon {
+                k += 1;
+                continue;
+            }
+            if seg[k].kind == K::Ident {
+                last_ident = Some(seg[k].text(text));
+                k += 1;
+                if k < seg.len() && seg[k].kind == K::Lt {
+                    let Some(gt) = super::ctor_syntax::skip_targs_fwd(seg, k) else { return false };
+                    k = gt + 1;
+                }
+                if k < seg.len() && seg[k].kind == K::ColonColon {
+                    continue;
+                }
+                break;
+            }
+            return false;
+        }
+        let Some(name) = last_ident else { return false };
+        PRIMS.contains(&name) || self.idx.db.lookup(name).iter().any(|&id| self.idx.db.symbol(id).kind.is_type())
+    }
+
+    /// True if `seg` inside `Widget name(seg, ...);` names a type parameter (`Other`, `Other* p`,
+    /// `size_t = 0`, `Other()`) rather than a value expression (`o`, `a * b`, `make_other()`).
+    fn is_vexing_type_param(&self, cx: &Cx, prefix: &[Token], seg: &[Token]) -> bool {
+        if seg.is_empty() {
+            return false;
+        }
+        let mut k = 0usize;
+        while k < seg.len() && matches!(seg[k].keyword, Keyword::Const | Keyword::Volatile) {
+            k += 1;
+        }
+        // Walk optional `ns::Type<T>`
+        let mut last_ident = None;
+        while k < seg.len() {
+            if seg[k].kind == K::ColonColon {
+                k += 1;
+                continue;
+            }
+            if seg[k].kind == K::Ident && (seg[k].keyword == Keyword::None || PRIMS.contains(&seg[k].text(cx.text))) {
+                last_ident = Some(seg[k].text(cx.text));
+                k += 1;
+                if k < seg.len() && seg[k].kind == K::Lt {
+                    let Some(gt) = super::ctor_syntax::skip_targs_fwd(seg, k) else { return false };
+                    k = gt + 1;
+                }
+                if k < seg.len() && seg[k].kind == K::ColonColon {
+                    continue;
+                }
+                break;
+            }
+            return false;
+        }
+        let Some(name) = last_ident else { return false };
+        let empty_parens_tail = k + 2 == seg.len() && seg[k].kind == K::LParen && seg[k + 1].kind == K::RParen;
+        if !empty_parens_tail {
+            while k < seg.len()
+                && (matches!(seg[k].kind, K::Star | K::Amp | K::AmpAmp)
+                    || matches!(seg[k].keyword, Keyword::Const | Keyword::Volatile))
+            {
+                k += 1;
+            }
+            if k < seg.len() && seg[k].kind == K::Ident && seg[k].keyword == Keyword::None {
+                k += 1;
+            }
+            while k < seg.len() && seg[k].kind == K::LBracket {
+                let Some(rb) = matching_fwd(seg, k) else { return false };
+                k = rb + 1;
+            }
+            if k < seg.len() && seg[k].kind == K::Eq {
+                k = seg.len();
+            }
+            if k != seg.len() {
+                return false;
+            }
+        }
+        // If `name` is a local/parameter/member value in scope, it's an expression (`Widget w(o)` / `Widget w(a * b)`).
+        if !empty_parens_tail && self.ident_ty(cx, prefix, name, 1).is_some() {
+            return false;
+        }
+        if PRIMS.contains(&name) {
+            return true;
+        }
+        let db = &self.idx.db;
+        let syms = db.lookup(name);
+        let has_type = syms.iter().any(|&id| db.symbol(id).kind.is_type());
+        if !has_type {
+            return false;
+        }
+        if empty_parens_tail {
+            return true;
+        }
+        let has_value = syms.iter().any(|&id| {
+            matches!(db.symbol(id).kind, SymbolKind::Variable | SymbolKind::EnumConstant | SymbolKind::Field)
+        });
+        !has_value
+    }
+
+    /// Resolve a syntactic [`CtorSite`](super::ctor_syntax::CtorSite) on `record` (whose type
+    /// token is `toks[i]`) to the best matching constructor symbol(s) (preferring out-of-line
+    /// definitions), or `vec![record]` when implicit, aggregate, or unresolvable.
+    pub(super) fn resolve_ctor_call(
+        &self,
+        path: &str,
+        text: &str,
+        toks: &[Token],
+        i: usize,
+        record: SymbolId,
+        site: &super::ctor_syntax::CtorSite,
+    ) -> Vec<SymbolId> {
+        use super::ctor_syntax::CtorSite;
+        let record = self.idx.hier.canonical(record);
+        let db = &self.idx.db;
+        if !db.symbol(record).kind.is_record() {
+            return vec![record];
+        }
+
+        // Fast Path 2 (Plan §2): before calling `scopes_at` or `expr_ty`, handle records with
+        // 0 declared constructors or non-template direct sites with a single arity-viable constructor.
+        if let CtorSite::Direct { targs: None, parens, braced, allow_explicit } = *site {
+            let ctors: Vec<SymbolId> = db
+                .children(record)
+                .iter()
+                .copied()
+                .filter(|&c| {
+                    let s = db.symbol(c);
+                    s.kind == SymbolKind::Constructor
+                        && !s.flags.contains(crate::symbols::SymbolFlags::DELETED)
+                        && (allow_explicit || !s.flags.contains(crate::symbols::SymbolFlags::EXPLICIT))
+                })
+                .collect();
+            if ctors.is_empty() {
+                return vec![record];
+            }
+            if !braced {
+                let (n, maybe_vexing) = match parens {
+                    None => (0usize, false),
+                    Some((open, close)) => {
+                        let has_decl_name = open > i + 1
+                            && toks[open - 1].kind == K::Ident
+                            && toks[open - 1].keyword == Keyword::None;
+                        let raw_args = split_call_args(&toks[open + 1..close]);
+                        let vex = has_decl_name
+                            && !raw_args.is_empty()
+                            && raw_args.iter().all(|seg| self.could_be_vexing_type_param(text, seg));
+                        (raw_args.len(), vex)
+                    }
+                };
+                // Skip n == 1 so 1-arg copy/move candidates always check implicit copy in `score_ctors`.
+                if !maybe_vexing && n != 1 {
+                    let empty_cx = Cx { path, text, scopes: &[] };
+                    let mut arity_ok: Vec<SymbolId> = Vec::with_capacity(ctors.len());
+                    for &c in &ctors {
+                        let fits = match self.param_tys(&empty_cx, c) {
+                            None => true,
+                            Some(parsed) => {
+                                let (params, variadic) = (&parsed.0, parsed.1);
+                                let required = params.iter().filter(|p| !p.1).count();
+                                n >= required && (variadic || n <= params.len())
+                            }
+                        };
+                        if fits {
+                            arity_ok.push(c);
+                        }
+                    }
+                    if arity_ok.is_empty() {
+                        return vec![record];
+                    }
+                    if arity_ok.len() == 1 {
+                        return vec![self.prefer_ctor_def(arity_ok[0])];
+                    }
+                }
+            }
+        }
+
+        let scopes = self.scopes_at(self.idx.file_index(path), toks[i].start);
+        let cx = Cx { path, text, scopes: &scopes };
+
+        match *site {
+            CtorSite::Forwarding {
+                site_targs,
+                callee_tok,
+                call_parens: (open, close),
+                type_arg_index,
+                ..
+            } => {
+                let callee_name = toks[callee_tok].text(text);
+                let fn_cands: Vec<SymbolId> = db
+                    .lookup(callee_name)
+                    .iter()
+                    .copied()
+                    .filter(|&id| matches!(db.symbol(id).kind, SymbolKind::Function | SymbolKind::Method))
+                    .collect();
+                let known_fwd = KNOWN_FORWARDERS.contains(&callee_name);
+                if fn_cands.is_empty() {
+                    if !known_fwd {
+                        return vec![record];
+                    }
+                } else {
+                    let any_template = fn_cands
+                        .iter()
+                        .any(|&id| db.symbol(id).flags.contains(crate::symbols::SymbolFlags::TEMPLATE));
+                    if !any_template && !known_fwd {
+                        return vec![record];
+                    }
+                    let any_variadic = fn_cands
+                        .iter()
+                        .any(|&id| self.param_tys(&cx, id).is_some_and(|p| p.1));
+                    if !any_variadic {
+                        // Non-variadic template wrapper (e.g. `template<class T> T* make_unique(int)`):
+                        // outer args do not map 1-to-1 to `T`'s constructor parameters.
+                        return self.all_viable_ctors(record);
+                    }
+                }
+                if type_arg_index != 0 {
+                    return self.all_viable_ctors(record);
+                }
+                if callee_name == "make_unique_for_overwrite" {
+                    return self.score_ctors(&cx, record, site_targs, toks, &[], false, true);
+                }
+                let raw_args = split_call_args(&toks[open + 1..close]);
+                let skip = usize::from(matches!(callee_name, "allocate_shared" | "construct_at"));
+                let forwarded = &raw_args[skip.min(raw_args.len())..];
+                let arg_tys: Vec<Option<Ty>> = forwarded
+                    .iter()
+                    .map(|a| self.expr_ty(&cx, &toks[..=open], a, 1))
+                    .collect();
+                self.score_ctors(&cx, record, site_targs, toks, &arg_tys, false, true)
+            }
+            CtorSite::CopyInit { targs: site_targs, expr_start, expr_end } => {
+                let Some(rhs_ty) = self.expr_ty(&cx, &toks[..expr_start], &toks[expr_start..expr_end], 1) else {
+                    return vec![record];
+                };
+                self.score_ctors(&cx, record, site_targs, toks, &[Some(rhs_ty)], false, false)
+            }
+            CtorSite::Direct { targs: site_targs, parens, braced, allow_explicit } => {
+                let arg_tys: Vec<Option<Ty>> = match parens {
+                    None => Vec::new(),
+                    Some((open, close)) => {
+                        let end_tok = site_targs.map_or(i, |(_, gt)| gt);
+                        let has_decl_name = !braced
+                            && open > end_tok + 1
+                            && toks[open - 1].kind == K::Ident
+                            && toks[open - 1].keyword == Keyword::None;
+                        let raw_args = split_call_args(&toks[open + 1..close]);
+                        if has_decl_name
+                            && !raw_args.is_empty()
+                            && raw_args.iter().all(|seg| self.is_vexing_type_param(&cx, &toks[..open], seg))
+                        {
+                            return vec![record];
+                        }
+                        raw_args
+                            .into_iter()
+                            .map(|a| self.expr_ty(&cx, &toks[..=open], a, 1))
+                            .collect()
+                    }
+                };
+                self.score_ctors(&cx, record, site_targs, toks, &arg_tys, braced, allow_explicit)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn score_ctors(
+        &self,
+        cx: &Cx,
+        mut record: SymbolId,
+        site_targs: Option<(usize, usize)>,
+        toks: &[Token],
+        arg_tys: &[Option<Ty>],
+        braced: bool,
+        allow_explicit: bool,
+    ) -> Vec<SymbolId> {
+        let db = &self.idx.db;
+        let recv_ty = site_targs.map(|(lt, gt)| {
+            let written = split_args(&toks[lt + 1..gt], cx.text);
+            let qname = db.qualified_name(record);
+            let mut specs: Vec<SymbolId> = self
+                .resolve_records(db.lookup(db.name(record)).iter().copied())
+                .into_iter()
+                .filter(|&r| db.qualified_name(r) == qname)
+                .collect();
+            self.choose_specialization(&mut specs, (!written.is_empty()).then_some(&written[..]));
+            if specs.len() == 1 {
+                record = specs[0];
+            }
+            Ty {
+                head: db.name(record).to_owned(),
+                args: written,
+                ..self.ty_of(record)
+            }
+        });
+
+        let ctors: Vec<SymbolId> = db
+            .children(record)
+            .iter()
+            .copied()
+            .filter(|&c| {
+                let s = db.symbol(c);
+                s.kind == SymbolKind::Constructor
+                    && !s.flags.contains(crate::symbols::SymbolFlags::DELETED)
+                    && (allow_explicit || !s.flags.contains(crate::symbols::SymbolFlags::EXPLICIT))
+            })
+            .collect();
+        if ctors.is_empty() {
+            return vec![record];
+        }
+
+        // Uniform copy/move constructor rule (C++ [class.copy.ctor]):
+        // When called with 1 value argument whose type `is_a(arg, record)`, check whether `record`
+        // user-declares a viable copy/move constructor taking `record` itself (`ptr == 0`).
+        // If none is declared, the implicitly-declared copy/move constructor wins over base or
+        // conversion constructors (`Box(const Base&)`, `Num(int)` via `operator int`), returning `[record]`.
+        if arg_tys.len() == 1
+            && let Some(a0) = &arg_tys[0]
+            && a0.ptr == 0
+            && !(a0.qual.is_empty() && self.is_enclosing_tparam(cx, &a0.head))
+            && self
+                .resolve_records(self.lookup_ty(a0))
+                .iter()
+                .any(|&r| self.idx.hier.is_a(self.idx.hier.canonical(r), record))
+        {
+            let has_user_copy_or_move = ctors.iter().any(|&c| {
+                let Some(parsed) = self.param_tys(cx, c) else { return false };
+                let params = &parsed.0;
+                let required = params.iter().filter(|p| !p.1).count();
+                required <= 1
+                    && params.first().and_then(|p| p.0.as_ref()).is_some_and(|p0| {
+                        p0.ptr == 0
+                            && self
+                                .resolve_records(self.lookup_ty(p0))
+                                .iter()
+                                .any(|&pr| self.idx.hier.canonical(pr) == record)
+                    })
+            });
+            if !has_user_copy_or_move {
+                return vec![record];
+            }
+        }
+
+        // Brace-list-initialization prefers viable `std::initializer_list<E>` constructors
+        // for non-empty `{...}` lists (C++ [over.match.list]).
+        if braced && !arg_tys.is_empty() {
+            let mut il_best: Vec<(SymbolId, i32)> = Vec::new();
+            for &c in &ctors {
+                let Some(parsed) = self.param_tys(cx, c) else { continue };
+                let params = &parsed.0;
+                let required = params.iter().filter(|p| !p.1).count();
+                let Some(Some(p0)) = params.first().map(|p| &p.0) else { continue };
+                if required > 1 || p0.head != "initializer_list" {
+                    continue;
+                }
+                let elem_ty = p0.args.first().and_then(|s| parse_ty(s)).map(|e| match &recv_ty {
+                    Some(r) => self.instantiate(cx, e, record, r),
+                    None => e,
+                });
+                let mut total = 0i32;
+                let mut ok = true;
+                for arg in arg_tys {
+                    if let (Some(a), Some(e)) = (arg, &elem_ty) {
+                        if a.qual.is_empty() && self.is_enclosing_tparam(cx, &a.head) {
+                            continue;
+                        }
+                        let f = self.arg_fit(cx, a, e, true);
+                        if f < -1 {
+                            ok = false;
+                            break;
+                        }
+                        total += f;
+                    }
+                }
+                if ok {
+                    il_best.push((c, total));
+                }
+            }
+            if let Some(best_score) = il_best.iter().map(|x| x.1).max() {
+                let out: Vec<SymbolId> = il_best
+                    .into_iter()
+                    .filter(|x| x.1 == best_score)
+                    .map(|(c, _)| self.prefer_ctor_def(c))
+                    .collect();
+                if out.len() > 1 && arg_tys.iter().any(|a| !self.is_concrete_arg(cx, a)) {
+                    note_guess();
+                }
+                return out;
+            }
+        }
+
+        let class_tparams = if recv_ty.is_none() {
+            self.template_params(cx, record)
+        } else {
+            Vec::new()
+        };
+        let n = arg_tys.len();
+        let mut viable: Vec<(SymbolId, i32)> = Vec::with_capacity(ctors.len());
+
+        for &c in &ctors {
+            let Some(parsed) = self.param_tys(cx, c) else {
+                viable.push((c, 0));
+                continue;
+            };
+            let (params, variadic, has_pack) = (&parsed.0, parsed.1, parsed.2);
+            let required = params.iter().filter(|p| !p.1).count();
+            let is_init_list_ctor = params
+                .first()
+                .and_then(|p| p.0.as_ref())
+                .is_some_and(|p0| p0.head == "initializer_list");
+
+            // Empty `{}` accepts `initializer_list`, but ranks below a true 0-arg default ctor.
+            if braced && n == 0 && is_init_list_ctor && required <= 1 {
+                viable.push((c, -1));
+                continue;
+            }
+            if n < required || (!variadic && n > params.len()) {
+                continue;
+            }
+
+            let mut score = 0i32;
+            let mut ok = true;
+            let mut deduced: Vec<(&str, &Ty)> = Vec::new();
+            for (idx, arg_opt) in arg_tys.iter().enumerate() {
+                let raw_p = params
+                    .get(idx)
+                    .and_then(|p| p.0.as_ref())
+                    .or_else(|| has_pack.then(|| params.last().and_then(|p| p.0.as_ref())).flatten());
+                let (Some(a), Some(raw_p)) = (arg_opt, raw_p) else { continue };
+                if a.qual.is_empty() && self.is_enclosing_tparam(cx, &a.head) {
+                    continue;
+                }
+                let p = match &recv_ty {
+                    Some(r) => self.instantiate(cx, raw_p.clone(), record, r),
+                    None => raw_p.clone(),
+                };
+                if recv_ty.is_none()
+                    && p.ptr == 0
+                    && p.args.is_empty()
+                    && class_tparams.iter().any(|tp| tp == &p.head)
+                {
+                    if let Some((_, bound)) = deduced.iter().find(|(k, _)| *k == p.head.as_str()) {
+                        let f = self.arg_fit(cx, a, bound, true);
+                        if f < -1 {
+                            ok = false;
+                            break;
+                        }
+                        score += f;
+                    } else {
+                        deduced.push((raw_p.head.as_str(), a));
+                    }
+                    continue;
+                }
+                let f = self.arg_fit(cx, a, &p, true);
+                if f < -1 {
+                    ok = false;
+                    break;
+                }
+                score += f;
+            }
+            if ok {
+                viable.push((c, score));
+            }
+        }
+
+        let Some(best_score) = viable.iter().map(|x| x.1).max() else {
+            return vec![record];
+        };
+        let out: Vec<SymbolId> = viable
+            .into_iter()
+            .filter(|x| x.1 == best_score)
+            .map(|(c, _)| self.prefer_ctor_def(c))
+            .collect();
+        if out.len() > 1 && arg_tys.iter().any(|a| !self.is_concrete_arg(cx, a)) {
+            note_guess();
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod ctor_resolution_tests {
+    use super::*;
+    use crate::query::DiskText;
+    use crate::query::ctor_syntax::{BracketCtx, classify_ctor_site};
+    use crate::workspace::compile_commands::CompileDb;
+    use crate::workspace::index::{Index, IndexConfig};
+
+    struct TestIdx {
+        _dir: tempfile::TempDir,
+        root: String,
+        idx: Index,
+    }
+
+    impl TestIdx {
+        fn new(files: &[(&str, &str)], tus: &[&str]) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().to_str().unwrap().replace('\\', "/");
+            for (rel, content) in files {
+                let p = dir.path().join(rel);
+                std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+                std::fs::write(p, content).unwrap();
+            }
+            let entries: Vec<String> = tus
+                .iter()
+                .map(|f| {
+                    format!(
+                        r#"{{"directory":"{}","file":"{f}","arguments":["clang++","-c","{f}","-I","{}"]}}"#,
+                        root, root
+                    )
+                })
+                .collect();
+            let cdb = CompileDb::from_json(&format!("[{}]", entries.join(","))).unwrap();
+            let idx = Index::build(cdb, IndexConfig::default());
+            Self { _dir: dir, root, idx }
+        }
+
+        fn path(&self, rel: &str) -> String {
+            format!("{}/{rel}", self.root)
+        }
+
+        fn resolve_at(&self, rel: &str, src: &str, class_name: &str, needle: &str) -> Vec<String> {
+            let q = Query::new(&self.idx, &DiskText);
+            let path = self.path(rel);
+            let toks = sig_tokens(src);
+            let byte = src.find(needle).unwrap_or_else(|| panic!("missing `{needle}`")) as u32;
+            let i = toks
+                .iter()
+                .position(|t| t.kind == K::Ident && t.start >= byte && t.text(src) == class_name)
+                .unwrap_or_else(|| panic!("no `{class_name}` at `{needle}`"));
+            let record = q
+                .resolve_records(self.idx.db.lookup(class_name).iter().copied())
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| panic!("missing record `{class_name}`"));
+            let sites = classify_ctor_site(&toks, src, i, BracketCtx::Single);
+            if sites.as_slice().is_empty() {
+                return vec![label(&self.idx, record)];
+            }
+            let mut out = Vec::new();
+            for site in sites.as_slice() {
+                for id in q.resolve_ctor_call(&path, src, &toks, i, record, site) {
+                    out.push(label(&self.idx, id));
+                }
+            }
+            out
+        }
+    }
+
+    fn label(idx: &Index, id: SymbolId) -> String {
+        let s = idx.db.symbol(id);
+        let file = idx.db.file_path(id).rsplit('/').next().unwrap_or("");
+        let line = idx
+            .db
+            .files
+            .path(s.file);
+        let text = std::fs::read_to_string(line).unwrap();
+        let line_no = text[..s.name_offset as usize].bytes().filter(|&b| b == b'\n').count() + 1;
+        format!("{:?}:{file}:{line_no}", s.kind)
+    }
+
+    #[test]
+    fn overload_scoring_and_out_of_line_preference() {
+        let h = "\
+struct Widget {
+    Widget();
+    Widget(int a);
+    Widget(const char* s);
+    Widget(int a, double b);
+    Widget(bool flag);
+    Widget(int* ptr);
+};
+struct PtrOnly {
+    PtrOnly(int a);
+    PtrOnly(int* p);
+};
+";
+        let cpp = "\
+#include \"w.h\"
+Widget::Widget() {}
+Widget::Widget(int a) {}
+Widget::Widget(const char* s) {}
+void f(int* p) {
+    Widget a;
+    Widget b(-1);
+    Widget c(\"hi\");
+    Widget d(1, 2.5);
+    Widget e(true);
+    Widget g(p);
+    Widget ambig(nullptr);
+    PtrOnly z(nullptr);
+}
+";
+        let t = TestIdx::new(&[("w.h", h), ("w.cpp", cpp)], &["w.cpp"]);
+        assert_eq!(t.resolve_at("w.cpp", cpp, "Widget", "Widget a;"), ["Constructor:w.cpp:2"]);
+        assert_eq!(t.resolve_at("w.cpp", cpp, "Widget", "Widget b(-1)"), ["Constructor:w.cpp:3"]);
+        assert_eq!(t.resolve_at("w.cpp", cpp, "Widget", "Widget c(\"hi\")"), ["Constructor:w.cpp:4"]);
+        assert_eq!(t.resolve_at("w.cpp", cpp, "Widget", "Widget d(1, 2.5)"), ["Constructor:w.h:5"]);
+        assert_eq!(t.resolve_at("w.cpp", cpp, "Widget", "Widget e(true)"), ["Constructor:w.h:6"]);
+        assert_eq!(t.resolve_at("w.cpp", cpp, "Widget", "Widget g(p)"), ["Constructor:w.h:7"]);
+        assert_eq!(t.resolve_at("w.cpp", cpp, "Widget", "Widget ambig(nullptr)"), ["Constructor:w.cpp:4", "Constructor:w.h:7"]);
+        assert_eq!(t.resolve_at("w.cpp", cpp, "PtrOnly", "PtrOnly z(nullptr)"), ["Constructor:w.h:11"]);
+    }
+
+    #[test]
+    fn initializer_list_explicit_and_implicit_fallbacks() {
+        let src = "\
+namespace std { template <class T> struct initializer_list {}; }
+struct Vec {
+    Vec();
+    Vec(std::initializer_list<int> l);
+    Vec(int a, int b, int c);
+};
+struct Explicit {
+    explicit Explicit(int x);
+    Explicit(double d);
+};
+struct Pod { int x; int y; };
+struct OnlyDefault { OnlyDefault(); };
+void f(OnlyDefault& orig) {
+    Vec v0{};
+    Vec v1{1, 2, 3};
+    Vec v2(1, 2, 3);
+    Explicit e1(1);
+    Explicit e2 = 1;
+    Explicit e3 = {1};
+    Explicit e4{1};
+    Pod p{1, 2};
+    OnlyDefault copy(orig);
+}
+";
+        let t = TestIdx::new(&[("a.cpp", src)], &["a.cpp"]);
+        assert_eq!(t.resolve_at("a.cpp", src, "Vec", "Vec v0{}"), ["Constructor:a.cpp:3"]);
+        assert_eq!(t.resolve_at("a.cpp", src, "Vec", "Vec v1{1, 2, 3}"), ["Constructor:a.cpp:4"]);
+        assert_eq!(t.resolve_at("a.cpp", src, "Vec", "Vec v2(1, 2, 3)"), ["Constructor:a.cpp:5"]);
+        assert_eq!(t.resolve_at("a.cpp", src, "Explicit", "Explicit e1(1)"), ["Constructor:a.cpp:8"]);
+        assert_eq!(t.resolve_at("a.cpp", src, "Explicit", "Explicit e2 = 1"), ["Constructor:a.cpp:9"]);
+        assert_eq!(t.resolve_at("a.cpp", src, "Explicit", "Explicit e3 = {1}"), ["Constructor:a.cpp:9"]);
+        assert_eq!(t.resolve_at("a.cpp", src, "Explicit", "Explicit e4{1}"), ["Constructor:a.cpp:8"]);
+        assert_eq!(t.resolve_at("a.cpp", src, "Pod", "Pod p{1, 2}"), ["Struct:a.cpp:11"]);
+        assert_eq!(t.resolve_at("a.cpp", src, "OnlyDefault", "OnlyDefault copy(orig)"), ["Struct:a.cpp:12"]);
+    }
+
+    #[test]
+    fn template_substitution_ctad_variadic_vexing_and_forwarding() {
+        let src = "\
+template <class T> struct Box {
+    Box(T v);
+    Box(const char* s);
+};
+struct Pack {
+    Pack(int a);
+    template <class... A> Pack(A... as);
+};
+struct Other { Other(); Other(int); };
+Other make_other();
+struct Widget {
+    Widget();
+    Widget(Other o);
+};
+namespace std {
+    template <class T, class... Args> T* make_unique(Args&&... args);
+    template <class T, class Alloc, class... Args> T* allocate_shared(const Alloc& a, Args&&... args);
+    template <class T> struct vector { vector(); };
+}
+void f(Other o, int alloc) {
+    Box<int> b1(1);
+    Box<int> b2(\"hi\");
+    Box b3(1);
+    Box b4(\"hi\");
+    Pack p1(1);
+    Pack p2(1, 2, 3);
+    Pack p3(\"hi\");
+    Widget vex(Other());
+    Widget fn_decl(Other);
+    Widget real1(o);
+    Widget real2(make_other());
+    auto u1 = std::make_unique<Pack>(1);
+    auto u2 = std::allocate_shared<Box<int>>(alloc, 7);
+    auto v = std::vector<Widget>();
+}
+";
+        let t = TestIdx::new(&[("a.cpp", src)], &["a.cpp"]);
+        assert_eq!(t.resolve_at("a.cpp", src, "Box", "Box<int> b1(1)"), ["Constructor:a.cpp:2"]);
+        assert_eq!(t.resolve_at("a.cpp", src, "Box", "Box<int> b2(\"hi\")"), ["Constructor:a.cpp:3"]);
+        assert_eq!(t.resolve_at("a.cpp", src, "Box", "Box b3(1)"), ["Constructor:a.cpp:2"]);
+        assert_eq!(t.resolve_at("a.cpp", src, "Box", "Box b4(\"hi\")"), ["Constructor:a.cpp:3"]);
+        assert_eq!(t.resolve_at("a.cpp", src, "Pack", "Pack p1(1)"), ["Constructor:a.cpp:6"]);
+        assert_eq!(t.resolve_at("a.cpp", src, "Pack", "Pack p2(1, 2, 3)"), ["Constructor:a.cpp:7"]);
+        assert_eq!(t.resolve_at("a.cpp", src, "Pack", "Pack p3(\"hi\")"), ["Constructor:a.cpp:7"]);
+        assert_eq!(t.resolve_at("a.cpp", src, "Widget", "Widget vex(Other())"), ["Struct:a.cpp:11"]);
+        assert_eq!(t.resolve_at("a.cpp", src, "Widget", "Widget fn_decl(Other)"), ["Struct:a.cpp:11"]);
+        assert_eq!(t.resolve_at("a.cpp", src, "Widget", "Widget real1(o)"), ["Constructor:a.cpp:13"]);
+        assert_eq!(t.resolve_at("a.cpp", src, "Widget", "Widget real2(make_other())"), ["Constructor:a.cpp:13"]);
+        assert_eq!(t.resolve_at("a.cpp", src, "Pack", "Pack>(1)"), ["Constructor:a.cpp:6"]);
+        assert_eq!(t.resolve_at("a.cpp", src, "Box", "Box<int>>(alloc, 7)"), ["Constructor:a.cpp:2"]);
+        assert_eq!(t.resolve_at("a.cpp", src, "Widget", "Widget>()"), ["Struct:a.cpp:11"]);
+    }
 }

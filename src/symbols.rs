@@ -128,8 +128,10 @@ impl SymbolFlags {
     pub const DEAD: Self = Self(1 << 13);
     /// Explicit or partial specialization (`struct X<int>`, `struct X<T*>`) of a template.
     pub const SPECIALIZATION: Self = Self(1 << 14);
+    /// Declared inside an unnamed namespace: internal linkage, visible to one translation unit only.
+    pub const INTERNAL: Self = Self(1 << 15);
 
-    const NAMES: [(Self, &'static str); 15] = [
+    const NAMES: [(Self, &'static str); 16] = [
         (Self::VIRTUAL, "VIRTUAL"),
         (Self::OVERRIDE, "OVERRIDE"),
         (Self::FINAL, "FINAL"),
@@ -145,6 +147,7 @@ impl SymbolFlags {
         (Self::SCOPED, "SCOPED"),
         (Self::DEAD, "DEAD"),
         (Self::SPECIALIZATION, "SPECIALIZATION"),
+        (Self::INTERNAL, "INTERNAL"),
     ];
 
     #[inline]
@@ -154,7 +157,7 @@ impl SymbolFlags {
 
     /// Unknown bits are dropped.
     pub const fn from_bits_truncate(bits: u16) -> Self {
-        Self(bits & (((1 << 13) - 1) | (1 << 14)))
+        Self(bits & (((1 << 13) - 1) | (1 << 14) | (1 << 15)))
     }
 
     #[inline]
@@ -564,23 +567,29 @@ impl SymbolDb {
         if !same_sigs {
             return false;
         }
-        let mut old_bases = self.bases.iter().filter(|e| rel(e.derived).is_some());
-        let same_bases = shard.bases.iter().all(|n| {
-            old_bases.next().is_some_and(|o| {
-                rel(o.derived) == Some(n.derived.index())
-                    && o.access == n.access
-                    && o.is_virtual == n.is_virtual
-                    && self.names.get(o.base_name) == shard.names.get(n.base_name)
-                    && o.qual.map(|q| self.names.get(q)) == n.qual.map(|q| shard.names.get(q))
-            })
-        }) && old_bases.next().is_none();
+        let same_bases = {
+            let lo = self.bases.partition_point(|e| e.derived.index() < start);
+            let hi = self.bases.partition_point(|e| e.derived.index() < end);
+            self.bases[lo..hi].len() == shard.bases.len()
+                && self.bases[lo..hi].iter().zip(&shard.bases).all(|(o, n)| {
+                    rel(o.derived) == Some(n.derived.index())
+                        && o.access == n.access
+                        && o.is_virtual == n.is_virtual
+                        && self.names.get(o.base_name) == shard.names.get(n.base_name)
+                        && o.qual.map(|q| self.names.get(q)) == n.qual.map(|q| shard.names.get(q))
+                })
+        };
         if !same_bases {
             return false;
         }
-        let mut old_ool = self.out_of_line.iter().filter(|&&(s, _)| rel(s).is_some());
-        let same_ool = shard.out_of_line.iter().all(|&(s, q)| {
-            old_ool.next().is_some_and(|&(os, oq)| rel(os) == Some(s.index()) && self.names.get(oq) == shard.names.get(q))
-        }) && old_ool.next().is_none();
+        let same_ool = {
+            let lo = self.out_of_line.partition_point(|&(s, _)| s.index() < start);
+            let hi = self.out_of_line.partition_point(|&(s, _)| s.index() < end);
+            self.out_of_line[lo..hi].len() == shard.out_of_line.len()
+                && self.out_of_line[lo..hi].iter().zip(&shard.out_of_line).all(|(&(os, oq), &(s, q))| {
+                    rel(os) == Some(s.index()) && self.names.get(oq) == shard.names.get(q)
+                })
+        };
         if !same_ool {
             return false;
         }
@@ -593,16 +602,18 @@ impl SymbolDb {
         true
     }
 
-    /// Tombstones `start..end` and drops their bases, out-of-line records and
-    /// signatures. Indexes become stale (the caller rebuilds them).
+    /// Tombstones `start..end` and drops their bases and out-of-line records.
+    /// Indexes become stale (the caller rebuilds or patches them).
     pub fn kill_range(&mut self, start: usize, end: usize) {
         for i in start..end {
             self.symbols[SymbolId::from_usize(i)].flags.insert(SymbolFlags::DEAD);
         }
-        let dead = |s: SymbolId| (start..end).contains(&s.index());
-        self.bases.retain(|e| !dead(e.derived));
-        self.out_of_line.retain(|&(s, _)| !dead(s));
-        self.sigs.retain(|s| !dead(s.symbol));
+        let lo = self.bases.partition_point(|e| e.derived.index() < start);
+        let hi = self.bases[lo..].partition_point(|e| e.derived.index() < end) + lo;
+        self.bases.drain(lo..hi);
+        let lo = self.out_of_line.partition_point(|&(s, _)| s.index() < start);
+        let hi = self.out_of_line[lo..].partition_point(|&(s, _)| s.index() < end) + lo;
+        self.out_of_line.drain(lo..hi);
         self.indexed_symbols = usize::MAX;
     }
 
@@ -633,6 +644,7 @@ impl SymbolDb {
         for s in self.symbols.iter().filter(|s| live(s)) {
             out.push(Symbol { parent: s.parent.map(map), family: None, ..*s });
         }
+        self.sigs.retain(|s| live(&self.symbols[s.symbol]));
         self.symbols = out;
         for e in &mut self.bases {
             e.derived = map(e.derived);

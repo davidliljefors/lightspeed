@@ -17,7 +17,7 @@ use std::fmt;
 
 const MAGIC: &[u8; 4] = b"LSSD";
 /// Bump whenever the layout or the meaning of stored data changes.
-pub const FORMAT_VERSION: u32 = 4;
+pub const FORMAT_VERSION: u32 = 5;
 const SYMBOL_BYTES: usize = 32;
 const BASE_BYTES: usize = 20;
 

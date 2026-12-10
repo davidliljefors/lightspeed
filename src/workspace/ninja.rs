@@ -459,7 +459,10 @@ Other_cl = /std:c11 /DOTHER
         assert_eq!(macros(&db, &format!("{r}/src/a.cpp")), ["MOD"]);
         let dirs: Vec<_> = f.include_dirs.iter().map(|d| d.path.as_str()).collect();
         assert_eq!(dirs, [format!("{r}/inc dir")], "quoted path with a space stays one argument");
-        assert_eq!(f.force_includes, [format!("{}/pch.h", p(Path::new(&fx.root).join("Build/gen").as_path()))]);
+        assert_eq!(
+            f.force_includes,
+            [crate::workspace::compile_commands::ForceInclude::new("pch.h", p(Path::new(&fx.root).join("Build/gen").as_path()))]
+        );
     }
 
     #[test]

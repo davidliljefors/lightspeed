@@ -399,3 +399,109 @@ fn definition_follows_auto_range_for_and_operators() {
     assert_eq!(names(&idx, &q.definition(&p, src, at("val", 3))), ["B::val"]);
     assert_eq!(names(&idx, &q.definition(&p, src, at("val", 4))), ["A::val"]);
 }
+
+#[test]
+fn free_function_declarations_and_definitions_link_across_files() {
+    let hdr = "#pragma once\n#define API\nnamespace fb {\n\
+               struct DbObject {};\n\
+               struct EventA {};\n\
+               struct EventB {};\n\
+               API DbObject encode(const EventA& ev);\n\
+               API DbObject encode(const EventB& ev);\n\
+               API bool decode(const DbObject& obj, EventA& out);\n\
+               API bool decode(const DbObject& obj, EventB& out);\n\
+               API void decodePaths(const DbObject& obj);\n\
+               }\n";
+    let cpp = "#include \"msgs.h\"\nnamespace fb {\n\
+               DbObject encode(const EventA& ev) { return {}; }\n\
+               DbObject encode(const EventB& ev) { return {}; }\n\
+               bool decode(const DbObject& obj, EventA& out) { return true; }\n\
+               bool decode(const DbObject& obj, EventB& out) { return true; }\n\
+               void decodePaths(const DbObject& obj) {}\n\
+               }\n";
+    let caller = "#include \"msgs.h\"\nvoid use(const fb::EventA& a) { fb::encode(a); fb::decodePaths(fb::DbObject{}); }\n";
+    let ws = Ws::new(&[("msgs.h", hdr), ("msgs.cpp", cpp), ("caller.cpp", caller)], &[]);
+    let idx = ws.index(&["msgs.cpp", "caller.cpp"]);
+    let q = Query::new(&idx, &DiskText);
+    let hp = ws.path("msgs.h");
+    let cp = ws.path("msgs.cpp");
+    let up = ws.path("caller.cpp");
+    let off = |text: &str, needle: &str| text.find(needle).unwrap() as u32;
+    let loc = |ids: &[lightspeed::SymbolId]| -> Vec<(String, u32)> {
+        ids.iter().map(|&id| (idx.db.file_path(id).to_string(), idx.db.symbol(id).name_offset)).collect()
+    };
+
+    // Header declaration -> exact matching .cpp definition.
+    let h_enc_a = off(hdr, "encode(const EventA");
+    let c_enc_a = off(cpp, "encode(const EventA");
+    let h_enc_b = off(hdr, "encode(const EventB");
+    let c_enc_b = off(cpp, "encode(const EventB");
+    let h_dec_a = off(hdr, "decode(const DbObject& obj, EventA");
+    let c_dec_a = off(cpp, "decode(const DbObject& obj, EventA");
+    let h_dec_b = off(hdr, "decode(const DbObject& obj, EventB");
+    let c_dec_b = off(cpp, "decode(const DbObject& obj, EventB");
+    let h_paths = off(hdr, "decodePaths(");
+    let c_paths = off(cpp, "decodePaths(");
+
+    assert_eq!(loc(&q.definition(&hp, hdr, h_enc_a)), vec![(cp.clone(), c_enc_a)]);
+    assert_eq!(loc(&q.definition(&hp, hdr, h_enc_b)), vec![(cp.clone(), c_enc_b)]);
+    assert_eq!(loc(&q.definition(&hp, hdr, h_dec_a)), vec![(cp.clone(), c_dec_a)]);
+    assert_eq!(loc(&q.definition(&hp, hdr, h_dec_b)), vec![(cp.clone(), c_dec_b)]);
+    assert_eq!(loc(&q.definition(&hp, hdr, h_paths)), vec![(cp.clone(), c_paths)]);
+
+    // .cpp definition -> exact matching .h declaration via textDocument/declaration.
+    assert_eq!(loc(&q.declarations(&cp, cpp, c_enc_a)), vec![(hp.clone(), h_enc_a)]);
+    assert_eq!(loc(&q.declarations(&cp, cpp, c_enc_b)), vec![(hp.clone(), h_enc_b)]);
+    assert_eq!(loc(&q.declarations(&cp, cpp, c_dec_a)), vec![(hp.clone(), h_dec_a)]);
+    assert_eq!(loc(&q.declarations(&cp, cpp, c_dec_b)), vec![(hp.clone(), h_dec_b)]);
+    assert_eq!(loc(&q.declarations(&cp, cpp, c_paths)), vec![(hp.clone(), h_paths)]);
+
+    // .cpp definition -> itself on definition (so LSP stay_put recognizes we're on the definition).
+    assert_eq!(loc(&q.definition(&cp, cpp, c_enc_a)), vec![(cp.clone(), c_enc_a)]);
+    assert_eq!(loc(&q.definition(&cp, cpp, c_paths)), vec![(cp.clone(), c_paths)]);
+
+    // Call sites resolve to the .cpp definition, not the .h declaration.
+    assert_eq!(loc(&q.definition(&up, caller, off(caller, "encode(a)"))), vec![(cp.clone(), c_enc_a)]);
+    assert_eq!(loc(&q.definition(&up, caller, off(caller, "decodePaths("))), vec![(cp.clone(), c_paths)]);
+}
+
+#[test]
+fn definition_drops_macro_expanded_forward_decl_from_relative_force_include() {
+    use lightspeed::workspace::compile_commands::CompileDb;
+    use lightspeed::workspace::index::{Index, IndexConfig};
+
+    let pch = "#pragma once\n#define MY_INTERFACE struct\n";
+    let def_h = "#pragma once\nnamespace ns { MY_INTERFACE Widget { int value; }; }\n";
+    let fwd_h = "#pragma once\nnamespace ns { MY_INTERFACE Widget; void useWidget(const Widget*); }\n";
+    let tu_cpp = "#include \"def.h\"\n#include \"fwd.h\"\nvoid f(const ns::Widget* w) { ns::useWidget(w); }\n";
+
+    let ws = Ws::new(
+        &[("pch_dir/pch.h", pch), ("inc/def.h", def_h), ("inc/fwd.h", fwd_h), ("src/tu.cpp", tu_cpp)],
+        &[],
+    );
+    let build_dir = ws.path("build");
+    std::fs::create_dir_all(&build_dir).unwrap();
+    let json = serde_json::json!([{
+        "directory": build_dir,
+        "file": ws.path("src/tu.cpp"),
+        "arguments": [
+            "clang-cl",
+            "/c",
+            "/FI", "pch.h",
+            format!("-I{}", ws.path("pch_dir")),
+            format!("-I{}", ws.path("inc")),
+            ws.path("src/tu.cpp")
+        ]
+    }])
+    .to_string();
+    let cdb = CompileDb::from_json(&json).unwrap();
+    let idx = Index::build(cdb, IndexConfig::default());
+    let q = Query::new(&idx, &DiskText);
+
+    let tu_path = ws.path("src/tu.cpp");
+    let def_path = ws.path("inc/def.h");
+    let off = tu_cpp.find("Widget").unwrap() as u32;
+    let defs = q.definition(&tu_path, tu_cpp, off);
+    let hits: Vec<_> = defs.iter().map(|&id| (idx.db.file_path(id).to_string(), idx.db.symbol(id).kind)).collect();
+    assert_eq!(hits, vec![(def_path, lightspeed::symbols::SymbolKind::Struct)]);
+}

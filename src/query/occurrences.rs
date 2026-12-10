@@ -184,6 +184,7 @@ impl Query<'_> {
                 let Some(t) = self.texts.text(path) else { return (fi, out, st) };
                 let text = t.as_str();
                 let toks = sig_tokens(text);
+                let locals = self.local_kinds(&toks, text, path, 0, u32::MAX);
                 let defines = define_ranges(text);
                 let vis = &contexts[fi];
                 // Identifiers inside a macro invocation's arguments mean whatever the expansion makes them.
@@ -266,7 +267,7 @@ impl Query<'_> {
                     if i > 0 && matches!(toks[i - 1].kind, K::Dot | K::Arrow) {
                         st.members += 1;
                     }
-                    if !scoped && self.local_in(&toks, path, text, i).is_some() {
+                    if !scoped && locals[i].is_some() {
                         st.locals += 1;
                         continue;
                     }

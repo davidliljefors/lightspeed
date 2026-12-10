@@ -270,3 +270,19 @@ fn member_access_through_typedef_alias_and_case_macros() {
     assert_eq!(names(&idx, &d), ["IMAGE_REL_ADDR64"]);
     assert_eq!(idx.db.symbol(d[0]).kind, lightspeed::symbols::SymbolKind::Macro);
 }
+
+#[test]
+fn member_access_through_forward_declared_field_type() {
+    let pub_h = "#pragma once\nnamespace fb {\nclass HandleTable;\nclass Context {\npublic:\n    int allocate(int id);\nprivate:\n    HandleTable* m_handles = nullptr;\n};\n}\n";
+    let int_h = "#pragma once\n#include \"ctx.h\"\nnamespace fb {\nclass HandleTable {\npublic:\n    int getOrCreate(int id) { return m_shard.getOrCreate(id); }\nprivate:\n    struct Shard { int getOrCreate(int id) { return id; } };\n    Shard m_shard;\n};\n}\n";
+    let other_h = "#pragma once\nstruct Unrelated { int getOrCreate(int id) { return id; } };\n";
+    let cpp = "#include \"ctx_internal.h\"\n#include \"other.h\"\nnamespace fb {\nint Context::allocate(int id) {\n    return m_handles->getOrCreate(id);\n}\n}\n";
+    let ws = Ws::new(&[("ctx.h", pub_h), ("ctx_internal.h", int_h), ("other.h", other_h), ("ctx.cpp", cpp)], &[]);
+    let idx = ws.index(&["ctx.cpp"]);
+    let q = Query::new(&idx, &DiskText);
+    let p = ws.path("ctx.cpp");
+    let off = cpp.find("getOrCreate").unwrap() as u32 + 1;
+
+    let d = q.definition(&p, cpp, off);
+    assert_eq!(names(&idx, &d), ["fb::HandleTable::getOrCreate"]);
+}

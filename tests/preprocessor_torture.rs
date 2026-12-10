@@ -2,7 +2,7 @@
 //! expectations, differentially against `clang -E` when available, plus
 //! robustness, isolation and determinism checks.
 
-use lightspeed::workspace::compile_commands::{FlagSet, IncludeDir, IncludeKind, MacroOp};
+use lightspeed::workspace::compile_commands::{FlagSet, ForceInclude, IncludeDir, IncludeKind, MacroOp};
 use lightspeed::lexer::{Token, lex_into};
 use lightspeed::pp::vfs::MemFs;
 use lightspeed::pp::{DiagKind, PpConfig, PpOutput, Preprocessor, Profile};
@@ -621,7 +621,7 @@ fn key(p: &str) -> u64 {
 fn deps_record_hits_misses_and_cached_resolutions() {
     let fs = fs_with(&[("a.h", "#include \"b.h\"\n"), ("u/b.h", "#define B 1\n")]);
     let mut f = flags(&["/t", "/t/u"]);
-    f.force_includes.push("/t/pre.h".into());
+    f.force_includes.push(ForceInclude::new("/t/pre.h", ""));
     let mut pp = Preprocessor::new(&fs, cfg());
     pp.set_flags(&f);
     let mut out = PpOutput::default();
@@ -635,10 +635,10 @@ fn deps_record_hits_misses_and_cached_resolutions() {
         assert_eq!(out.deps, first, "cached resolution must report the same deps");
         assert!(out.deps.windows(2).all(|w| w[0] < w[1]), "sorted and unique");
         // Hits depend on the exact file, misses on a file of that name appearing.
-        for p in [MAIN, "/t/a.h", "/t/u/b.h", "/t/pre.h"] {
+        for p in [MAIN, "/t/a.h", "/t/u/b.h"] {
             assert!(out.deps.contains(&key(p)), "missing dep {p}");
         }
-        for p in ["/t/b.h", "/t/nope.h", "/t/u/nope.h", "/t/maybe.h"] {
+        for p in ["/t/pre.h", "/t/b.h", "/t/nope.h", "/t/u/nope.h", "/t/maybe.h"] {
             assert!(out.deps.contains(&lightspeed::pp::vfs::name_key(p)), "missing name dep {p}");
         }
         // Probing stops at the first hit.
@@ -686,7 +686,7 @@ fn shared_force_include_prologue_matches_inline_and_keeps_deps() {
     use std::sync::Arc;
     let fs = fs_with(&[("pre.h", "#pragma once\n#include \"inner.h\"\n#define PRE INNER+1\n"), ("inner.h", "#define INNER 7\n")]);
     let mut f = flags(&["/t"]);
-    f.force_includes.push("/t/pre.h".into());
+    f.force_includes.push(ForceInclude::new("/t/pre.h", ""));
     let src = "#include \"pre.h\"\nPRE __COUNTER__\n";
     let shared = Arc::new(lightspeed::pp::SharedHeaders::default());
     let mut results = Vec::new();
@@ -710,7 +710,7 @@ fn shared_force_include_prologue_matches_inline_and_keeps_deps() {
 fn reused_worker_matches_fresh_worker_across_tus() {
     let fs = fs_with(&[("pre.h", "#define A 1\n#define B 2\n#define F(x) x+A\n")]);
     let mut f = flags(&["/t"]);
-    f.force_includes.push("/t/pre.h".into());
+    f.force_includes.push(ForceInclude::new("/t/pre.h", ""));
     let srcs = [
         "#undef A\n#define A 10\nF(1) B\n",
         "F(1) A B\n",
@@ -738,7 +738,7 @@ fn reused_worker_matches_fresh_worker_across_tus() {
 fn reused_worker_recovers_from_an_aborted_expansion() {
     let fs = fs_with(&[("pre.h", "#define ID(x) x\n#define TWICE(x) ID(x) ID(x)\n#define BIG TWICE(TWICE(TWICE(TWICE(TWICE(1)))))\n")]);
     let mut f = flags(&["/t"]);
-    f.force_includes.push("/t/pre.h".into());
+    f.force_includes.push(ForceInclude::new("/t/pre.h", ""));
     let small = PpConfig { max_expansion_tokens: 20, ..cfg() };
     let srcs = ["BIG\n", "ID(1) TWICE(2)\n", "BIG ID(3)\n", "ID(4)\n"];
     let mut reused = Preprocessor::new(&fs, small.clone());
@@ -823,12 +823,209 @@ fn profile_macros() {
 fn force_includes_run_first() {
     let fs = fs_with(&[("pre.h", "#define PRE 5\n")]);
     let mut f = flags(&["/t"]);
-    f.force_includes.push("/t/pre.h".into());
+    f.force_includes.push(ForceInclude::new("/t/pre.h", ""));
     let mut pp = Preprocessor::new(&fs, cfg());
     pp.set_flags(&f);
     let mut out = PpOutput::default();
     pp.run(MAIN, "PRE", &mut out);
     assert_eq!(norm(&out.render("PRE")), "5");
+}
+
+#[test]
+fn force_include_relative_resolves_via_include_dirs() {
+    let mut fs = MemFs::new();
+    fs.add("/inc/pch.h", "#define MY_INTERFACE struct\n");
+    let mut f = flags(&["/inc"]);
+    // `pch.h` does not exist in `/build`, so it must be found in `-I /inc`.
+    f.force_includes.push(ForceInclude::new("pch.h", "/build"));
+    let mut pp = Preprocessor::new(&fs, cfg());
+    pp.set_flags(&f);
+    let mut out = PpOutput::default();
+    let src = "MY_INTERFACE Widget;\n";
+    pp.run("/src/a.h", src, &mut out);
+    assert_eq!(norm(&out.render(src)), "struct Widget ;");
+    assert!(out.deps.contains(&key("/inc/pch.h")));
+}
+
+#[test]
+fn force_include_relative_prefers_base_over_include_dirs() {
+    let mut fs = MemFs::new();
+    fs.add("/build/pch.h", "#define WHICH 1\n");
+    fs.add("/inc/pch.h", "#define WHICH 2\n");
+    let mut f = flags(&["/inc"]);
+    f.force_includes.push(ForceInclude::new("pch.h", "/build"));
+    let mut pp = Preprocessor::new(&fs, cfg());
+    pp.set_flags(&f);
+    let mut out = PpOutput::default();
+    pp.run("/src/a.cpp", "WHICH", &mut out);
+    assert_eq!(norm(&out.render("WHICH")), "1");
+}
+
+#[test]
+fn force_include_empty_base_does_not_probe_cwd() {
+    let mut fs = MemFs::new();
+    // Only a bare relative key exists (simulating a file in the process CWD),
+    // not in any `-I` dir. With empty `base`, resolution must NOT match it.
+    fs.add("pch.h", "#define FROM_CWD 1\n");
+    let mut f = flags(&["/inc"]);
+    f.force_includes.push(ForceInclude::new("pch.h", ""));
+    let mut pp = Preprocessor::new(&fs, cfg());
+    pp.set_flags(&f);
+    let mut out = PpOutput::default();
+    pp.run("/src/a.cpp", "FROM_CWD", &mut out);
+    assert_eq!(norm(&out.render("FROM_CWD")), "FROM_CWD");
+}
+
+#[test]
+fn force_include_root_base_does_not_probe_cwd() {
+    let mut fs = MemFs::new();
+    fs.add("pch.h", "#define FROM_CWD 1\n");
+    fs.add("/pch.h", "#define FROM_ROOT 2\n");
+    let mut f = flags(&["/inc"]);
+    f.force_includes.push(ForceInclude::new("pch.h", "/"));
+    let mut pp = Preprocessor::new(&fs, cfg());
+    pp.set_flags(&f);
+    let mut out = PpOutput::default();
+    pp.run("/src/a.cpp", "FROM_CWD FROM_ROOT", &mut out);
+    assert_eq!(norm(&out.render("FROM_CWD FROM_ROOT")), "FROM_CWD 2");
+}
+
+#[test]
+fn force_include_include_next_uses_resolved_dir() {
+    let mut fs = MemFs::new();
+    fs.add("/dir1/pch.h", "#define FIRST 1\n#include_next \"pch.h\"\n");
+    fs.add("/dir2/pch.h", "#define SECOND 2\n");
+    let mut f = flags(&["/dir1", "/dir2"]);
+    f.force_includes.push(ForceInclude::new("pch.h", "/build"));
+    let mut pp = Preprocessor::new(&fs, cfg());
+    pp.set_flags(&f);
+    let mut out = PpOutput::default();
+    pp.run("/src/a.cpp", "FIRST SECOND", &mut out);
+    assert_eq!(norm(&out.render("FIRST SECOND")), "1 2");
+}
+
+#[test]
+fn force_include_searches_iquote_dirs() {
+    let mut fs = MemFs::new();
+    fs.add("/q/pch.h", "#define FROM_QUOTE 42\n");
+    let mut f = FlagSet::default();
+    f.include_dirs.push(IncludeDir { path: "/q".into(), kind: IncludeKind::Quote });
+    f.force_includes.push(ForceInclude::new("pch.h", "/build"));
+    let mut pp = Preprocessor::new(&fs, cfg());
+    pp.set_flags(&f);
+    let mut out = PpOutput::default();
+    pp.run("/src/a.cpp", "FROM_QUOTE", &mut out);
+    assert_eq!(norm(&out.render("FROM_QUOTE")), "42");
+}
+
+#[test]
+fn force_include_invalidate_path_rebuilds_missing_and_shadowed_prologues() {
+    use lightspeed::base::source::SourceFile;
+    use lightspeed::pp::FileProvider;
+    use std::sync::{Arc, RwLock};
+
+    struct MutFs(RwLock<MemFs>);
+    impl FileProvider for MutFs {
+        fn exists(&self, path: &str) -> bool {
+            self.0.read().unwrap().exists(path)
+        }
+        fn load(&self, path: &str) -> Option<SourceFile> {
+            self.0.read().unwrap().load(path)
+        }
+    }
+
+    for use_shared in [false, true] {
+        let fs = MutFs(RwLock::new(MemFs::new()));
+        let mut f = flags(&["/inc"]);
+        f.force_includes.push(ForceInclude::new("pch.h", "/build"));
+        let mut pp = Preprocessor::new(&fs, cfg());
+        if use_shared {
+            pp.set_shared(Arc::new(lightspeed::pp::SharedHeaders::default()));
+        }
+        pp.set_flags(&f);
+        let mut out = PpOutput::default();
+
+        // 1. Missing force-include -> macro not defined.
+        pp.run("/src/a.cpp", "VAL", &mut out);
+        assert_eq!(norm(&out.render("VAL")), "VAL", "shared={use_shared}");
+
+        // 2. File appears in -I dir -> invalidate_path must rebuild prologue.
+        fs.0.write().unwrap().add("/inc/pch.h", "#define VAL 10\n");
+        pp.invalidate_path("/inc/pch.h");
+        pp.run("/src/a.cpp", "VAL", &mut out);
+        assert_eq!(norm(&out.render("VAL")), "10", "shared={use_shared}");
+
+        // 3. File appears in `base` shadowing -I dir -> invalidate_path must rebuild prologue.
+        fs.0.write().unwrap().add("/build/pch.h", "#define VAL 20\n");
+        pp.invalidate_path("/build/pch.h");
+        pp.run("/src/a.cpp", "VAL", &mut out);
+        assert_eq!(norm(&out.render("VAL")), "20", "shared={use_shared}");
+    }
+}
+
+#[test]
+fn force_include_guarded_headers_not_empty_when_indexed_standalone() {
+    let a_src = "#ifndef A_H\n#define A_H\nint from_a;\n#endif\n";
+    let b_src = "#pragma once\n#ifndef B_H\n#define B_H\nint from_b;\n#endif\n";
+    let c_src = "#if defined(USE_PRAGMA_ONCE)\n#pragma once\n#endif\n#if !defined(C_H)\n#define C_H\nint from_c;\n#endif\n";
+    let d_src = "#ifndef NDEBUG\nint debug_only;\n#endif\n";
+    let e_src = "#pragma warning(push)\n#ifndef E_H\n#define E_H\nint from_e;\n#endif\n#pragma warning(pop)\n";
+    let f_src = "#pragma once\n#ifndef FEATURE_ENABLED\n#define FEATURE_ENABLED 0\n#endif\nint feat = FEATURE_ENABLED;\n";
+    let pch_src = "#pragma once\n#define USE_PRAGMA_ONCE 1\n#define PCH_TAG 99\n#include <a.h>\n#include <b.h>\n#include <c.h>\n#include <d.h>\n#include <e.h>\n#include <f.h>\nint from_pch;\n";
+
+    let mut fs = MemFs::new();
+    fs.add("/inc/pch.h", pch_src);
+    fs.add("/inc/a.h", a_src);
+    fs.add("/inc/b.h", b_src);
+    fs.add("/inc/c.h", c_src);
+    fs.add("/inc/d.h", d_src);
+    fs.add("/inc/e.h", e_src);
+    fs.add("/inc/f.h", f_src);
+
+    let mut f = flags(&["/inc"]);
+    f.macros.push(MacroOp { name: "NDEBUG".into(), value: Some("1".into()), undef: false });
+    f.macros.push(MacroOp { name: "FEATURE_ENABLED".into(), value: Some("1".into()), undef: false });
+    f.force_includes.push(ForceInclude::new("pch.h", "/build"));
+
+    let mut pp = Preprocessor::new(&fs, cfg());
+    pp.set_snapshotting(true);
+    pp.set_flags(&f);
+    let mut out = PpOutput::default();
+
+    // Run each header twice to exercise both the fresh `if first` path and snapshot restore.
+    for round in 0..2 {
+        pp.run("/inc/a.h", a_src, &mut out);
+        assert_eq!(norm(&out.render(a_src)), "int from_a ;", "a.h round {round}");
+
+        pp.run("/inc/b.h", b_src, &mut out);
+        assert_eq!(norm(&out.render(b_src)), "int from_b ;", "b.h round {round}");
+
+        pp.run("/inc/c.h", c_src, &mut out);
+        assert_eq!(norm(&out.render(c_src)), "int from_c ;", "c.h round {round}");
+
+        // `d.h` has `#ifndef NDEBUG` without `#define NDEBUG`: must NOT undef `NDEBUG`.
+        pp.run("/inc/d.h", d_src, &mut out);
+        assert_eq!(norm(&out.render(d_src)), "", "d.h round {round}");
+
+        // `e.h` has a leading `#pragma warning(push)` and trailing `#pragma warning(pop)` around its guard.
+        pp.run("/inc/e.h", e_src, &mut out);
+        assert_eq!(norm(&out.render(e_src)), "int from_e ;", "e.h round {round}");
+
+        // `f.h` has a non-guard config default `#ifndef FEATURE_ENABLED / #define FEATURE_ENABLED 0 / #endif`:
+        // must NOT undef `FEATURE_ENABLED` because its `#endif` does not wrap the rest of the file.
+        pp.run("/inc/f.h", f_src, &mut out);
+        assert_eq!(norm(&out.render(f_src)), "int feat = 1 ;", "f.h round {round}");
+
+        // Running the force-included root `#pragma once` PCH itself must emit its own declarations.
+        pp.run("/inc/pch.h", pch_src, &mut out);
+        assert!(out.diagnostics.is_empty(), "pch.h round {round}: {:?}", out.diagnostics);
+        assert_eq!(norm(&out.render(pch_src)), "int from_pch ;", "pch.h round {round}");
+    }
+
+    // Subsequent TU on the same worker must still see all PCH macros and guards intact.
+    let tu = "#if defined(A_H) && defined(B_H) && defined(C_H) && defined(E_H) && defined(NDEBUG)\nint ok = PCH_TAG;\n#endif\n";
+    pp.run("/src/main.cpp", tu, &mut out);
+    assert_eq!(norm(&out.render(tu)), "int ok = 99 ;");
 }
 
 // ---- robustness / DoS

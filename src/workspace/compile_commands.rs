@@ -57,12 +57,33 @@ pub struct MacroOp {
     pub undef: bool,
 }
 
+/// A force-included file (`-include`, `/FI`, `-FI`).
+///
+/// Relative names are resolved in the preprocessor against `base` (the
+/// compilation `directory`) first and then the include search dirs — matching
+/// GCC/Clang `-include` and `clang-cl /FI`. Real `cl.exe /FI` searches the
+/// source file's directory first, which cannot be modeled by a prologue shared
+/// across a flag set.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForceInclude {
+    /// Normalized (`/`-separated) path as written on the command line.
+    pub name: String,
+    /// Normalized compilation `directory` when `name` is relative; empty when `name` is absolute.
+    pub base: String,
+}
+
+impl ForceInclude {
+    pub fn new(name: impl Into<String>, base: impl Into<String>) -> Self {
+        Self { name: normalize(name.into()), base: normalize(base.into()) }
+    }
+}
+
 /// Preprocessor-relevant flags, in command-line order.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FlagSet {
     pub include_dirs: Vec<IncludeDir>,
     pub macros: Vec<MacroOp>,
-    pub force_includes: Vec<String>,
+    pub force_includes: Vec<ForceInclude>,
     pub std: Option<String>,
     /// `args[0]`, used to discover the compiler's built-in include paths.
     pub compiler: Option<String>,
@@ -86,7 +107,7 @@ impl FlagSet {
         }
         h.u64(self.force_includes.len() as u64);
         for f in &self.force_includes {
-            h.str(f);
+            h.str(&f.name).str(&f.base);
         }
         match &self.std {
             Some(s) => h.u64(1).str(s),
@@ -104,11 +125,24 @@ fn normalize(path: String) -> String {
     if cfg!(windows) && path.contains('\\') { path.replace('\\', "/") } else { path }
 }
 
+pub(crate) fn is_absolute_path(p: &str) -> bool {
+    let b = p.as_bytes();
+    b.first().is_some_and(|&c| c == b'/' || c == b'\\') || b.get(1) == Some(&b':')
+}
+
 pub(crate) fn absolutize(dir: &str, p: &str) -> String {
     if Path::new(p).is_absolute() || p.starts_with('/') {
         normalize(p.to_owned())
     } else {
         normalize(Path::new(dir).join(p).to_string_lossy().into_owned())
+    }
+}
+
+fn force_include(dir: &str, p: &str) -> ForceInclude {
+    if is_absolute_path(p) {
+        ForceInclude::new(p, "")
+    } else {
+        ForceInclude::new(p, dir)
     }
 }
 
@@ -210,11 +244,11 @@ pub fn parse_args(args: &[String], directory: &str) -> FlagSet {
                 consumed = n;
             } else if !slash && body == "include" {
                 if let Some(n) = next {
-                    out.force_includes.push(absolutize(directory, n));
+                    out.force_includes.push(force_include(directory, n));
                     consumed = 2;
                 }
-            } else if slash && let Some((v, n)) = flag_value(body, "FI", next) {
-                out.force_includes.push(absolutize(directory, v));
+            } else if msvc && let Some((v, n)) = flag_value(body, "FI", next) {
+                out.force_includes.push(force_include(directory, v));
                 consumed = n;
             } else if let Some(v) = a.strip_prefix("-std=").or_else(|| a.strip_prefix("/std:")) {
                 out.std = Some(v.to_owned());
@@ -295,7 +329,10 @@ impl CompileDb {
     pub fn from_json(json: &str) -> Result<Self, CompileDbError> {
         let raw: Vec<RawEntry> = serde_json::from_str(json).map_err(CompileDbError::Json)?;
 
-        // Parallel and lock-free: each entry is independent.
+        // Identical flag sets (a thousand distinct ones across tens of thousands of entries) share one
+        // Arc, decided here in parallel so the sequential pass below never compares them.
+        type Shard = std::sync::Mutex<hashbrown::HashMap<u64, Vec<std::sync::Arc<FlagSet>>, FxBuildHasher>>;
+        let interned: Vec<Shard> = (0..64).map(|_| Default::default()).collect();
         let parsed: Vec<(String, std::sync::Arc<FlagSet>, u64)> = raw
             .par_iter()
             .map(|e| {
@@ -306,7 +343,18 @@ impl CompileDb {
                 };
                 let flags = parse_args(&args, &e.directory);
                 let hash = flags.hash();
-                (absolutize(&e.directory, &e.file), std::sync::Arc::new(flags), hash)
+                let mut shard = interned[hash as usize % interned.len()].lock().unwrap_or_else(|e| e.into_inner());
+                let same = shard.entry(hash).or_default();
+                let flags = match same.iter().find(|f| ***f == flags) {
+                    Some(f) => f.clone(),
+                    None => {
+                        let f = std::sync::Arc::new(flags);
+                        same.push(f.clone());
+                        f
+                    }
+                };
+                drop(shard);
+                (absolutize(&e.directory, &e.file), flags, hash)
             })
             .collect();
         Ok(Self::from_parsed(parsed))
@@ -438,28 +486,38 @@ mod tests {
             m,
             [("FOO", Some("1"), false), ("BAR", Some("2"), false), ("EMPTY", Some(""), false), ("FOO", None, true)]
         );
-        assert_eq!(f.force_includes, ["/proj/pch.h"]);
+        assert_eq!(f.force_includes, [ForceInclude::new("pch.h", "/proj")]);
         assert_eq!(f.std.as_deref(), Some("c++20"));
     }
 
     #[test]
     fn msvc_style_flags() {
         let f = parse_args(
-            &v(&["C:/VS/cl.exe", "/I", "inc", "/DX=1", "/UY", "/FI", "pch.h", "/std:c++17", "/external:I", "ext", "/c", "a.cpp"]),
+            &v(&["C:/VS/cl.exe", "/I", "inc", "/DX=1", "/UY", "/FI", "pch.h", "/FIjoined.h", "-FI", "/abs/defs.h", "/std:c++17", "/external:I", "ext", "/c", "a.cpp"]),
             "/p",
         );
         assert_eq!(f.include_dirs.len(), 2);
         assert_eq!(f.include_dirs[1].kind, IncludeKind::System);
         assert_eq!(f.macros.len(), 2);
-        assert_eq!(f.force_includes, ["/p/pch.h"]);
+        assert_eq!(
+            f.force_includes,
+            [ForceInclude::new("pch.h", "/p"), ForceInclude::new("joined.h", "/p"), ForceInclude::new("/abs/defs.h", "")]
+        );
         assert_eq!(f.std.as_deref(), Some("c++17"));
+        // Drive-prefixed paths are treated as absolute (no `base`).
+        let d = parse_args(&v(&["clang-cl", "/FI", "C:/inc/pre.h"]), "/p");
+        assert_eq!(d.force_includes, [ForceInclude::new("C:/inc/pre.h", "")]);
+        if cfg!(windows) {
+            assert_eq!(ForceInclude::new(r"sub\pch.h", r"C:\proj\build"), ForceInclude { name: "sub/pch.h".into(), base: "C:/proj/build".into() });
+        }
     }
 
     #[test]
     fn slash_args_ignored_for_gcc_drivers() {
-        // A source path like /Dev/a.cpp must not parse as `/D ev/a.cpp`.
-        let f = parse_args(&v(&["clang++", "-c", "/Dev/a.cpp", "/Ifoo"]), "/p");
-        assert!(f.macros.is_empty() && f.include_dirs.is_empty());
+        // A source path like /Dev/a.cpp must not parse as `/D ev/a.cpp`,
+        // and MSVC `-FI` must not be parsed as a force-include for non-MSVC drivers.
+        let f = parse_args(&v(&["clang++", "-c", "/Dev/a.cpp", "/Ifoo", "-FI", "pch.h"]), "/p");
+        assert!(f.macros.is_empty() && f.include_dirs.is_empty() && f.force_includes.is_empty());
     }
 
     #[test]
@@ -481,6 +539,14 @@ mod tests {
         let d1 = parse_args(&v(&["cc", "-DA=1"]), "/p");
         let d2 = parse_args(&v(&["cc", "-UA"]), "/p");
         assert_ne!(d1.hash(), d2.hash());
+        // Relative force-includes from different directories must not share a hash,
+        // while absolute force-includes ignore directory.
+        let r1 = parse_args(&v(&["clang-cl", "/FI", "pch.h"]), "/dir1");
+        let r2 = parse_args(&v(&["clang-cl", "/FI", "pch.h"]), "/dir2");
+        assert_ne!(r1.hash(), r2.hash());
+        let a1 = parse_args(&v(&["clang-cl", "/FI", "/abs/pch.h"]), "/dir1");
+        let a2 = parse_args(&v(&["clang-cl", "/FI", "/abs/pch.h"]), "/dir2");
+        assert_eq!(a1.hash(), a2.hash());
     }
 
     #[test]

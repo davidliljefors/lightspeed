@@ -488,3 +488,138 @@ pub(super) fn detect_guard<'a>(src: &'a str, toks: &[Token]) -> Option<&'a str> 
     }
     None
 }
+
+/// Leading include-guard macro of a header about to be preprocessed as the main
+/// file after a force-include prologue already entered it.
+///
+/// Skips leading `#pragma ...` lines and `#if ... #pragma ... #endif`
+/// wrappers, then matches `#ifndef X` or `#if !defined(X)` immediately followed
+/// by `#define X` whose matching `#endif` wraps the rest of the file (allowing
+/// only trailing `#pragma ...` lines, e.g. `#pragma warning(pop)`). Requiring
+/// both `#define X` and a full-file `#endif` avoids undefining configuration
+/// macros such as `NDEBUG` or `#ifndef FEATURE / #define FEATURE 0 / #endif`.
+pub(super) fn main_file_guard<'a>(src: &'a str, toks: &[Token]) -> Option<&'a str> {
+    let skip_line = |mut i: usize| -> usize {
+        i += 1;
+        while i < toks.len() && !bol(&toks[i]) {
+            i += 1;
+        }
+        i
+    };
+    let is_pragma = |i: usize| -> bool {
+        toks.get(i).is_some_and(|t| t.kind == K::Hash && bol(t))
+            && toks.get(i + 1).is_some_and(|t| !bol(t) && t.text(src) == "pragma")
+    };
+    let mut i = 0;
+    loop {
+        if i >= toks.len() || !(toks[i].kind == K::Hash && bol(&toks[i])) {
+            return None;
+        }
+        if is_pragma(i) {
+            i = skip_line(i);
+            continue;
+        }
+        let dir = toks.get(i + 1).filter(|t| !bol(t))?;
+        if matches!(classify(dir.text(src)), Class::If) {
+            let mut j = skip_line(i);
+            let mut saw_pragma = false;
+            let mut closed = false;
+            while j < toks.len() {
+                if is_pragma(j) {
+                    saw_pragma = true;
+                    j = skip_line(j);
+                    continue;
+                }
+                if toks[j].kind == K::Hash
+                    && bol(&toks[j])
+                    && let Some(d2) = toks.get(j + 1).filter(|t| !bol(t))
+                    && matches!(classify(d2.text(src)), Class::Endif)
+                {
+                    j = skip_line(j);
+                    closed = true;
+                    break;
+                }
+                break;
+            }
+            if saw_pragma && closed {
+                i = j;
+                continue;
+            }
+        }
+        break;
+    }
+
+    let dir = toks.get(i + 1).filter(|t| !bol(t))?;
+    let ident = |idx: usize| toks.get(idx).filter(|t| t.kind == K::Ident && !bol(t));
+    let (guard, next_i) = match dir.text(src) {
+        "ifndef" => {
+            let g = ident(i + 2)?;
+            if toks.get(i + 3).is_some_and(|t| !bol(t)) {
+                return None;
+            }
+            (g.text(src), i + 3)
+        }
+        "if" => {
+            toks.get(i + 2).filter(|t| t.kind == K::Bang && !bol(t))?;
+            toks.get(i + 3).filter(|t| t.text(src) == "defined" && !bol(t))?;
+            let mut j = i + 4;
+            let paren = toks.get(j).is_some_and(|t| t.kind == K::LParen && !bol(t));
+            if paren {
+                j += 1;
+            }
+            let g = ident(j)?;
+            j += 1;
+            if paren {
+                toks.get(j).filter(|t| t.kind == K::RParen && !bol(t))?;
+                j += 1;
+            }
+            if toks.get(j).is_some_and(|t| !bol(t)) {
+                return None;
+            }
+            (g.text(src), j)
+        }
+        _ => return None,
+    };
+
+    if !(toks.get(next_i).is_some_and(|t| t.kind == K::Hash && bol(t))
+        && toks.get(next_i + 1).is_some_and(|t| !bol(t) && t.text(src) == "define")
+        && ident(next_i + 2).is_some_and(|t| t.text(src) == guard))
+    {
+        return None;
+    }
+
+    let mut depth = 1u32;
+    let mut k = skip_line(next_i);
+    while k < toks.len() {
+        if toks[k].kind == K::Hash && bol(&toks[k]) {
+            if let Some(d) = toks.get(k + 1).filter(|t| !bol(t)) {
+                match classify(d.text(src)) {
+                    Class::If => depth += 1,
+                    Class::Else if depth == 1 => return None,
+                    Class::Endif => {
+                        depth -= 1;
+                        if depth == 0 {
+                            k = skip_line(k);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            k = skip_line(k);
+        } else {
+            k += 1;
+        }
+    }
+    if depth != 0 {
+        return None;
+    }
+    while k < toks.len() {
+        if is_pragma(k) {
+            k = skip_line(k);
+        } else {
+            return None;
+        }
+    }
+    Some(guard)
+}

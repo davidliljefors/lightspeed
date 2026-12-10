@@ -72,28 +72,45 @@ impl Query<'_> {
     /// Best matches for `query`, best first, at most `limit` symbols.
     pub fn search_symbols(&self, query: &str, limit: usize) -> Vec<SymbolId> {
         let terms: Vec<Vec<u8>> = query.split_whitespace().take(MAX_TERMS).map(|t| t.as_bytes().to_ascii_lowercase()).collect();
-        if terms.is_empty() || limit == 0 {
+        if terms.is_empty() || limit == 0 || self.cancelled() {
             return Vec::new();
         }
         let full = (1u32 << terms.len()) - 1;
         let joined: Vec<u8> = terms.concat();
         let db = &self.idx.db;
 
-        let mut names: Vec<(i32, u32, NameId)> = (0..db.names.len())
+        const CHUNK: usize = 1024;
+        let total = db.names.len();
+        let (terms_ref, joined_ref) = (terms.as_slice(), joined.as_slice());
+        let mut names: Vec<(i32, u32, NameId)> = (0..total.div_ceil(CHUNK))
             .into_par_iter()
-            .filter_map(|i| {
-                let id = NameId::from_usize(i);
-                let (score, mask) = score_name(db.names.get(id), &terms, &joined);
-                (mask != 0).then_some((score, mask, id))
+            .flat_map_iter(|chunk| {
+                let range = if self.cancelled() {
+                    0..0
+                } else {
+                    let start = chunk * CHUNK;
+                    start..(start + CHUNK).min(total)
+                };
+                range.filter_map(move |i| {
+                    let id = NameId::from_usize(i);
+                    let (score, mask) = score_name(db.names.get(id), terms_ref, joined_ref);
+                    (mask != 0).then_some((score, mask, id))
+                })
             })
             .collect();
+        if self.cancelled() {
+            return Vec::new();
+        }
         // Names matching every term first, then partial matches (which need the container to match).
         names.par_sort_unstable_by(|a, b| ((b.1 == full), b.0, a.2).cmp(&((a.1 == full), a.0, b.2)));
 
         let live = |s: SymbolId| !db.symbol(s).flags.contains(SymbolFlags::DEAD);
         let mut out = Vec::new();
         let mut container = String::new();
-        'names: for (score, mask, name) in names {
+        'names: for (idx_n, (score, mask, name)) in names.into_iter().enumerate() {
+            if idx_n & 63 == 0 && self.cancelled() {
+                break;
+            }
             let mut batch: Vec<(i32, SymbolId)> = Vec::new();
             let mut cands: Vec<SymbolId> = db.lookup_id(name).iter().copied().filter(|&s| live(s)).collect();
             super::drop_forward_declarations(db, &mut cands);

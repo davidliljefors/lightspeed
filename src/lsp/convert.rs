@@ -72,6 +72,50 @@ impl Server {
         Value::Array(flat.into_iter().map(|p| p.1).collect())
     }
 
+    pub(in crate::lsp) fn location_links_json(&self, pairs: &[(SymbolId, Location)], origin: Option<Value>) -> Value {
+        let idx = self.index.as_ref().unwrap();
+        use rayon::prelude::*;
+        let mut groups: Vec<(u32, Vec<usize>)> = Vec::new();
+        let mut slot: HashMap<u32, usize> = HashMap::new();
+        for (i, (_, l)) in pairs.iter().enumerate() {
+            let g = *slot.entry(l.file).or_insert_with(|| {
+                groups.push((l.file, Vec::new()));
+                groups.len() - 1
+            });
+            groups[g].1.push(i);
+        }
+        let done: Vec<Vec<(usize, Value)>> = groups
+            .par_iter()
+            .map(|(file, ids)| {
+                let path = &idx.files[*file as usize].path;
+                let Some(now) = self.now(path) else { return Vec::new() };
+                let uri = path_to_uri(path);
+                ids.iter()
+                    .filter_map(|&i| {
+                        let (s, loc) = pairs[i];
+                        let target_sel = now.range(loc.start, loc.end)?;
+                        let sym = idx.db.symbol(s);
+                        let target_range = now
+                            .range(sym.extent_start.min(loc.start), sym.extent_end.max(loc.end))
+                            .unwrap_or_else(|| target_sel.clone());
+                        let mut link = json!({
+                            "targetUri": uri,
+                            "targetRange": target_range,
+                            "targetSelectionRange": target_sel,
+                        });
+                        if let Some(o) = &origin {
+                            link["originSelectionRange"] = o.clone();
+                        }
+                        Some((i, link))
+                    })
+                    .collect()
+            })
+            .collect();
+        let mut flat: Vec<(usize, Value)> = done.into_iter().flatten().collect();
+        flat.sort_unstable_by_key(|p| p.0);
+        Value::Array(flat.into_iter().map(|p| p.1).collect())
+    }
+
     pub(in crate::lsp) fn range_json(text: &str, li: &LineIndex, (a, b): (u32, u32)) -> Value {
         let (s, e) = (offset_to_position(text, li, a), offset_to_position(text, li, b));
         json!({"start": {"line": s.0, "character": s.1}, "end": {"line": e.0, "character": e.1}})

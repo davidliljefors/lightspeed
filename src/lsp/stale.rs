@@ -42,6 +42,57 @@ fn shift(pre: usize, suf: usize, from: &str, to: &str, a: usize, b: usize) -> Op
     Some((start, start + (b - a)))
 }
 
+/// Whether `s` ends in plain code: not inside a comment, string, character or raw string literal.
+fn ends_in_code(s: &str) -> bool {
+    let b = s.as_bytes();
+    let find = |from: usize, pat: &[u8]| b[from..].windows(pat.len()).position(|w| w == pat).map(|p| from + p);
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'/' if b.get(i + 1) == Some(&b'/') => {
+                let mut j = i;
+                loop {
+                    let Some(nl) = b[j..].iter().position(|&c| c == b'\n') else { return false };
+                    j += nl;
+                    let from = b[..j].iter().rposition(|&c| c == b'\n').map_or(0, |p| p + 1);
+                    if b[from..j].trim_ascii_end().ends_with(b"\\") {
+                        j += 1;
+                        continue;
+                    }
+                    i = j + 1;
+                    break;
+                }
+            }
+            b'/' if b.get(i + 1) == Some(&b'*') => match find(i + 2, b"*/") {
+                Some(p) => i = p + 2,
+                None => return false,
+            },
+            b'"' if i > 0 && b[i - 1] == b'R' => {
+                let Some(open) = b[i + 1..].iter().position(|&c| c == b'(').map(|p| i + 1 + p) else { return false };
+                let mut close = b")".to_vec();
+                close.extend_from_slice(&b[i + 1..open]);
+                close.push(b'"');
+                match find(open, &close) {
+                    Some(p) => i = p + close.len(),
+                    None => return false,
+                }
+            }
+            q @ (b'"' | b'\'') if q == b'"' || i == 0 || !b[i - 1].is_ascii_alphanumeric() => {
+                i += 1;
+                while i < b.len() && b[i] != q && b[i] != b'\n' {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+                if i >= b.len() {
+                    return false;
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    true
+}
+
 impl EditMap {
     pub fn between(old: &str, new: &str) -> Self {
         let both = |i: usize, j: usize| old.is_char_boundary(i) && new.is_char_boundary(j);
@@ -65,6 +116,24 @@ impl EditMap {
     /// A range of the new text, as it read in the old one.
     pub fn new_to_old(&self, old: &str, new: &str, a: u32, b: u32) -> Option<(u32, u32)> {
         shift(self.pre, self.suf, new, old, a as usize, b as usize).map(|(a, b)| (a as u32, b as u32))
+    }
+
+    /// Whether the change only adds or removes whole blank or `//` comment lines, which leave
+    /// every declaration in the text as it was. Anything a line splice, a block comment or a
+    /// string could reinterpret is refused.
+    pub fn comment_only(&self, old: &str, new: &str) -> bool {
+        let safe = |s: &str, end: usize| {
+            let start = s[..self.pre].rfind('\n').map_or(0, |i| i + 1);
+            let end = if end == 0 || s.as_bytes()[end - 1] == b'\n' { end } else { s[end..].find('\n').map_or(s.len(), |i| end + i + 1) };
+            let spliced = |l: &str| l.trim_end().ends_with('\\');
+            s[..start].lines().next_back().is_none_or(|l| !spliced(l))
+                && s[start..end.max(start)].lines().all(|l| {
+                    let t = l.trim_start();
+                    (t.is_empty() || t.starts_with("//")) && !spliced(l) && !l.contains(['"', '\'']) && !l.contains("/*") && !l.contains("*/")
+                })
+                && ends_in_code(&s[..start])
+        };
+        safe(old, old.len() - self.suf) && safe(new, new.len() - self.suf)
     }
 
     /// Whether the change reaches the line of `off` (a byte offset in the new text). A statement
@@ -124,6 +193,31 @@ mod tests {
         let em = EditMap::between(o, n);
         assert!(o.is_char_boundary(em.pre) && n.is_char_boundary(em.pre));
         assert_eq!(map(o, n, "x").0, Some((10, 11)));
+    }
+
+    #[test]
+    fn comment_only_edits() {
+        let co = |o: &str, n: &str| EditMap::between(o, n).comment_only(o, n);
+        assert!(co("int a;\nint b;\n", "int a;\n// doc\n\nint b;\n"));
+        assert!(co("int a;\n// x\nint b;\n", "int a;\nint b;\n"));
+        assert!(!co("int a;\nint b;\n", "int a;\nint c; // b\nint b;\n"));
+        assert!(!co("int a;\nint b;\n", "int a;\nint bb;\n"));
+        assert!(!co("int a;\n", "int a; // x\n"));
+    }
+
+    #[test]
+    fn comment_only_edits_are_conservative() {
+        let co = |o: &str, n: &str| EditMap::between(o, n).comment_only(o, n);
+        assert!(!co("int a;\nint b;\n", "int a;\n// x \\\nint b;\n"), "a comment spliced onto the next line");
+        assert!(!co("#define M \\\n  1\nint b;\n", "#define M \\\n\n  1\nint b;\n"), "a blank line ends a continued macro");
+        assert!(!co("#define M \\\n  1\nint b;\n", "#define M \\\n// c\n  1\nint b;\n"), "a comment line in a continued macro");
+        assert!(!co("/* a\n b */\nint c;\n", "/* a\n// */\n b */\nint c;\n"), "inside a block comment");
+        assert!(!co("int a;\nint b;\n", "int a;\n// /*\nint b;\n"), "opens a block comment");
+        assert!(!co("int a;\nint b;\n", "int a;\n// \"\nint b;\n"), "quote");
+        let raw = "const char* s = R\"(\nx\n)\";\nint b;\n";
+        assert!(!co(raw, &raw.replace("x\n", "x\n// y\n")), "inside a raw string");
+        assert!(!co("int a; // c \\\n", "int a; // c \\\n\n"), "a line after a continued comment");
+        assert!(co("int a;\nint b;\n", "int a;\n// doc\nint b;\n"));
     }
 
     #[test]

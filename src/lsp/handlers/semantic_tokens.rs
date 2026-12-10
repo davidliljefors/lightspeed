@@ -5,49 +5,78 @@ use serde_json::{Value, json};
 use crate::lsp::{Overlay, Server};
 use crate::lsp::position::{offset_to_position, position_to_offset, uri_to_path};
 use crate::pp::vfs::path_key;
-use crate::query::Query;
+use crate::query::{Query, SemTok};
 use crate::base::source::LineIndex;
+
+/// Encodes tokens into LSP relative semantic-token quintuples, clamping multiline spans to a single line
+/// and dropping zero-length, overlapping, or out-of-order tokens.
+pub(in crate::lsp) fn encode_semantic_tokens(text: &str, li: &LineIndex, toks: &[SemTok]) -> Vec<u32> {
+    let mut data = Vec::with_capacity(toks.len() * 5);
+    let (mut pl, mut pc, mut prev_end) = (0u32, 0u32, 0u32);
+    let text_len = text.len() as u32;
+    let bytes = text.as_bytes();
+    for &t in toks {
+        if t.start >= text_len {
+            continue;
+        }
+        let (line, col) = offset_to_position(text, li, t.start);
+        let line_start = li.line_start(line as usize).unwrap_or(0);
+        let mut line_end = li.line_start(line as usize + 1).unwrap_or(text_len);
+        while line_end > line_start && matches!(bytes[line_end as usize - 1], b'\n' | b'\r') {
+            line_end -= 1;
+        }
+        if t.start >= line_end {
+            continue;
+        }
+        let end_off = t.start.saturating_add(t.len).min(line_end);
+        let end_col = offset_to_position(text, li, end_off).1;
+        let len = end_col.saturating_sub(col);
+        if len == 0 || line < pl || (line == pl && col < prev_end) {
+            continue;
+        }
+        data.extend([line - pl, if line == pl { col - pc } else { col }, len, t.ty as u32, t.mods as u32]);
+        (pl, pc, prev_end) = (line, col, col + len);
+    }
+    data
+}
 
 impl Server {
     /// Encoded token data for the document (or the requested range of it).
-    pub(in crate::lsp) fn semantic_data(&self, params: &Value, ranged: bool) -> Option<(String, Vec<u32>)> {
-        let path = uri_to_path(params["textDocument"]["uri"].as_str()?)?;
-        let text = self.text_of(&path)?;
+    pub(in crate::lsp) fn semantic_data(&self, params: &Value, ranged: bool) -> Result<Option<(String, Vec<u32>)>, String> {
+        let Some(path) = params["textDocument"]["uri"].as_str().and_then(uri_to_path) else { return Ok(None) };
+        let Some(text) = self.text_of(&path) else { return Ok(None) };
         let text = text.as_str();
-        let idx = self.index.as_ref()?;
+        let Some(idx) = self.index.as_ref() else { return Ok(None) };
         let li = LineIndex::new(text);
         let range = ranged.then(|| {
             let at = |p: &Value| position_to_offset(text, &li, p["line"].as_u64().unwrap_or(0) as u32, p["character"].as_u64().unwrap_or(0) as u32);
             (at(&params["range"]["start"]), at(&params["range"]["end"]))
         });
         let overlay = Overlay(&self.docs, self.index.as_ref());
-        let toks = Query::new(idx, &overlay).semantic_tokens(&path, text, range);
-        let mut data = Vec::with_capacity(toks.len() * 5);
-        let (mut pl, mut pc) = (0u32, 0u32);
-        for t in toks {
-            let (line, col) = offset_to_position(text, &li, t.start);
-            let end = offset_to_position(text, &li, t.start + t.len);
-            data.extend([line - pl, if line == pl { col - pc } else { col }, end.1.saturating_sub(col), t.ty as u32, t.mods as u32]);
-            (pl, pc) = (line, col);
+        let cancel = self.cancel_check();
+        let toks = Query::new(idx, &overlay).with_cancel(&cancel).semantic_tokens(&path, text, range);
+        if cancel() {
+            return Err(crate::lsp::CANCELLED.into());
         }
-        Some((path, data))
+        let data = encode_semantic_tokens(text, &li, &toks);
+        Ok(Some((path, data)))
     }
 
-    pub(in crate::lsp) fn semantic_tokens(&self, params: &Value, ranged: bool) -> Option<Value> {
-        let (path, data) = self.semantic_data(params, ranged)?;
+    pub(in crate::lsp) fn semantic_tokens(&self, params: &Value, ranged: bool) -> Result<Option<Value>, String> {
+        let Some((path, data)) = self.semantic_data(params, ranged)? else { return Ok(None) };
         if ranged {
-            return Some(json!({"data": data}));
+            return Ok(Some(json!({"data": data})));
         }
         let id = self.sem.next_id();
         let reply = json!({"resultId": id.to_string(), "data": data});
         self.sem.docs.lock().unwrap().insert(path_key(&path), (id, data));
-        Some(reply)
+        Ok(Some(reply))
     }
 
     /// Answers with the single splice that turns the previous token array into the new one,
     /// or with the full data when the client's `previousResultId` is not the one we last sent.
-    pub(in crate::lsp) fn semantic_tokens_delta(&self, params: &Value) -> Option<Value> {
-        let (path, data) = self.semantic_data(params, false)?;
+    pub(in crate::lsp) fn semantic_tokens_delta(&self, params: &Value) -> Result<Option<Value>, String> {
+        let Some((path, data)) = self.semantic_data(params, false)? else { return Ok(None) };
         let key = path_key(&path);
         let id = self.sem.next_id();
         let prev = params["previousResultId"].as_str().and_then(|s| s.parse::<u64>().ok());
@@ -66,6 +95,6 @@ impl Server {
             None => json!({"resultId": id.to_string(), "data": data}),
         };
         cache.insert(key, (id, data));
-        Some(reply)
+        Ok(Some(reply))
     }
 }

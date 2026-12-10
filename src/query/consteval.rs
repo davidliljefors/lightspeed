@@ -219,7 +219,7 @@ fn arith(op: Op, a: Val, b: Val) -> Option<Val> {
         Op::Mul => Val::Int(x.checked_mul(y)?),
         Op::Div if y != 0 => Val::Int(x.checked_div(y)?),
         Op::Rem if y != 0 => Val::Int(x.checked_rem(y)?),
-        Op::Shl if (0..100).contains(&y) => Val::Int(x.checked_mul(1i128 << y)?),
+        Op::Shl if (0..127).contains(&y) => Val::Int(x.checked_mul(1i128 << y)?),
         Op::Shr if (0..127).contains(&y) => Val::Int(x >> y),
         Op::And => Val::Int(x & y),
         Op::Or => Val::Int(x | y),
@@ -560,34 +560,62 @@ impl Eval<'_> {
         (self.resolve)(last)
     }
 
-    /// True for `name<...>::x` / `name<...>(`: consumes the template arguments.
-    fn template_args_follow(&mut self, lt: usize) -> bool {
+    /// Index of the `>` closing the template argument list opened at `lt`, if the span looks like one:
+    /// no top-level `&&`, `||`, `=`, `==`, `!=` or `;` (those make it a comparison), balanced groups.
+    fn match_angle(&self, lt: usize) -> Option<usize> {
         let mut d = 0;
+        let mut nest = 0i32;
         for j in lt..self.end {
             match self.toks[j].kind {
-                K::Lt => d += 1,
-                K::Gt => {
-                    d -= 1;
-                    if d == 0 {
-                        let next = self.kind(j + 1);
-                        if matches!(next, Some(K::ColonColon | K::LParen | K::LBrace)) {
-                            self.i = j + 1;
-                            while self.i < self.end && self.kind(self.i) == Some(K::ColonColon) {
-                                self.i += 2;
-                            }
-                            if matches!(self.kind(self.i), Some(K::LParen | K::LBrace)) {
-                                self.skip_group();
-                            }
-                            return true;
-                        }
-                        return false;
+                K::LParen | K::LBracket | K::LBrace => nest += 1,
+                K::RParen | K::RBracket | K::RBrace => {
+                    nest -= 1;
+                    if nest < 0 {
+                        return None;
                     }
                 }
-                K::Semi | K::LBrace | K::RBrace => return false,
+                K::Lt if nest == 0 => d += 1,
+                K::Gt if nest == 0 => {
+                    d -= 1;
+                    if d == 0 {
+                        return Some(j);
+                    }
+                }
+                K::AmpAmp | K::PipePipe | K::Eq | K::EqEq | K::NotEq | K::Semi if nest == 0 => return None,
                 _ => {}
             }
         }
-        false
+        None
+    }
+
+    /// True for `name<...>::x` / `name<...>(` / a variable template `name<...>` ending an operand:
+    /// consumes the template arguments (and any `::member<...>` chain).
+    fn template_args_follow(&mut self, lt: usize) -> bool {
+        let Some(gt) = self.match_angle(lt) else { return false };
+        let next = self.kind(gt + 1);
+        let ends_operand = matches!(
+            next,
+            None | Some(K::RParen | K::RBracket | K::RBrace | K::Colon | K::Comma | K::Semi | K::Question | K::AmpAmp | K::PipePipe | K::EqEq | K::NotEq)
+        ) || gt + 1 >= self.end;
+        if !ends_operand && !matches!(next, Some(K::ColonColon | K::LParen | K::LBrace)) {
+            return false;
+        }
+        self.i = gt + 1;
+        while self.i < self.end && self.kind(self.i) == Some(K::ColonColon) {
+            self.i += 1;
+            if matches!(self.kind(self.i), Some(K::Ident | K::Keyword)) {
+                self.i += 1;
+                if self.kind(self.i) == Some(K::Lt)
+                    && let Some(g) = self.match_angle(self.i)
+                {
+                    self.i = g + 1;
+                }
+            }
+        }
+        if matches!(self.kind(self.i), Some(K::LParen | K::LBrace)) {
+            self.skip_group();
+        }
+        true
     }
 }
 
@@ -805,6 +833,40 @@ mod tests {
         assert_eq!(run("1 +", &[]), None);
         assert_eq!(run("(1", &[]), None);
         assert_eq!(run("K K", &names), None);
+    }
+
+    #[test]
+    fn consteval_shift_left_above_99() {
+        assert_eq!(run("1 << 100", &[]), int(1i128 << 100));
+        assert_eq!(run("1 << 126", &[]), int(1i128 << 126));
+        assert_eq!(run("1 << 127", &[]), None);
+        assert_eq!(run("3 << 126", &[]), None);
+    }
+
+    #[test]
+    fn consteval_short_circuit_skips_parenthesized_gt_in_template_arg() {
+        assert_eq!(run("1 ? 42 : Trait<(1 > 0), int>::value", &[]), int(42));
+        assert_eq!(run("1 ? 42 : Trait<arr[1 > 0], int>::value", &[]), int(42));
+        assert_eq!(run("Trait<(1 > 0)>::value", &[]), None);
+    }
+
+    #[test]
+    fn comparisons_with_angle_brackets_are_not_template_arguments() {
+        let names = [("N", Val::Int(5)), ("M", Val::Int(5))];
+        assert_eq!(run("N < 10 && M > (1 + 2)", &names), Some(Val::Bool(true)));
+        assert_eq!(run("N < 10 || M > (1 + 2)", &names), Some(Val::Bool(true)));
+    }
+
+    #[test]
+    fn template_ids_without_call_or_scope_are_unknown_not_errors() {
+        assert_eq!(run("(1 ? 42 : is_same_v<int, char>)", &[]), int(42));
+        assert_eq!(run("1 ? 42 : is_same_v<int, char>", &[]), int(42));
+        assert_eq!(run("1 ? 42 : Outer<int>::Inner<int, 1>::value", &[]), int(42));
+        assert_eq!(run("1 ? 42 : Outer<int>::Inner<(1 > 0), 1>::value + 1", &[]), int(42));
+        assert_eq!(run("1 ? 42 : Trait<int>::value", &[]), int(42));
+        assert_eq!(run("0 ? 1 : is_same_v<int, char>", &[]), None);
+        assert_eq!(run("Outer<int>::Inner<int, 1>::value + 1", &[]), None);
+        assert_eq!(run("1 ? 42 : T<[]{ return 1 > 0; }>::value", &[]), int(42));
     }
 
     #[test]

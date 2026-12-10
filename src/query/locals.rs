@@ -15,6 +15,13 @@ pub enum LocalKind {
     TemplateParam,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalCompletion {
+    pub name: String,
+    pub kind: LocalKind,
+    pub detail: String,
+}
+
 pub struct Local {
     pub kind: LocalKind,
     pub name: String,
@@ -169,6 +176,26 @@ fn parse_decl(toks: &[Token], text: &str, s: usize, limit: usize, param: bool, c
     }
 }
 
+/// `toks[colon]` is the `:` of a `?:` expression, not a `case`/label colon.
+fn is_ternary_colon(toks: &[Token], colon: usize) -> bool {
+    let mut depth = 0i32;
+    for j in (0..colon).rev() {
+        match toks[j].kind {
+            K::RParen | K::RBracket => depth += 1,
+            K::LParen | K::LBracket => {
+                depth -= 1;
+                if depth < 0 {
+                    return false;
+                }
+            }
+            K::Question if depth == 0 => return true,
+            K::Semi | K::LBrace | K::RBrace if depth == 0 => return false,
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Declarations of one function and every identifier occurrence with the declaration it binds to.
 type Bindings = (Vec<Declared>, Vec<(usize, Option<usize>)>);
 
@@ -196,13 +223,49 @@ impl Query<'_> {
     /// with all its occurrences, or `None` when it names something else.
     pub fn local_at(&self, path: &str, text: &str, offset: u32) -> Option<Local> {
         let toks = sig_tokens(text);
-        let hit = ident_at(&toks, offset)?;
+        let hit = ident_at(&toks, text, offset)?;
         self.local_in(&toks, path, text, hit)
     }
 
     /// Like [`Self::local_at`] for the identifier token `toks[hit]` of an already lexed file.
     pub(super) fn local_in(&self, toks: &[Token], path: &str, text: &str, hit: usize) -> Option<Local> {
         self.function_local_in(toks, path, text, hit).or_else(|| self.template_param_in(toks, path, text, hit))
+    }
+
+    /// Fast boolean check for whether `toks[hit]` in file `fi` binds to a parameter,
+    /// local variable or template parameter; reuses `fn_cache` across hits in the same function.
+    pub(super) fn is_local_in(&self, toks: &[Token], fi: usize, text: &str, hit: usize, fn_cache: &mut Option<(SymbolId, Vec<usize>)>) -> bool {
+        if hit > 0 && matches!(toks[hit - 1].kind, K::Dot | K::Arrow | K::ColonColon) {
+            return false;
+        }
+        let name = toks[hit].text(text);
+        let offset = toks[hit].start;
+        let db = &self.idx.db;
+        let mut best: Option<(u32, SymbolId)> = None;
+        for id in self.idx.file_symbols(fi) {
+            let s = db.symbol(id);
+            if s.kind.is_callable() && s.extent_start <= offset && offset <= s.extent_end {
+                let len = s.extent_end - s.extent_start;
+                if best.is_none_or(|(l, _)| len <= l) {
+                    best = Some((len, id));
+                }
+            }
+        }
+        if let Some((_, function)) = best {
+            if fn_cache.as_ref().is_none_or(|(f, _)| *f != function) {
+                let bound = match self.bind_function(toks, text, function, Some(name), None) {
+                    Some((_, occ)) => occ.into_iter().filter_map(|(tok, b)| b.map(|_| tok)).collect(),
+                    None => Vec::new(),
+                };
+                *fn_cache = Some((function, bound));
+            }
+            if let Some((_, bound)) = fn_cache
+                && bound.binary_search(&hit).is_ok()
+            {
+                return true;
+            }
+        }
+        self.is_template_param_in(toks, fi, text, hit)
     }
 
     fn function_local_in(&self, toks: &[Token], path: &str, text: &str, hit: usize) -> Option<Local> {
@@ -370,7 +433,7 @@ impl Query<'_> {
             let top = groups.last().copied();
             let (starts, close_ok) = match prev {
                 Some(K::Semi | K::LBrace | K::RBrace | K::RParen) if i > body_open => (true, false),
-                Some(K::Colon) if i > body_open && !matches!(top, Some(Group::Paren | Group::Lambda)) => (true, false),
+                Some(K::Colon) if i > body_open && !matches!(top, Some(Group::Paren | Group::Lambda)) && !is_ternary_colon(toks, i - 1) => (true, false),
                 Some(K::Ident) if i > body_open && matches!(toks[i - 1].text(text), "else" | "do") => (true, false),
                 Some(K::LParen) if i > body_open => {
                     let before = toks.get(i.wrapping_sub(2)).filter(|_| i >= 2);
@@ -424,6 +487,297 @@ impl Query<'_> {
 
         Some((decls, occ))
     }
+
+    /// Parameters, local variables, structured bindings and enclosing template
+    /// parameters visible at `offset` whose names start with `prefix`, ordered
+    /// innermost-first with shadowed names deduplicated.
+    pub fn locals_in_scope(&self, path: &str, text: &str, offset: u32, prefix: &str) -> Vec<LocalCompletion> {
+        let b = text.as_bytes();
+        let off = (offset as usize).min(b.len());
+        let mut ps = off;
+        while ps > 0 && super::is_ident_byte(b[ps - 1]) {
+            ps -= 1;
+        }
+        let mut k = ps;
+        while k > 0 && b[k - 1].is_ascii_whitespace() {
+            k -= 1;
+        }
+        if (k >= 2 && (&b[k - 2..k] == b"::" || &b[k - 2..k] == b"->")) || (k >= 1 && b[k - 1] == b'.') {
+            return Vec::new();
+        }
+        let prefix_start = ps as u32;
+        let Some(fi) = self.idx.file_index(path) else { return Vec::new() };
+        let toks = sig_tokens(text);
+        let stop_tok = toks.partition_point(|t| t.start < prefix_start);
+        let last_tok_end = toks.last().map_or(0, |t| t.end());
+        let db = &self.idx.db;
+
+        let mut out = Vec::new();
+        let mut seen: hashbrown::HashSet<String> = hashbrown::HashSet::new();
+
+        // 1. Enclosing function's parameters, locals, structured bindings, and lambda params.
+        let mut best: Option<(u32, SymbolId)> = None;
+        for id in self.idx.file_symbols(fi) {
+            let s = db.symbol(id);
+            if !s.kind.is_callable() || s.extent_start > offset {
+                continue;
+            }
+            let covers = offset <= s.extent_end
+                || (s.extent_end == last_tok_end && s.flags.contains(crate::symbols::SymbolFlags::DEFINITION));
+            if covers {
+                let len = s.extent_end - s.extent_start;
+                if best.is_none_or(|(l, _)| len <= l) {
+                    best = Some((len, id));
+                }
+            }
+        }
+        if let Some((_, function)) = best {
+            self.collect_function_locals(&toks, text, function, stop_tok, prefix, &mut seen, &mut out);
+        }
+
+        // 2. Enclosing template parameters, innermost first.
+        let mut templates: Vec<(u32, super::templates::Header)> = self
+            .idx
+            .file_symbols(fi)
+            .filter_map(|id| {
+                let s = db.symbol(id);
+                if !s.flags.contains(crate::symbols::SymbolFlags::TEMPLATE) || s.extent_start.saturating_sub(4000) > offset {
+                    return None;
+                }
+                let covers = offset < s.extent_end || is_unclosed_template(&toks, s.extent_start, s.extent_end, stop_tok);
+                if !covers {
+                    return None;
+                }
+                let h = super::templates::template_header(text, s.extent_start as usize)?;
+                (offset >= h.open).then_some((s.extent_end.saturating_sub(h.open), h))
+            })
+            .collect();
+        templates.sort_by_key(|(span, _)| *span);
+        for (_, h) in templates {
+            for p in h.params {
+                if p.name.is_empty() || p.name_at.0 >= prefix_start || !p.name.starts_with(prefix) {
+                    continue;
+                }
+                if seen.insert(p.name.clone()) {
+                    let detail = text.get(p.decl.0 as usize..p.decl.1 as usize).map(squash).unwrap_or_default();
+                    out.push(LocalCompletion { name: p.name, kind: LocalKind::TemplateParam, detail });
+                }
+            }
+        }
+
+        out
+    }
+
+    fn collect_function_locals(
+        &self,
+        toks: &[Token],
+        text: &str,
+        function: SymbolId,
+        stop_tok: usize,
+        prefix: &str,
+        seen: &mut hashbrown::HashSet<String>,
+        out: &mut Vec<LocalCompletion>,
+    ) {
+        let db = &self.idx.db;
+        let Ok(name_tok) = toks.binary_search_by_key(&db.symbol(function).name_offset, |t| t.start) else { return };
+        let lparen = if toks[name_tok].is_keyword(Keyword::Operator)
+            && toks.get(name_tok + 1).is_some_and(|t| t.kind == K::LParen)
+            && toks.get(name_tok + 2).is_some_and(|t| t.kind == K::RParen)
+        {
+            name_tok + 3
+        } else {
+            let Some(i) = (name_tok..toks.len()).find(|&i| toks[i].kind == K::LParen) else { return };
+            i
+        };
+        if stop_tok <= lparen {
+            return;
+        }
+        let rparen = matching_fwd(toks, lparen).unwrap_or(stop_tok);
+
+        let mut decls: Vec<Declared> = Vec::new();
+        let mut scratch: Vec<Declared> = Vec::new();
+        let mut scopes: Vec<Vec<usize>> = vec![Vec::new()];
+        let mut pending: Vec<(usize, usize)> = Vec::new();
+        let mut groups: Vec<Group> = Vec::new();
+
+        let register = |scratch: &mut Vec<Declared>,
+                        decls: &mut Vec<Declared>,
+                        scopes: &mut Vec<Vec<usize>>,
+                        pending: &mut Vec<(usize, usize)>,
+                        depth: usize,
+                        in_header: bool| {
+            for d in scratch.drain(..) {
+                if d.name >= stop_tok {
+                    continue;
+                }
+                let di = decls.len();
+                if in_header {
+                    pending.push((depth, di));
+                } else {
+                    scopes.last_mut().unwrap().push(di);
+                }
+                decls.push(d);
+            }
+        };
+
+        // Parameters, bounded by `stop_tok` so incomplete params after cursor are never included.
+        let param_end = rparen.min(stop_tok);
+        let mut seg = lparen + 1;
+        let mut k = seg;
+        while k <= param_end {
+            if k == param_end || toks[k].kind == K::Comma {
+                if k > seg {
+                    parse_decl(toks, text, seg, k, true, true, &mut scratch);
+                    register(&mut scratch, &mut decls, &mut scopes, &mut pending, 0, false);
+                }
+                seg = k + 1;
+            } else if matches!(toks[k].kind, K::LParen | K::LBracket | K::LBrace | K::Lt)
+                && let Some(c) = matching_fwd(&toks[..param_end], k)
+            {
+                k = c;
+            }
+            k += 1;
+        }
+
+        // Locate body `{` without requiring a matching `}` (supports unclosed mid-edit bodies).
+        let mut body_open = None;
+        let mut saw_semi = false;
+        if rparen < stop_tok {
+            let (mut j, mut init) = (rparen + 1, false);
+            while j < stop_tok {
+                match toks[j].kind {
+                    K::Semi => {
+                        saw_semi = true;
+                        break;
+                    }
+                    K::Colon => init = true,
+                    K::LParen => j = matching_fwd(toks, j).unwrap_or(stop_tok),
+                    K::LBrace if init && j > 0 && matches!(toks[j - 1].kind, K::Ident | K::Gt) => {
+                        j = matching_fwd(toks, j).unwrap_or(stop_tok);
+                    }
+                    K::LBrace => {
+                        body_open = Some(j);
+                        break;
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
+        }
+        if saw_semi {
+            return;
+        }
+
+        if let Some(bo) = body_open {
+            let mut i = bo;
+            while i < stop_tok {
+                let t = &toks[i];
+                let prev = i.checked_sub(1).map(|p| toks[p].kind);
+                let top = groups.last().copied();
+                let (starts, close_ok) = match prev {
+                    Some(K::Semi | K::LBrace | K::RBrace | K::RParen) if i > bo => (true, false),
+                    Some(K::Colon) if i > bo && !matches!(top, Some(Group::Paren | Group::Lambda)) && !is_ternary_colon(toks, i - 1) => (true, false),
+                    Some(K::Ident) if i > bo && matches!(toks[i - 1].text(text), "else" | "do") => (true, false),
+                    Some(K::LParen) if i > bo => {
+                        let before = toks.get(i.wrapping_sub(2)).filter(|_| i >= 2);
+                        let header = before.is_some_and(|b| b.kind == K::Ident && HEADER_KW.contains(&b.text(text)));
+                        let lambda = before.is_some_and(|b| b.kind == K::RBracket);
+                        (header || lambda, lambda || before.is_some_and(|b| b.text(text) == "catch"))
+                    }
+                    Some(K::Comma) if top == Some(Group::Lambda) => (true, true),
+                    _ => (false, false),
+                };
+                if starts && t.kind != K::RBrace {
+                    let is_lambda_param = top == Some(Group::Lambda);
+                    parse_decl(toks, text, i, stop_tok, is_lambda_param, close_ok, &mut scratch);
+                    let in_header = matches!(top, Some(Group::Paren | Group::Lambda));
+                    register(&mut scratch, &mut decls, &mut scopes, &mut pending, groups.len(), in_header);
+                }
+
+                match t.kind {
+                    K::LBrace => {
+                        pending_into_scope(&mut pending, &mut scopes, groups.len());
+                        groups.push(Group::Brace);
+                    }
+                    K::RBrace => {
+                        groups.pop();
+                        if scopes.len() > 1 {
+                            scopes.pop();
+                        }
+                        if groups.is_empty() {
+                            return;
+                        }
+                    }
+                    K::LParen => {
+                        let lambda = i > 0 && toks[i - 1].kind == K::RBracket;
+                        groups.push(if lambda { Group::Lambda } else { Group::Paren });
+                    }
+                    K::LBracket => groups.push(Group::Bracket),
+                    K::RParen | K::RBracket => {
+                        groups.pop();
+                    }
+                    K::Semi => {
+                        let d = groups.len() + 1;
+                        pending.retain(|&(pd, _)| pd != d);
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+        }
+
+        let span = |a: usize, b: usize| text.get(toks[a].start as usize..toks[b - 1].end() as usize).unwrap_or("");
+        let visible = pending.iter().rev().map(|&(_, d)| d).chain(scopes.iter().rev().flat_map(|s| s.iter().rev().copied()));
+        for di in visible {
+            let d = &decls[di];
+            let name = toks[d.name].text(text);
+            if !name.starts_with(prefix) || !seen.insert(name.to_owned()) {
+                continue;
+            }
+            let detail = if d.decl_start == d.ty_end {
+                squash(span(d.ty_start, d.end))
+            } else {
+                format!("{} {}", squash(span(d.ty_start, d.ty_end)), squash(span(d.decl_start, d.end)))
+            };
+            out.push(LocalCompletion {
+                name: name.to_owned(),
+                kind: if d.param { LocalKind::Param } else { LocalKind::Variable },
+                detail,
+            });
+        }
+    }
+}
+
+/// Whether a template declaration/definition starting at `start` (indexed through `end`)
+/// is still genuinely unclosed at `stop_tok` (never true after a closing `}` or `;`).
+fn is_unclosed_template(toks: &[Token], start: u32, end: u32, stop_tok: usize) -> bool {
+    let a = toks.partition_point(|t| t.start < start);
+    let b = toks.partition_point(|t| t.end() <= end);
+    if a >= b {
+        return false;
+    }
+    let mut depth = 0i32;
+    let mut opened = false;
+    for t in &toks[a..stop_tok.min(toks.len())] {
+        match t.kind {
+            K::LBrace => {
+                depth += 1;
+                opened = true;
+            }
+            K::RBrace => {
+                depth -= 1;
+                if opened && depth <= 0 {
+                    return false;
+                }
+            }
+            K::Semi if !opened && depth == 0 => return false,
+            _ => {}
+        }
+    }
+    if opened {
+        return depth > 0;
+    }
+    end == toks.last().map_or(0, |t| t.end()) && !matches!(toks[b - 1].kind, K::RBrace | K::Semi)
 }
 
 /// Moves declarations waiting on a `for`/`if`/lambda header into the block

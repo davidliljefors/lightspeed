@@ -71,6 +71,55 @@ fn signature_help_ranks_overloads_by_typed_arguments() {
 }
 
 #[test]
+fn signature_help_comparisons_templates_and_brace_init() {
+    let src = concat!(
+        "template <class A, class B> struct Pair { Pair(A a, B b); };\n",
+        "struct Widget {\n",
+        "  /// Default widget.\n",
+        "  Widget();\n",
+        "  /// One-arg widget.\n",
+        "  Widget(int a);\n",
+        "  /// Two-arg widget.\n",
+        "  Widget(int a, int b);\n",
+        "};\n",
+        "void foo(int a, int b, int c);\n",
+        "void f(int a, int b, int c, int d, int e, int x) {\n",
+        "  foo(a < b, c\n",
+        "  foo(a < b, c > d, e\n",
+        "  foo(Pair<int, int>{1, 2}, x\n",
+        "  Widget{1, \n",
+        "  Widget w{1, \n",
+        "}\n",
+        "auto trail() -> Widget { \n",
+    );
+    let ws = Ws::new(&[("a.cpp", src)], &[]);
+    let idx = ws.index(&["a.cpp"]);
+    let q = Query::new(&idx, &DiskText);
+    let p = ws.path("a.cpp");
+    let after = |s: &str| (src.find(s).unwrap() + s.len()) as u32;
+
+    assert_eq!(q.signature_help(&p, src, after("foo(a < b, c"), 3).unwrap().active_param, 1);
+    assert_eq!(q.signature_help(&p, src, after("foo(a < b, c > d, e"), 3).unwrap().active_param, 2);
+    assert_eq!(q.signature_help(&p, src, after("foo(Pair<int, int>{1, 2}, x"), 3).unwrap().active_param, 1);
+
+    let h = q.signature_help(&p, src, after("Widget{1, "), 3).unwrap();
+    assert_eq!(h.active_param, 1);
+    assert_eq!(h.signatures[0].label, "Widget(int a, int b)");
+    assert_eq!(h.signatures[0].doc.as_deref(), Some("Two-arg widget."));
+
+    let h = q.signature_help(&p, src, after("Widget w{1, "), 3).unwrap();
+    assert_eq!(h.active_param, 1);
+    assert_eq!(h.signatures[0].label, "Widget(int a, int b)");
+
+    // Sticky selection via signature_help_with keeps a viable user-selected overload.
+    let sticky = q.signature_help_with(&p, src, after("Widget{"), 3, Some("Widget(int a, int b)")).unwrap();
+    assert_eq!(sticky.signatures[sticky.active_signature].label, "Widget(int a, int b)");
+
+    assert!(q.signature_help(&p, src, after("struct Widget {"), 3).is_none());
+    assert!(q.signature_help(&p, src, after("auto trail() -> Widget { "), 3).is_none());
+}
+
+#[test]
 fn references_cover_base_and_overrides() {
     let ws = Ws::new(
         &[
@@ -125,6 +174,60 @@ fn completion_scope_receiver_and_this() {
     let (items, _) = Query::new(&idx3, &DiskText).completions(&ws3.path("a.cpp"), &t, o, 100);
     let n: std::collections::BTreeSet<_> = items.iter().map(|&i| idx3.db.name(i).to_owned()).collect();
     assert_eq!(n.into_iter().collect::<Vec<_>>(), ["S", "fn"]);
+}
+
+#[test]
+fn completion_ranked_tiers_and_locals_in_scope() {
+    use lightspeed::query::LocalKind;
+
+    let decl = "int global_z = 0;\n\
+                struct Base { int base_z; };\n\
+                struct Derived : Base {\n\
+                  int direct_z;\n\
+                  template <typename TArg>\n\
+                  void run(int param_z) {\n\
+                    int local_z = 1;\n\
+                    for (int loop_z = 0; loop_z < 1; ++loop_z) {\n\
+                      auto [bind_z, bind_w] = local_z;\n\
+                      $\n\
+                    }\n\
+                    int after_z = 2;\n\
+                  }\n\
+                };\n";
+    let ws = Ws::new(&[("a.cpp", &decl.replace('$', ""))], &[]);
+    let idx = ws.index(&["a.cpp"]);
+    let q = Query::new(&idx, &DiskText);
+    let p = ws.path("a.cpp");
+    let (t, o) = cursor(decl);
+
+    // Ranked symbols: direct_z is tier 1, base_z is tier 2, empty unqualified sets is_incomplete = true.
+    let (ranked, incomplete) = q.completions_ranked(&p, &t, o, 100);
+    assert!(incomplete, "empty unqualified prefix must mark incomplete");
+    let tier_of = |name: &str| ranked.iter().find(|&&(id, _)| idx.db.name(id) == name).map(|&(_, tier)| tier);
+    assert_eq!(tier_of("direct_z"), Some(1));
+    assert_eq!(tier_of("base_z"), Some(2));
+
+    // Locals in scope include bind_z, loop_z, local_z, param_z, TArg, and exclude after_z.
+    let locals = q.locals_in_scope(&p, &t, o, "");
+    let by_name = |n: &str| locals.iter().find(|l| l.name == n);
+    assert_eq!(by_name("bind_z").map(|l| l.kind), Some(LocalKind::Variable));
+    assert_eq!(by_name("loop_z").map(|l| l.kind), Some(LocalKind::Variable));
+    assert_eq!(by_name("local_z").map(|l| l.kind), Some(LocalKind::Variable));
+    assert_eq!(by_name("param_z").map(|l| l.kind), Some(LocalKind::Param));
+    assert_eq!(by_name("TArg").map(|l| l.kind), Some(LocalKind::TemplateParam));
+    assert!(by_name("after_z").is_none(), "declaration after cursor must not be suggested");
+
+    // Prefix matching global_z ranks global_z at tier 3.
+    let with_prefix = decl.replace('$', "global_$");
+    let ws2 = Ws::new(&[("a.cpp", &with_prefix.replace('$', ""))], &[]);
+    let idx2 = ws2.index(&["a.cpp"]);
+    let (t2, o2) = cursor(&with_prefix);
+    let (ranked2, incomplete2) = Query::new(&idx2, &DiskText).completions_ranked(&ws2.path("a.cpp"), &t2, o2, 100);
+    assert!(!incomplete2);
+    assert_eq!(
+        ranked2.iter().find(|&&(id, _)| idx2.db.name(id) == "global_z").map(|&(_, tier)| tier),
+        Some(3)
+    );
 }
 
 #[test]
@@ -270,6 +373,48 @@ Mode m = Mode::Fast; Plain p = Fast; int g(Mode x) { switch (x) { case Mode::Slo
     assert_eq!(count(&r), 3, "{:?}", r.certain);
     let r = q.symbol_refs(&p, src, nth(src, "Fast;", 1) + 1).unwrap();
     assert_eq!(count(&r), 2, "{:?}", r.certain);
+}
+
+#[test]
+fn macro_after_elaborated_type_keyword_resolves_def_refs_hover_and_semantic() {
+    let hdr = "#pragma once\n#define EA_NODISCARD [[nodiscard]]\n#define MY_API\n";
+    let src = "#include \"attrs.h\"\nclass EA_NODISCARD AsyncHandle {};\nstruct MY_API Widget {};\nenum class EA_NODISCARD Status { Ok };\n";
+    let ws = Ws::new(&[("a.cpp", src), ("attrs.h", hdr)], &[]);
+    let idx = ws.index(&["a.cpp"]);
+    let q = Query::new(&idx, &DiskText);
+    let (p, hp) = (ws.path("a.cpp"), ws.path("attrs.h"));
+    let nth = |s: &str, needle: &str, n: usize| s.match_indices(needle).nth(n).unwrap().0 as u32;
+
+    // Go-to-definition and hover work on attribute/export macros right after `class`/`struct`/`enum class`.
+    for (needle, occ) in [("EA_NODISCARD", 0), ("EA_NODISCARD", 1), ("MY_API", 0)] {
+        let off = nth(src, needle, occ) + 1;
+        let defs = q.definition(&p, src, off);
+        assert_eq!(defs.len(), 1, "definition for {needle}#{occ}");
+        assert_eq!(idx.db.symbol(defs[0]).kind, lightspeed::symbols::SymbolKind::Macro);
+        assert_eq!(idx.db.name(defs[0]), needle);
+        let hov = q.hover(&p, src, off).expect("hover should resolve macro");
+        assert_eq!(hov.kind, "macro");
+        assert!(hov.signature.contains(needle), "hover for {needle}: {}", hov.signature);
+    }
+
+    // References from both usage and #define find all 3 occurrences of EA_NODISCARD (1 def + 2 uses).
+    for (path, text, off) in [
+        (&p, src, nth(src, "EA_NODISCARD", 0) + 1),
+        (&hp, hdr, nth(hdr, "EA_NODISCARD", 0) + 1),
+    ] {
+        let r = q.symbol_refs(path, text, off).expect("symbol_refs for EA_NODISCARD");
+        assert_eq!(r.certain.len(), 3, "refs: {:?}", r.certain);
+    }
+
+    // Semantic tokens still classify EA_NODISCARD and MY_API as macros.
+    let toks = q.semantic_tokens(&p, src, None);
+    let has_macro_tok = |needle: &str, occ: usize| {
+        let off = nth(src, needle, occ);
+        toks.iter().any(|t| t.start == off && lightspeed::query::SEMANTIC_TYPES[t.ty as usize] == "macro")
+    };
+    assert!(has_macro_tok("EA_NODISCARD", 0));
+    assert!(has_macro_tok("EA_NODISCARD", 1));
+    assert!(has_macro_tok("MY_API", 0));
 }
 
 #[test]

@@ -5,7 +5,7 @@
 
 use serde_json::{Value, json};
 
-use super::position::uri_to_path;
+use super::position::{apply_change, range_of, uri_to_path};
 use super::transport::{error, respond};
 use super::{Doc, PROGRESS_TOKEN, Server};
 use crate::pp::vfs::path_key;
@@ -16,6 +16,7 @@ enum Pending {
     Null,
     EmptyList,
     EmptyCompletion,
+    EchoParams,
     Busy,
 }
 
@@ -28,16 +29,18 @@ fn ok(v: Option<Value>) -> Result<Option<Value>, String> {
 
 const ROUTES: &[(&str, Pending, Handler)] = &[
     ("textDocument/definition", Pending::Null, |s, p, _| ok(s.definition(p))),
-    ("textDocument/declaration", Pending::Null, |s, p, _| ok(s.navigate(p, true, false, |q, p, t, o| q.declarations(p, t, o)))),
-    ("textDocument/implementation", Pending::Null, |s, p, _| ok(s.navigate(p, false, false, |q, p, t, o| q.implementations(p, t, o)))),
-    ("textDocument/typeDefinition", Pending::Null, |s, p, _| ok(s.navigate(p, false, false, |q, p, t, o| q.type_definitions(p, t, o)))),
-    ("textDocument/references", Pending::EmptyList, |s, p, _| ok(s.references(p))),
+    ("textDocument/declaration", Pending::Null, |s, p, _| ok(s.navigate(p, true, false, s.caps.declaration_link, |q, p, t, o| q.declarations(p, t, o)))),
+    ("textDocument/implementation", Pending::Null, |s, p, _| ok(s.navigate(p, false, false, s.caps.implementation_link, |q, p, t, o| q.implementations(p, t, o)))),
+    ("textDocument/typeDefinition", Pending::Null, |s, p, _| ok(s.navigate(p, false, false, s.caps.type_definition_link, |q, p, t, o| q.type_definitions(p, t, o)))),
+    ("textDocument/references", Pending::EmptyList, |s, p, _| s.references(p)),
+    ("textDocument/documentHighlight", Pending::EmptyList, |s, p, _| ok(s.document_highlight(p))),
+    ("textDocument/switchSourceHeader", Pending::Null, |s, p, _| ok(s.switch_source_header(p))),
     ("textDocument/hover", Pending::Null, |s, p, _| ok(s.hover(p))),
     ("textDocument/signatureHelp", Pending::Null, |s, p, _| ok(s.signature_help(p))),
     ("textDocument/completion", Pending::EmptyCompletion, |s, p, _| ok(s.completion(p))),
     ("textDocument/documentSymbol", Pending::EmptyList, |s, p, _| ok(s.document_symbols(p))),
     ("textDocument/documentLink", Pending::EmptyList, |s, p, _| ok(s.document_links(p))),
-    ("workspace/symbol", Pending::EmptyList, |s, p, _| ok(s.workspace_symbols(p))),
+    ("workspace/symbol", Pending::EmptyList, |s, p, _| s.workspace_symbols(p)),
     ("textDocument/prepareRename", Pending::Null, |s, p, _| ok(s.prepare_rename(p))),
     ("textDocument/rename", Pending::Busy, |s, p, out| {
         let (edit, warning) = s.rename(p)?;
@@ -50,26 +53,34 @@ const ROUTES: &[(&str, Pending, Handler)] = &[
     ("typeHierarchy/supertypes", Pending::Null, |s, p, _| ok(s.type_hierarchy_step(p, false))),
     ("typeHierarchy/subtypes", Pending::Null, |s, p, _| ok(s.type_hierarchy_step(p, true))),
     ("lightspeed/inheritanceGraph", Pending::Null, |s, p, _| ok(s.inheritance_graph(p))),
+    ("textDocument/codeAction", Pending::EmptyList, |s, p, _| ok(s.code_actions(p))),
+    ("codeAction/resolve", Pending::EchoParams, |s, p, _| ok(s.code_action_resolve(p))),
+    ("textDocument/prepareCallHierarchy", Pending::Null, |s, p, _| ok(s.prepare_call_hierarchy(p))),
+    ("callHierarchy/incomingCalls", Pending::Null, |s, p, _| s.call_hierarchy_step(p, true)),
+    ("callHierarchy/outgoingCalls", Pending::Null, |s, p, _| s.call_hierarchy_step(p, false)),
     ("lightspeed/findText", Pending::Null, |s, p, _| s.find_text(p)),
-    ("textDocument/semanticTokens/full", Pending::Null, |s, p, _| ok(s.semantic_tokens(p, false))),
-    ("textDocument/semanticTokens/full/delta", Pending::Null, |s, p, _| ok(s.semantic_tokens_delta(p))),
-    ("textDocument/semanticTokens/range", Pending::Null, |s, p, _| ok(s.semantic_tokens(p, true))),
+    ("textDocument/semanticTokens/full", Pending::Null, |s, p, _| s.semantic_tokens(p, false)),
+    ("textDocument/semanticTokens/full/delta", Pending::Null, |s, p, _| s.semantic_tokens_delta(p)),
+    ("textDocument/semanticTokens/range", Pending::Null, |s, p, _| s.semantic_tokens(p, true)),
 ];
 
 fn capabilities() -> Value {
     json!({
         "positionEncoding": "utf-16",
-        "textDocumentSync": {"openClose": true, "change": 1, "save": {}},
+        "textDocumentSync": {"openClose": true, "change": 2, "save": {}},
         "definitionProvider": true,
         "declarationProvider": true,
         "implementationProvider": true,
         "typeDefinitionProvider": true,
         "hoverProvider": true,
+        "documentHighlightProvider": true,
         "typeHierarchyProvider": true,
+        "callHierarchyProvider": true,
+        "codeActionProvider": {"codeActionKinds": ["refactor.rewrite", "quickfix"], "resolveProvider": true},
         "renameProvider": {"prepareProvider": true},
         "referencesProvider": true,
-        "completionProvider": {"triggerCharacters": [".", ":", ">"]},
-        "signatureHelpProvider": {"triggerCharacters": ["(", ","], "retriggerCharacters": [","]},
+        "completionProvider": {"triggerCharacters": [".", ":", ">", "\"", "<", "/"]},
+        "signatureHelpProvider": {"triggerCharacters": ["(", ",", "{"], "retriggerCharacters": [","]},
         "documentSymbolProvider": true,
         "documentLinkProvider": {"resolveProvider": false},
         "semanticTokensProvider": {
@@ -102,15 +113,20 @@ impl Server {
         let Some(method) = msg.get("method").and_then(Value::as_str) else { return };
         let params = msg.get("params").cloned().unwrap_or(Value::Null);
         match (method, id) {
+            (_, Some(id)) if self.shutdown => out.push(error(&id, -32600, "server is shut down")),
             ("initialize", Some(id)) => self.initialize(&id, &params, out),
             ("shutdown", Some(id)) => {
                 self.shutdown = true;
+                if let Some(idx) = self.index.as_mut() {
+                    idx.wait_for_cache();
+                }
                 out.push(respond(&id, Value::Null));
             }
             ("exit", _) => self.exit_code = Some(i32::from(!self.shutdown)),
             ("initialized", _) => self.initialized(out),
-            ("textDocument/didOpen", _) => self.did_open(&params),
+            ("textDocument/didOpen", _) => self.did_open(&params, out),
             ("textDocument/didChange", _) => self.did_change(&params),
+            ("textDocument/didSave", _) => self.did_save(&params, out),
             ("textDocument/didClose", _) => self.did_close(&params),
             ("workspace/didChangeConfiguration", _) => self.apply_settings(&params["settings"]),
             (m, Some(id)) => self.request(m, &id, &params, out),
@@ -125,35 +141,52 @@ impl Server {
                 (true, Some(&(_, Pending::Null, _))) => respond(id, Value::Null),
                 (true, Some(&(_, Pending::EmptyList, _))) => respond(id, json!([])),
                 (true, Some(&(_, Pending::EmptyCompletion, _))) => respond(id, json!({"isIncomplete": true, "items": []})),
+                (true, Some(&(_, Pending::EchoParams, _))) => respond(id, params.clone()),
                 (true, Some(&(_, Pending::Busy, _))) => error(id, -32803, "Lightspeed is still indexing; try again in a moment"),
                 _ => error(id, -32002, "server not initialized"),
             };
             out.push(reply);
             return;
         }
-        self.apply(self.can_defer(method, params));
+        let _active = self.cancel.enter(id);
+        if method == "textDocument/completion" && self.should_fast_reject_completion(params) {
+            out.push(respond(id, json!({"isIncomplete": false, "items": []})));
+            return;
+        }
+        if method == "textDocument/signatureHelp" && self.should_fast_reject_signature_help(params) {
+            out.push(respond(id, Value::Null));
+            return;
+        }
+        let defer = self.can_defer(method, params);
+        self.apply(defer);
+        if !defer {
+            self.refresh_stale_target(params);
+        }
+        if self.cancel.is_cancelled() {
+            out.push(error(id, -32800, super::CANCELLED));
+            return;
+        }
         let Some(&(_, _, handler)) = route else {
             out.push(error(id, -32601, "method not found"));
             return;
         };
-        self.partial = super::stream::Partial::for_request(self.settings.stream, method, params, self.sink.clone());
-        let answer = handler(self, params, out);
-        let partial = self.partial.take();
-        let reply = match answer {
-            Ok(result) => {
-                let result = match partial {
-                    Some(p) => {
-                        let (result, queued) = p.finish(result);
-                        out.extend(queued);
-                        result
-                    }
-                    None => result,
-                };
-                respond(id, result.unwrap_or(Value::Null))
-            }
+        let reply = match handler(self, params, out) {
+            Ok(result) => respond(id, result.unwrap_or(Value::Null)),
+            Err(msg) if msg == super::CANCELLED => error(id, -32800, &msg),
             Err(msg) => error(id, -32803, &msg),
         };
+        // Files a whole-project scan found changed on disk (the watcher missed them) get re-indexed.
+        if let Some(idx) = self.index.as_ref() {
+            for mut p in idx.texts.take_drift() {
+                crate::pp::vfs::normalize_path(&mut p);
+                self.fs_dirty.insert(p);
+            }
+        }
         out.push(reply);
+        if self.regions_dirty {
+            self.regions_dirty = false;
+            self.publish_all_inactive_regions(out);
+        }
     }
 
     fn initialize(&mut self, id: &Value, params: &Value, out: &mut Vec<Value>) {
@@ -167,6 +200,16 @@ impl Server {
         // (unless indexing runs in the background, see `Server::background`).
         self.caps.progress = params["capabilities"]["window"]["workDoneProgress"].as_bool() == Some(true);
         self.caps.token_refresh = params["capabilities"]["workspace"]["semanticTokens"]["refreshSupport"].as_bool() == Some(true);
+        let td = &params["capabilities"]["textDocument"];
+        self.caps.hierarchical_document_symbol = td["documentSymbol"]["hierarchicalDocumentSymbolSupport"].as_bool() == Some(true);
+        self.caps.definition_link = td["definition"]["linkSupport"].as_bool() == Some(true);
+        self.caps.declaration_link = td["declaration"]["linkSupport"].as_bool() == Some(true);
+        self.caps.implementation_link = td["implementation"]["linkSupport"].as_bool() == Some(true);
+        self.caps.type_definition_link = td["typeDefinition"]["linkSupport"].as_bool() == Some(true);
+        let ca = &td["codeAction"];
+        self.caps.code_action_resolve = ca["dataSupport"].as_bool() == Some(true)
+            && ca["resolveSupport"]["properties"].as_array().is_some_and(|p| p.iter().any(|v| v == "edit"));
+        self.caps.inactive_regions = td["inactiveRegionsCapabilities"]["inactiveRegions"].as_bool() == Some(true);
         self.apply_settings(&params["initializationOptions"]);
         if let Some(w) = self.start_index(root.as_deref()) {
             out.push(json!({"jsonrpc": "2.0", "method": "window/showMessage", "params": {"type": 2, "message": w}}));
@@ -190,32 +233,198 @@ impl Server {
         }
     }
 
-    fn did_open(&mut self, params: &Value) {
+    fn did_open(&mut self, params: &Value, out: &mut Vec<Value>) {
         let td = &params["textDocument"];
         if let (Some(uri), Some(text)) = (td["uri"].as_str(), td["text"].as_str())
             && let Some(path) = uri_to_path(uri)
         {
             let key = path_key(&path);
-            self.docs.insert(key, Doc::new(path, text, None));
-            // Index on open so the first query doesn't pay for it; a no-op when the content is already indexed.
+            self.docs.insert(key, Doc::new(path.clone(), text, None));
+            // Index on open so the first query doesn't pay for it; when the content
+            // was already indexed (even if another pending file updated), warm the
+            // preprocessor snapshot so inactive regions and links are captured.
             self.apply_pending();
             if let Some(idx) = self.index.as_mut()
+                && !idx.has_inactive_regions(&path)
                 && let Some(d) = self.docs.get(&key)
             {
                 idx.warm(&d.path, &d.text);
+            }
+            if self.regions_dirty {
+                self.regions_dirty = false;
+                self.publish_all_inactive_regions(out);
+            } else {
+                self.publish_inactive_regions(&path, out);
             }
         }
     }
 
     fn did_change(&mut self, params: &Value) {
         let uri = params["textDocument"]["uri"].as_str().and_then(uri_to_path);
-        // Full sync: the last change carries the whole document.
-        let text = params["contentChanges"].as_array().and_then(|c| c.last()).and_then(|c| c["text"].as_str());
-        if let (Some(path), Some(text)) = (uri, text) {
-            let key = path_key(&path);
-            let indexed = self.docs.get(&key).and_then(|d| d.indexed.clone());
-            self.docs.insert(key, Doc::new(path, text, indexed));
+        let (Some(path), Some(changes)) = (uri, params["contentChanges"].as_array()) else { return };
+        let key = path_key(&path);
+        let old = self.docs.get(&key);
+        // Changes without a range replace everything; ranged ones apply in order on top of the buffer.
+        let mut text: Option<String> = None;
+        for c in changes {
+            let Some(new) = c["text"].as_str() else { continue };
+            match c.get("range").filter(|r| r.is_object()).map(range_of) {
+                None => text = Some(new.to_owned()),
+                Some(Some(r)) => match text.as_mut() {
+                    Some(t) => apply_change(t, r, new),
+                    None => {
+                        let Some(d) = old else { return };
+                        let mut t = String::with_capacity(d.text.len() + new.len());
+                        t.push_str(&d.text);
+                        apply_change(&mut t, r, new);
+                        text = Some(t);
+                    }
+                },
+                // A range we cannot read: the buffer is no longer trustworthy, so keep it as it was.
+                Some(None) => return,
+            }
         }
+        if let Some(text) = text {
+            let indexed = old.and_then(|d| d.indexed.clone());
+            self.docs.insert(key, Doc::new(path, &text, indexed));
+        }
+    }
+
+    fn did_save(&mut self, params: &Value, out: &mut Vec<Value>) {
+        let Some(path) = params["textDocument"]["uri"].as_str().and_then(uri_to_path) else { return };
+        let key = path_key(&path);
+        if let Some(text) = params["text"].as_str() {
+            if let Some(d) = self.docs.get(&key) {
+                if d.text.as_ref() != text {
+                    let indexed = d.indexed.clone();
+                    self.docs.insert(key, Doc::new(path.clone(), text, indexed));
+                }
+            } else {
+                self.fs_dirty.insert(path.clone());
+            }
+        } else if !self.docs.contains_key(&key) {
+            self.fs_dirty.insert(path.clone());
+        }
+        crate::pp::vfs::invalidate_dir_of(&path);
+        self.inc_cache.invalidate_dir_of(&path);
+        if self.apply_pending() {
+            self.refresh_tokens(out);
+            self.publish_all_inactive_regions(out);
+        }
+    }
+
+    /// Rejects non-matching trigger-character completion requests before `apply()`,
+    /// so typing `public:`, `a ? b :`, `a > b`, `a < b`, `//`, or `"str"` never
+    /// triggers a blocking re-index or popup chatter.
+    fn should_fast_reject_completion(&self, params: &Value) -> bool {
+        if params["context"]["triggerKind"].as_u64() != Some(2) {
+            return false;
+        }
+        let Some(ch) = params["context"]["triggerCharacter"].as_str() else { return false };
+        if !matches!(ch, ":" | ">" | "\"" | "<" | "/") {
+            return false;
+        }
+        let Some(path) = params["textDocument"]["uri"].as_str().and_then(uri_to_path) else { return false };
+        let (Some(line), Some(col)) = (params["position"]["line"].as_u64(), params["position"]["character"].as_u64()) else {
+            return false;
+        };
+        let raw = match self.docs.get(&path_key(&path)) {
+            Some(d) => crate::query::Text::Shared(d.text.clone()),
+            None => match self.text_of(&path) {
+                Some(t) => t,
+                None => return false,
+            },
+        };
+        let before = line_before_cursor(raw.as_str(), line as u32, col as u32);
+        match ch {
+            ":" => !before.ends_with("::"),
+            ">" => !before.ends_with("->"),
+            "\"" => !super::handlers::parse_include_prefix(before).is_some_and(|p| !p.angle),
+            "<" => !super::handlers::parse_include_prefix(before).is_some_and(|p| p.angle),
+            "/" => super::handlers::parse_include_prefix(before).is_none(),
+            _ => false,
+        }
+    }
+
+    /// Rejects non-brace-init `{` signatureHelp triggers before `apply()`, so typing
+    /// `if (x) {`, `void f() const {`, `struct Foo {`, `auto f() -> Foo {`, or standalone `{`
+    /// returns `null` immediately without triggering a blocking re-index.
+    fn should_fast_reject_signature_help(&self, params: &Value) -> bool {
+        if params["context"]["triggerKind"].as_u64() != Some(2) {
+            return false;
+        }
+        if params["context"]["triggerCharacter"].as_str() != Some("{") {
+            return false;
+        }
+        let Some(path) = params["textDocument"]["uri"].as_str().and_then(uri_to_path) else { return false };
+        let (Some(line), Some(col)) = (params["position"]["line"].as_u64(), params["position"]["character"].as_u64()) else {
+            return false;
+        };
+        let raw = match self.docs.get(&path_key(&path)) {
+            Some(d) => crate::query::Text::Shared(d.text.clone()),
+            None => match self.text_of(&path) {
+                Some(t) => t,
+                None => return false,
+            },
+        };
+        let before = line_before_cursor(raw.as_str(), line as u32, col as u32);
+        let Some(rest) = before.trim_end().strip_suffix('{') else { return true };
+        let rest = rest.trim_end();
+        if rest.is_empty() {
+            return true;
+        }
+        let seg = rest.rsplit_once(['{', ';']).map_or(rest, |(_, s)| s).trim();
+        if seg_has_type_decl_kw(seg) {
+            return true;
+        }
+        let head = if rest.ends_with('>') {
+            let Some(lt) = skip_angle_back(rest) else { return true };
+            rest[..lt].trim_end()
+        } else {
+            rest
+        };
+        let Some(&last) = head.as_bytes().last() else { return true };
+        if !(last.is_ascii_alphanumeric() || last == b'_' || last >= 0x80) {
+            return true;
+        }
+        let word_start = ident_start_back(head);
+        let word = &head[word_start..];
+        if word.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+            return true;
+        }
+        if crate::lexer::is_reserved_keyword(word) || matches!(word, "override" | "final") {
+            return true;
+        }
+        let mut pre = head[..word_start].trim_end();
+        while let Some(before_cc) = pre.strip_suffix("::") {
+            let mut p = before_cc.trim_end();
+            if p.ends_with('>') {
+                let Some(lt) = skip_angle_back(p) else { break };
+                p = p[..lt].trim_end();
+            }
+            let ws = ident_start_back(p);
+            if ws == p.len() {
+                pre = p;
+                break;
+            }
+            pre = p[..ws].trim_end();
+        }
+        loop {
+            let ws = ident_start_back(pre);
+            if matches!(&pre[ws..], "const" | "volatile" | "typename") {
+                pre = pre[..ws].trim_end();
+            } else {
+                break;
+            }
+        }
+        if pre.ends_with("->") {
+            return true;
+        }
+        let pre_ws = ident_start_back(pre);
+        matches!(
+            &pre[pre_ws..],
+            "class" | "struct" | "union" | "enum" | "namespace" | "public" | "private" | "protected" | "virtual" | "requires"
+        )
     }
 
     fn did_close(&mut self, params: &Value) {
@@ -229,4 +438,107 @@ impl Server {
             }
         }
     }
+}
+
+/// Slice of `line` (0-based) strictly before UTF-16 column `col`, without building a full `LineIndex`.
+pub(super) fn line_before_cursor(text: &str, line: u32, col: u32) -> &str {
+    let mut start = 0usize;
+    let mut cur_line = 0u32;
+    if line > 0 {
+        for nl in memchr::memchr_iter(b'\n', text.as_bytes()) {
+            cur_line += 1;
+            start = nl + 1;
+            if cur_line == line {
+                break;
+            }
+        }
+        if cur_line < line {
+            return "";
+        }
+    }
+    let rest = &text[start..];
+    let line_len = memchr::memchr(b'\n', rest.as_bytes()).unwrap_or(rest.len());
+    let line_str = rest[..line_len].strip_suffix('\r').unwrap_or(&rest[..line_len]);
+    let mut utf16 = 0u32;
+    let mut end = 0usize;
+    for ch in line_str.chars() {
+        if utf16 >= col {
+            break;
+        }
+        utf16 += ch.len_utf16() as u32;
+        end += ch.len_utf8();
+    }
+    &line_str[..end]
+}
+
+fn ident_start_back(s: &str) -> usize {
+    s.bytes()
+        .rposition(|b| !(b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80))
+        .map_or(0, |i| i + 1)
+}
+
+fn skip_angle_back(s: &str) -> Option<usize> {
+    let b = s.as_bytes();
+    if b.last() != Some(&b'>') {
+        return None;
+    }
+    let mut depth = 0i32;
+    for i in (0..b.len()).rev() {
+        match b[i] {
+            b'>' => depth += 1,
+            b'<' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Whether `seg` contains a top-level `class`/`struct`/`union`/`enum`/`namespace` keyword
+/// (outside `(...)`, `[...]`, `<...>`, and string/char literals).
+fn seg_has_type_decl_kw(seg: &str) -> bool {
+    let b = seg.as_bytes();
+    let (mut i, mut nest) = (0usize, 0i32);
+    while i < b.len() {
+        match b[i] {
+            b'"' | b'\'' => {
+                let q = b[i];
+                i += 1;
+                while i < b.len() {
+                    if b[i] == b'\\' {
+                        i = (i + 2).min(b.len());
+                    } else if b[i] == q {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'(' | b'[' | b'<' => {
+                nest += 1;
+                i += 1;
+            }
+            b')' | b']' | b'>' => {
+                nest = (nest - 1).max(0);
+                i += 1;
+            }
+            c if c.is_ascii_alphabetic() || c == b'_' || c >= 0x80 => {
+                let start = i;
+                i += 1;
+                while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] >= 0x80) {
+                    i += 1;
+                }
+                if nest == 0 && matches!(&seg[start..i], "class" | "struct" | "union" | "enum" | "namespace") {
+                    return true;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    false
 }

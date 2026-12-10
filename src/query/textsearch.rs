@@ -74,19 +74,39 @@ pub struct Found {
 /// Searches `paths` (kept in the order given, so pass them sorted for stable results).
 /// Files are taken in path order in chunks, and scanning stops once `max` matches are in hand.
 pub fn search(paths: &[&str], text_of: &(dyn Fn(&str) -> Option<Text> + Sync), m: &Matcher, max: usize) -> Found {
+    search_cancellable(paths, text_of, m, max, &|| false)
+}
+
+/// Like [`search`], polling `cancel` between chunks and per file to abort superseded searches promptly.
+pub fn search_cancellable(
+    paths: &[&str],
+    text_of: &(dyn Fn(&str) -> Option<Text> + Sync),
+    m: &Matcher,
+    max: usize,
+    cancel: &(dyn Fn() -> bool + Sync),
+) -> Found {
     const CHUNK: usize = 1024;
     let searched = AtomicUsize::new(0);
     let mut hits: Vec<Hit> = Vec::new();
     let mut truncated = false;
     for (c, chunk) in paths.chunks(CHUNK).enumerate() {
+        if cancel() {
+            break;
+        }
         let per_file: Vec<Vec<(u32, u32)>> = chunk
             .par_iter()
             .map(|p| {
+                if cancel() {
+                    return Vec::new();
+                }
                 let Some(t) = text_of(p) else { return Vec::new() };
                 searched.fetch_add(1, Ordering::Relaxed);
                 m.find_all(t.as_str(), PER_FILE + 1)
             })
             .collect();
+        if cancel() {
+            break;
+        }
         for (i, r) in per_file.into_iter().enumerate() {
             truncated |= r.len() > PER_FILE;
             for (start, end) in r.into_iter().take(PER_FILE) {
@@ -158,5 +178,15 @@ mod tests {
         assert!(Matcher::new("(", Options { regex: true, ..LIT }).is_err());
         let (h, _) = run("x*", Options { regex: true, ..LIT }, 100);
         assert!(h.is_empty());
+    }
+
+    #[test]
+    fn search_cancellable_aborts_on_cancel() {
+        let files = ["a.h", "b.cpp", "c.cpp"];
+        let src = |_: &str| Some(Text::Shared(Arc::from("Foo bar Foo\n")));
+        let m = Matcher::new("Foo", LIT).unwrap();
+        let found = search_cancellable(&files, &src, &m, 100, &|| true);
+        assert!(found.hits.is_empty());
+        assert_eq!(found.files_searched, 0);
     }
 }

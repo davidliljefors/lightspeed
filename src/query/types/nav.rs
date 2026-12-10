@@ -14,9 +14,21 @@ impl Query<'_> {
     /// In-class declarations of what the identifier at `offset` names (out-of-line
     /// definitions map back to the declaration they implement).
     pub fn declarations(&self, path: &str, text: &str, offset: u32) -> Vec<SymbolId> {
+        let db = &self.idx.db;
         let mut out = Vec::new();
         for id in self.definition(path, text, offset) {
-            push_new(&mut out, self.idx.hier.canonical(id));
+            let c = self.idx.hier.canonical(id);
+            let s = db.symbol(c);
+            if s.kind == SymbolKind::Function && s.flags.contains(SymbolFlags::DEFINITION) {
+                let decls = self.linked_functions(c);
+                if !decls.is_empty() {
+                    for d in decls {
+                        push_new(&mut out, d);
+                    }
+                    continue;
+                }
+            }
+            push_new(&mut out, c);
         }
         out
     }
@@ -84,6 +96,11 @@ impl Query<'_> {
                     }
                     for c in r {
                         push_new(&mut out, c);
+                    }
+                } else if matches!(s.kind, SymbolKind::Constructor | SymbolKind::Destructor) {
+                    let c = self.idx.hier.canonical(id);
+                    if let Some(p) = db.symbol(c).parent {
+                        push_new(&mut out, self.idx.hier.canonical(p));
                     }
                 } else if s.kind == SymbolKind::EnumConstant {
                     if let Some(p) = s.parent {

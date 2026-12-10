@@ -122,6 +122,10 @@ pub struct Hierarchy {
     derived_ovr: FxHashMap<SymbolId, Vec<SymbolId>>,
     defs_ovr: FxHashMap<SymbolId, Vec<SymbolId>>,
     families_ovr: FxHashMap<FamilyId, Vec<SymbolId>>,
+    /// `base_name -> derived` classes that name `base_name` in a base-specifier.
+    by_base_name: FxHashMap<NameId, Vec<SymbolId>>,
+    /// `hash_bytes(last_segment(qualifier)) -> (def, qualifier)` for out-of-line definitions.
+    ool_by_tail: FxHashMap<u64, Vec<(SymbolId, NameId)>>,
     next_family: u32,
     pub stats: HierarchyStats,
 }
@@ -343,8 +347,9 @@ impl Hierarchy {
             }
         }
         let mut mark = vec![0u32; n];
-        // Virtual methods found so far, by name: an override candidate is one of these.
+        // Virtual methods found so far, by name and per class: an override candidate is one of these.
         let mut eff_by_name: FxHashMap<NameId, Vec<SymbolId>> = FxHashMap::default();
+        let mut class_eff: Vec<Vec<SymbolId>> = vec![Vec::new(); n];
         let (mut stamp, mut anc, mut stack) = (0u32, Vec::<SymbolId>::new(), Vec::<SymbolId>::new());
         for &c in &order {
             stamp += 1;
@@ -385,22 +390,43 @@ impl Hierarchy {
                         // exactly (typedef vs. alias), fall back to equal arity.
                         arity_cands.clear();
                         let mine = sig[m.index()];
-                        for &o in eff_by_name.get(&s.name).map_or(&[][..], |v| &v[..]) {
-                            let os = db.symbol(o);
-                            if os.kind == SymbolKind::Method
-                                && let Some(p) = os.parent
-                                && p != c
-                                && mark[p.index()] == stamp
-                            {
-                                match (mine, sig[o.index()]) {
-                                    (Some(a), Some(b)) if a != b => {
-                                        if a.0 == b.0 {
-                                            arity_cands.push(o);
+                        let by_name = eff_by_name.get(&s.name).map_or(&[][..], |v| &v[..]);
+                        if by_name.len() <= anc.len() * 4 {
+                            for &o in by_name {
+                                let os = db.symbol(o);
+                                if os.kind == SymbolKind::Method
+                                    && let Some(p) = os.parent
+                                    && p != c
+                                    && mark[p.index()] == stamp
+                                {
+                                    match (mine, sig[o.index()]) {
+                                        (Some(a), Some(b)) if a != b => {
+                                            if a.0 == b.0 {
+                                                arity_cands.push(o);
+                                            }
+                                        }
+                                        _ => {
+                                            dsu.union(m.index() as u32, o.index() as u32);
+                                            found = true;
                                         }
                                     }
-                                    _ => {
-                                        dsu.union(m.index() as u32, o.index() as u32);
-                                        found = true;
+                                }
+                            }
+                        } else {
+                            for &a in &anc {
+                                for &o in &class_eff[a.index()] {
+                                    if db.symbol(o).name == s.name {
+                                        match (mine, sig[o.index()]) {
+                                            (Some(a), Some(b)) if a != b => {
+                                                if a.0 == b.0 {
+                                                    arity_cands.push(o);
+                                                }
+                                            }
+                                            _ => {
+                                                dsu.union(m.index() as u32, o.index() as u32);
+                                                found = true;
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -418,6 +444,9 @@ impl Hierarchy {
                 eff[m.index()] = declared || found;
                 if eff[m.index()] {
                     eff_by_name.entry(s.name).or_default().push(m);
+                    if s.kind == SymbolKind::Method {
+                        class_eff[c.index()].push(m);
+                    }
                 }
             }
         }
@@ -461,6 +490,19 @@ impl Hierarchy {
         }
 
         let defs = Csr::build(n, canonical.iter().enumerate().filter_map(|(i, c)| c.map(|c| (c, SymbolId::from_usize(i)))));
+        let mut by_base_name: FxHashMap<NameId, Vec<SymbolId>> = FxHashMap::default();
+        for e in db.bases() {
+            let list = by_base_name.entry(e.base_name).or_default();
+            if list.last() != Some(&e.derived) {
+                list.push(e.derived);
+            }
+        }
+        let mut ool_by_tail: FxHashMap<u64, Vec<(SymbolId, NameId)>> = FxHashMap::default();
+        for &(def, q) in db.out_of_line() {
+            let qual = db.names.get(q);
+            let last = qual.rsplit("::").next().unwrap_or(qual);
+            ool_by_tail.entry(crate::base::hash::hash_bytes(last.as_bytes())).or_default().push((def, q));
+        }
         Self {
             bases,
             derived,
@@ -471,6 +513,8 @@ impl Hierarchy {
             derived_ovr: FxHashMap::default(),
             defs_ovr: FxHashMap::default(),
             families_ovr: FxHashMap::default(),
+            by_base_name,
+            ool_by_tail,
             next_family: nfam as u32,
             stats,
         }
@@ -483,42 +527,86 @@ impl Hierarchy {
     /// re-matched individually, so the cost does not depend on database size.
     pub fn patch(&mut self, db: &mut SymbolDb, old: std::ops::Range<usize>, new: std::ops::Range<usize>) {
         self.canonical.resize(db.len(), None);
-        for i in old.clone() {
-            let def = SymbolId::from_usize(i);
-            let Some(m) = self.canonical[i].take() else { continue };
-            self.defs_vec(m).retain(|&d| d != def);
-            if let Some(f) = db.symbol(def).family {
-                self.families_vec(f).retain(|&d| d != def);
-            }
-        }
         let records = |r: &std::ops::Range<usize>, db: &SymbolDb| -> Vec<SymbolId> {
             r.clone().map(SymbolId::from_usize).filter(|&s| db.symbol(s).kind.is_record()).collect()
         };
         let (old_recs, new_recs) = (records(&old, db), records(&new, db));
+        let is_old_def = |h: &Self, m: SymbolId| h.canonical.get(m.index()).copied().flatten().is_some_and(|c| c != m);
+        // Snapshot each old record's effective virtual methods before clearing `old`'s families.
+        let mut old_rec_eff: Vec<Vec<(NameId, SymbolKind, Option<(u16, u32)>, FamilyId)>> = vec![Vec::new(); old_recs.len()];
+        if !old_recs.is_empty() && old_recs.len() == new_recs.len() {
+            for i in old.clone() {
+                let sym = SymbolId::from_usize(i);
+                if is_old_def(self, sym) {
+                    continue;
+                }
+                let s = db.symbol(sym);
+                if let (Some(p), Some(f)) = (s.parent, s.family)
+                    && let Ok(idx) = old_recs.binary_search(&p)
+                {
+                    old_rec_eff[idx].push((s.name, s.kind, db.signature(sym).map(|sig| (sig.arity, sig.hash)), f));
+                }
+            }
+        }
+        let mut old_fams: FxHashSet<FamilyId> = FxHashSet::default();
+        for i in old.clone() {
+            let sym = SymbolId::from_usize(i);
+            if let Some(m) = self.canonical[i].take() {
+                self.defs_vec(m).retain(|&d| d != sym);
+            }
+            if let Some(f) = db.symbol_mut(sym).family.take() {
+                old_fams.insert(f);
+                self.families_vec(f).retain(|&d| d != sym);
+            }
+            for d in self.out_of_line_defs(sym).to_vec() {
+                if let Some(f) = db.symbol_mut(d).family.take() {
+                    old_fams.insert(f);
+                    self.families_vec(f).retain(|&x| x != d);
+                }
+            }
+        }
         if !old_recs.is_empty() || !new_recs.is_empty() {
-            self.patch_classes(db, &old_recs, &new_recs, &new);
+            self.patch_classes(db, &old_recs, &new_recs, &new, &old_fams, &old_rec_eff);
         }
         let mut scratch = OutOfLineScratch::default();
         let first = db.out_of_line().partition_point(|e| e.0.index() < new.start);
         let added: Vec<(SymbolId, NameId)> = db.out_of_line()[first..].to_vec();
-        for (def, q) in added {
+        for &(def, q) in &added {
+            let qual = db.names.get(q);
+            let last = qual.rsplit("::").next().unwrap_or(qual);
+            self.ool_by_tail.entry(crate::base::hash::hash_bytes(last.as_bytes())).or_default().push((def, q));
             self.match_def(db, def, q, &mut scratch);
         }
         // Definitions elsewhere whose class was replaced, or that can now find theirs.
         if !old_recs.is_empty() || !new_recs.is_empty() {
             let new_names: FxHashSet<NameId> = new_recs.iter().map(|&r| db.symbol(r).name).collect();
+            let mut touch_hashes: FxHashSet<u64> = FxHashSet::default();
+            for &r in old_recs.iter().chain(&new_recs) {
+                touch_hashes.insert(crate::base::hash::hash_bytes(db.name(r).as_bytes()));
+            }
             let mut relevant: FxHashMap<NameId, bool> = FxHashMap::default();
-            let todo: Vec<(SymbolId, NameId)> = db.out_of_line()[..first]
-                .iter()
-                .copied()
-                .filter(|&(def, q)| match self.canonical[def.index()] {
-                    Some(m) => db.is_dead(m),
-                    None => *relevant.entry(q).or_insert_with(|| {
-                        let qual = db.names.get(q);
-                        db.names.lookup(qual.rsplit("::").next().unwrap_or(qual)).is_some_and(|n| new_names.contains(&n))
-                    }),
-                })
-                .collect();
+            let mut todo: Vec<(SymbolId, NameId)> = Vec::new();
+            for h in touch_hashes {
+                let Some(list) = self.ool_by_tail.get_mut(&h) else { continue };
+                list.retain(|&(def, _)| !db.is_dead(def));
+                for &(def, q) in list.iter() {
+                    if def.index() >= new.start {
+                        continue;
+                    }
+                    let need = match self.canonical[def.index()] {
+                        Some(m) => db.is_dead(m),
+                        None => *relevant.entry(q).or_insert_with(|| {
+                            let qual = db.names.get(q);
+                            db.names.lookup(qual.rsplit("::").next().unwrap_or(qual)).is_some_and(|n| new_names.contains(&n))
+                        }),
+                    };
+                    if need {
+                        todo.push((def, q));
+                    }
+                }
+            }
+            todo.sort_unstable_by_key(|&(def, _)| def);
+            todo.dedup();
             for (def, q) in todo {
                 self.canonical[def.index()] = None;
                 if let Some(f) = db.symbol_mut(def).family.take() {
@@ -554,58 +642,164 @@ impl Hierarchy {
     }
 
     /// Class edges, the component of related classes, and its families.
-    fn patch_classes(&mut self, db: &mut SymbolDb, old_recs: &[SymbolId], new_recs: &[SymbolId], new: &std::ops::Range<usize>) {
+    fn patch_classes(
+        &mut self,
+        db: &mut SymbolDb,
+        old_recs: &[SymbolId],
+        new_recs: &[SymbolId],
+        new: &std::ops::Range<usize>,
+        old_fams: &FxHashSet<FamilyId>,
+        old_rec_eff: &[Vec<(NameId, SymbolKind, Option<(u16, u32)>, FamilyId)>],
+    ) {
         let live_rec = |db: &SymbolDb, c: SymbolId| !db.is_dead(c) && db.symbol(c).kind.is_record();
-        let mut seeds: FxHashSet<SymbolId> = new_recs.iter().copied().collect();
-        for &r in old_recs {
-            for b in self.bases(r).to_vec() {
-                self.derived_vec(b).retain(|&d| d != r);
-                seeds.insert(b);
+        let fresh_base_start = db.bases().partition_point(|e| e.derived.index() < new.start);
+        for e in &db.bases()[fresh_base_start..] {
+            if new.contains(&e.derived.index()) {
+                let list = self.by_base_name.entry(e.base_name).or_default();
+                if list.last() != Some(&e.derived) {
+                    list.push(e.derived);
+                }
             }
-            seeds.extend(self.derived(r).iter().copied());
+        }
+        let old_rec_bases: Vec<Vec<SymbolId>> = old_recs.iter().map(|&r| self.bases(r).to_vec()).collect();
+        let mut seeds: FxHashSet<SymbolId> = new_recs.iter().copied().collect();
+        let mut down_seeds: FxHashSet<SymbolId> = new_recs.iter().copied().collect();
+        let mut old_up_seeds: Vec<SymbolId> = Vec::new();
+        let mut old_multi_base = false;
+        for (idx, &r) in old_recs.iter().enumerate() {
+            let ob = &old_rec_bases[idx];
+            old_multi_base |= ob.len() > 1;
+            for &b in ob {
+                if !db.is_dead(b) {
+                    self.derived_vec(b).retain(|&d| d != r);
+                    old_up_seeds.push(b);
+                    seeds.insert(b);
+                }
+            }
+            for &d in self.derived(r) {
+                down_seeds.insert(d);
+                seeds.insert(d);
+            }
             self.bases_ovr.insert(r, Vec::new());
             self.derived_ovr.insert(r, Vec::new());
         }
 
-        // Re-resolve every base specifier that can have changed.
-        let new_names: FxHashSet<NameId> = new_recs.iter().map(|&r| db.symbol(r).name).collect();
+        // Re-resolve only base specifiers that name a touched class or belong to a new class.
+        let mut touched_names: FxHashSet<NameId> = FxHashSet::default();
+        for &r in old_recs.iter().chain(new_recs) {
+            touched_names.insert(db.symbol(r).name);
+        }
+        let mut cand_derived: Vec<SymbolId> = new_recs.to_vec();
+        for &name in &touched_names {
+            if let Some(list) = self.by_base_name.get_mut(&name) {
+                list.retain(|&d| !db.is_dead(d));
+                cand_derived.extend(list.iter().copied());
+            }
+        }
+        cand_derived.sort_unstable();
+        cand_derived.dedup();
+
         let mut chain = Vec::new();
         let mut updates: Vec<(usize, Option<SymbolId>)> = Vec::new();
-        let mut changed: FxHashSet<SymbolId> = FxHashSet::default();
-        for (i, e) in db.bases().iter().enumerate() {
-            let fresh = new.contains(&e.derived.index());
-            if !(fresh || e.base.is_some_and(|b| db.is_dead(b)) || new_names.contains(&e.base_name)) {
-                continue;
+        let mut changed: Vec<(SymbolId, usize, usize)> = Vec::new();
+        let bases_slice = db.bases();
+        for d in cand_derived {
+            let lo = bases_slice.partition_point(|e| e.derived < d);
+            let mut hi = lo;
+            let fresh = new.contains(&d.index());
+            let mut d_changed = fresh;
+            while let Some(e) = bases_slice.get(hi).filter(|e| e.derived == d) {
+                if fresh || e.base.is_some_and(|b| db.is_dead(b)) || touched_names.contains(&e.base_name) {
+                    let r = resolve_base(db, e, &mut chain);
+                    if fresh || r != e.base {
+                        updates.push((hi, r));
+                        d_changed = true;
+                    }
+                }
+                hi += 1;
             }
-            let r = resolve_base(db, e, &mut chain);
-            if fresh || r != e.base {
-                updates.push((i, r));
-                changed.insert(e.derived);
+            if d_changed {
+                changed.push((d, lo, hi));
             }
         }
         for (i, r) in updates {
             db.bases_mut()[i].base = r;
         }
-        if !changed.is_empty() {
-            let mut lists: FxHashMap<SymbolId, Vec<SymbolId>> = changed.iter().map(|&d| (d, Vec::new())).collect();
-            for e in db.bases() {
-                if let (Some(l), Some(b)) = (lists.get_mut(&e.derived), e.base) {
-                    l.push(b);
-                }
+        let remap = |id: SymbolId| old_recs.binary_search(&id).map_or(id, |k| new_recs[k]);
+        let mut external_edges_isomorphic = !old_recs.is_empty()
+            && old_recs.len() == new_recs.len()
+            && old_recs.iter().zip(new_recs).all(|(&o, &n)| db.symbol(o).name == db.symbol(n).name);
+        for (d, lo, hi) in changed {
+            let list: Vec<SymbolId> = db.bases()[lo..hi].iter().filter_map(|e| e.base).collect();
+            let ob = self.bases(d).to_vec();
+            if !new.contains(&d.index()) && external_edges_isomorphic {
+                external_edges_isomorphic &= ob.len() == list.len() && ob.iter().zip(&list).all(|(&o, &n)| remap(o) == n);
             }
-            for (d, list) in lists {
-                for b in self.bases(d).to_vec() {
+            old_multi_base |= ob.len() > 1;
+            for b in ob {
+                if !db.is_dead(b) {
                     self.derived_vec(b).retain(|&x| x != d);
+                    old_up_seeds.push(b);
+                    seeds.insert(b);
                 }
-                for &b in &list {
-                    self.derived_vec(b).push(d);
-                }
-                self.bases_ovr.insert(d, list);
-                seeds.insert(d);
             }
+            for &b in &list {
+                self.derived_vec(b).push(d);
+            }
+            self.bases_ovr.insert(d, list);
+            down_seeds.insert(d);
+            seeds.insert(d);
         }
 
-        // The classes connected to the changed ones are the only ones whose families can differ.
+        if external_edges_isomorphic
+            && (0..old_recs.len()).all(|k| {
+                let nb = self.bases(new_recs[k]);
+                old_rec_bases[k].len() == nb.len() && old_rec_bases[k].iter().zip(nb).all(|(&o, &n)| remap(o) == n)
+            })
+            && self.try_preserve_virtual_interface(db, new_recs, old_rec_eff)
+        {
+            return;
+        }
+
+        // Try downward-only recomputation first: if no ancestor family can split, only
+        // `down` (classes derived from the edited ones) needs to be recomputed.
+        let mut down: Vec<SymbolId> = Vec::new();
+        let mut down_set: FxHashSet<SymbolId> = FxHashSet::default();
+        let mut stack: Vec<SymbolId> = down_seeds.into_iter().filter(|&c| live_rec(db, c)).collect();
+        while let Some(c) = stack.pop() {
+            if !down_set.insert(c) {
+                continue;
+            }
+            down.push(c);
+            stack.extend(self.derived(c).iter().copied().filter(|&x| live_rec(db, x) && !down_set.contains(&x)));
+        }
+        down.sort_unstable();
+
+        let mut up: Vec<SymbolId> = Vec::new();
+        let mut up_set: FxHashSet<SymbolId> = FxHashSet::default();
+        let mut up_stack: Vec<SymbolId> = down.iter().flat_map(|&c| self.bases(c).iter().copied()).filter(|&b| !down_set.contains(&b) && live_rec(db, b)).collect();
+        while let Some(a) = up_stack.pop() {
+            if !up_set.insert(a) {
+                continue;
+            }
+            up.push(a);
+            up_stack.extend(self.bases(a).iter().copied().filter(|&b| !down_set.contains(&b) && live_rec(db, b) && !up_set.contains(&b)));
+        }
+
+        let mut anc_all = up_set.clone();
+        let mut old_stack: Vec<SymbolId> = old_up_seeds.into_iter().filter(|&b| !down_set.contains(&b) && live_rec(db, b)).collect();
+        while let Some(a) = old_stack.pop() {
+            if !anc_all.insert(a) {
+                continue;
+            }
+            old_stack.extend(self.bases(a).iter().copied().filter(|&b| !down_set.contains(&b) && live_rec(db, b) && !anc_all.contains(&b)));
+        }
+
+        if self.can_patch_down(db, &down, &anc_all, old_fams, old_multi_base) && self.recompute_families_down(db, &down, &up) {
+            return;
+        }
+
+        // Fallback: full undirected connected component.
         let mut comp: Vec<SymbolId> = Vec::new();
         let mut seen: FxHashSet<SymbolId> = FxHashSet::default();
         let mut stack: Vec<SymbolId> = seeds.into_iter().filter(|&c| live_rec(db, c)).collect();
@@ -618,6 +812,386 @@ impl Hierarchy {
         }
         comp.sort_unstable();
         self.recompute_families(db, &comp);
+    }
+
+    /// When `new_recs` have the exact same effective virtual methods and bases as
+    /// `old_recs`, transfers each `FamilyId` in place without visiting subclasses.
+    fn try_preserve_virtual_interface(
+        &mut self,
+        db: &mut SymbolDb,
+        new_recs: &[SymbolId],
+        old_rec_eff: &[Vec<(NameId, SymbolKind, Option<(u16, u32)>, FamilyId)>],
+    ) -> bool {
+        let is_def = |h: &Self, m: SymbolId| h.canonical.get(m.index()).copied().flatten().is_some_and(|c| c != m);
+        let live_rec = |db: &SymbolDb, c: SymbolId| !db.is_dead(c) && db.symbol(c).kind.is_record();
+        let new_set: FxHashSet<SymbolId> = new_recs.iter().copied().collect();
+        let mut up: Vec<SymbolId> = Vec::new();
+        let mut up_set: FxHashSet<SymbolId> = FxHashSet::default();
+        let mut up_stack: Vec<SymbolId> = new_recs.iter().flat_map(|&c| self.bases(c).iter().copied()).filter(|&b| !new_set.contains(&b) && live_rec(db, b)).collect();
+        while let Some(a) = up_stack.pop() {
+            if !up_set.insert(a) {
+                continue;
+            }
+            up.push(a);
+            up_stack.extend(self.bases(a).iter().copied().filter(|&b| !new_set.contains(&b) && live_rec(db, b) && !up_set.contains(&b)));
+        }
+
+        let mut indeg: FxHashMap<SymbolId, u32> = new_recs
+            .iter()
+            .map(|&c| (c, self.bases(c).iter().filter(|b| new_set.contains(b)).count() as u32))
+            .collect();
+        let mut order: Vec<SymbolId> = new_recs.iter().copied().filter(|c| indeg[c] == 0).collect();
+        let mut head = 0;
+        while head < order.len() {
+            let c = order[head];
+            head += 1;
+            for &d in self.derived(c) {
+                if let Some(x) = indeg.get_mut(&d)
+                    && *x > 0
+                {
+                    *x -= 1;
+                    if *x == 0 {
+                        order.push(d);
+                    }
+                }
+            }
+        }
+        if order.len() < new_recs.len() {
+            return false;
+        }
+
+        let mut dtor_of: FxHashMap<SymbolId, SymbolId> = FxHashMap::default();
+        let mut eff: FxHashSet<SymbolId> = FxHashSet::default();
+        let mut eff_by_name: FxHashMap<NameId, Vec<SymbolId>> = FxHashMap::default();
+        for &a in &up {
+            for &m in db.children(a) {
+                if is_def(self, m) {
+                    continue;
+                }
+                let s = db.symbol(m);
+                if s.kind == SymbolKind::Destructor {
+                    dtor_of.entry(a).or_insert(m);
+                }
+                if s.family.is_some() {
+                    eff.insert(m);
+                    if s.kind == SymbolKind::Method {
+                        eff_by_name.entry(s.name).or_default().push(m);
+                    }
+                }
+            }
+        }
+        for &c in new_recs {
+            if let Some(&d) = db.children(c).iter().find(|&&m| !is_def(self, m) && db.symbol(m).kind == SymbolKind::Destructor) {
+                dtor_of.insert(c, d);
+            }
+        }
+
+        let mut assignments: Vec<(SymbolId, FamilyId)> = Vec::new();
+        let (mut anc, mut anc_set, mut stack) = (Vec::<SymbolId>::new(), FxHashSet::<SymbolId>::default(), Vec::<SymbolId>::new());
+        for &c in &order {
+            let idx = new_recs.binary_search(&c).unwrap();
+            anc.clear();
+            anc_set.clear();
+            stack.clear();
+            anc_set.insert(c);
+            stack.push(c);
+            while let Some(x) = stack.pop() {
+                for &b in self.bases(x) {
+                    if anc_set.insert(b) {
+                        anc.push(b);
+                        stack.push(b);
+                    }
+                }
+            }
+            let mut cur_eff = Vec::new();
+            for &m in db.children(c) {
+                let s = db.symbol(m);
+                if is_def(self, m) || s.flags.contains(SymbolFlags::STATIC) {
+                    continue;
+                }
+                let declared = s.flags.is_virtual_like();
+                let mut found = false;
+                let sig = db.signature(m).map(|sig| (sig.arity, sig.hash));
+                match s.kind {
+                    SymbolKind::Destructor => {
+                        found = anc.iter().any(|a| dtor_of.get(a).is_some_and(|d| eff.contains(d)));
+                    }
+                    SymbolKind::Method if !anc.is_empty() => {
+                        let mut arity_hit = false;
+                        for &o in eff_by_name.get(&s.name).map_or(&[][..], |v| &v[..]) {
+                            let os = db.symbol(o);
+                            if os.kind == SymbolKind::Method
+                                && let Some(p) = os.parent
+                                && p != c
+                                && anc_set.contains(&p)
+                            {
+                                match (sig, db.signature(o).map(|s| (s.arity, s.hash))) {
+                                    (Some(a), Some(b)) if a != b => arity_hit |= a.0 == b.0,
+                                    _ => found = true,
+                                }
+                            }
+                        }
+                        if !found && s.flags.contains(SymbolFlags::OVERRIDE) {
+                            found = arity_hit;
+                        }
+                    }
+                    SymbolKind::Method => {}
+                    _ => continue,
+                }
+                if declared || found {
+                    eff.insert(m);
+                    eff_by_name.entry(s.name).or_default().push(m);
+                    cur_eff.push((m, s.name, s.kind, sig));
+                }
+            }
+            let want = &old_rec_eff[idx];
+            if cur_eff.len() != want.len() || cur_eff.iter().zip(want).any(|(&(_, n, k, s), &(wn, wk, ws, _))| (n, k, s) != (wn, wk, ws)) {
+                return false;
+            }
+            for (&(m, ..), &(.., f)) in cur_eff.iter().zip(want) {
+                assignments.push((m, f));
+            }
+        }
+
+        for (m, f) in assignments {
+            db.symbol_mut(m).family = Some(f);
+            self.families_vec(f).push(m);
+        }
+        true
+    }
+
+    /// True when no family in `anc_all` could have been bridged by `old` or `down`
+    /// and then split when `old` or `down` changes.
+    fn can_patch_down(&self, db: &SymbolDb, down: &[SymbolId], anc_all: &FxHashSet<SymbolId>, old_fams: &FxHashSet<FamilyId>, old_multi_base: bool) -> bool {
+        if old_multi_base {
+            return false;
+        }
+        if down.iter().any(|&c| self.bases(c).len() > 1) || anc_all.iter().any(|&a| self.bases(a).len() > 1) {
+            return false;
+        }
+        let is_def = |m: SymbolId| self.canonical.get(m.index()).copied().flatten().is_some_and(|c| c != m);
+        let mut touched: FxHashSet<FamilyId> = old_fams.clone();
+        for &c in down {
+            for &m in db.children(c) {
+                if !is_def(m)
+                    && let Some(f) = db.symbol(m).family
+                {
+                    touched.insert(f);
+                }
+            }
+        }
+        if touched.is_empty() {
+            return true;
+        }
+        // Under single inheritance, a family in `anc_all` can only split if an ancestor had two
+        // methods in the same family or two ancestor methods in the family had different signatures.
+        let mut fam_sig: FxHashMap<FamilyId, (SymbolKind, Option<(u16, u32)>)> = FxHashMap::default();
+        for &a in anc_all {
+            let mut seen_in_class: FxHashSet<FamilyId> = FxHashSet::default();
+            for &m in db.children(a) {
+                if is_def(m) {
+                    continue;
+                }
+                let Some(f) = db.symbol(m).family.filter(|f| touched.contains(f)) else { continue };
+                if !seen_in_class.insert(f) {
+                    return false;
+                }
+                let sig = (db.symbol(m).kind, db.signature(m).map(|s| (s.arity, s.hash)));
+                if let Some(&prev) = fam_sig.get(&f)
+                    && prev.0 == SymbolKind::Method
+                    && prev != sig
+                {
+                    return false;
+                }
+                fam_sig.insert(f, sig);
+            }
+        }
+        true
+    }
+
+    /// Recomputes virtual families for `down` (closed under `derived`), treating
+    /// `up` (strict ancestors of `down`) as read-only roots.
+    fn recompute_families_down(&mut self, db: &mut SymbolDb, down: &[SymbolId], up: &[SymbolId]) -> bool {
+        if down.is_empty() {
+            return true;
+        }
+        let is_def = |h: &Self, m: SymbolId| h.canonical.get(m.index()).copied().flatten().is_some_and(|c| c != m);
+        let down_set: FxHashSet<SymbolId> = down.iter().copied().collect();
+        let mut indeg: FxHashMap<SymbolId, u32> = down
+            .iter()
+            .map(|&c| (c, self.bases(c).iter().filter(|b| down_set.contains(b)).count() as u32))
+            .collect();
+        let mut order: Vec<SymbolId> = down.iter().copied().filter(|c| indeg[c] == 0).collect();
+        let mut head = 0;
+        while head < order.len() {
+            let c = order[head];
+            head += 1;
+            for &d in self.derived(c) {
+                if let Some(x) = indeg.get_mut(&d)
+                    && *x > 0
+                {
+                    *x -= 1;
+                    if *x == 0 {
+                        order.push(d);
+                    }
+                }
+            }
+        }
+        if order.len() < down.len() {
+            let done: FxHashSet<SymbolId> = order.iter().copied().collect();
+            order.extend(down.iter().copied().filter(|c| !done.contains(c)));
+        }
+
+        let mut dtor_of: FxHashMap<SymbolId, SymbolId> = FxHashMap::default();
+        let mut dsu = MapDsu::default();
+        let mut eff: FxHashSet<SymbolId> = FxHashSet::default();
+        let mut eff_by_name: FxHashMap<NameId, Vec<SymbolId>> = FxHashMap::default();
+        for &a in up {
+            for &m in db.children(a) {
+                if is_def(self, m) {
+                    continue;
+                }
+                let s = db.symbol(m);
+                if s.kind == SymbolKind::Destructor {
+                    dtor_of.entry(a).or_insert(m);
+                }
+                if s.family.is_some() {
+                    eff.insert(m);
+                    if s.kind == SymbolKind::Method {
+                        eff_by_name.entry(s.name).or_default().push(m);
+                    }
+                }
+            }
+        }
+        for &c in down {
+            if let Some(&d) = db.children(c).iter().find(|&&m| !is_def(self, m) && db.symbol(m).kind == SymbolKind::Destructor) {
+                dtor_of.insert(c, d);
+            }
+        }
+
+        let mut down_eff: Vec<SymbolId> = Vec::new();
+        let (mut anc, mut anc_set, mut stack) = (Vec::<SymbolId>::new(), FxHashSet::<SymbolId>::default(), Vec::<SymbolId>::new());
+        let mut arity_cands: Vec<SymbolId> = Vec::new();
+        for &c in &order {
+            anc.clear();
+            anc_set.clear();
+            stack.clear();
+            anc_set.insert(c);
+            stack.push(c);
+            while let Some(x) = stack.pop() {
+                for &b in self.bases(x) {
+                    if anc_set.insert(b) {
+                        anc.push(b);
+                        stack.push(b);
+                    }
+                }
+            }
+            for &m in db.children(c) {
+                let s = db.symbol(m);
+                if is_def(self, m) || s.flags.contains(SymbolFlags::STATIC) {
+                    continue;
+                }
+                let declared = s.flags.is_virtual_like();
+                let mut found = false;
+                match s.kind {
+                    SymbolKind::Destructor => {
+                        for a in &anc {
+                            if let Some(&d) = dtor_of.get(a)
+                                && eff.contains(&d)
+                            {
+                                dsu.union(m, d);
+                                found = true;
+                            }
+                        }
+                    }
+                    SymbolKind::Method if !anc.is_empty() => {
+                        arity_cands.clear();
+                        let mine = db.signature(m).map(|s| (s.arity, s.hash));
+                        for &o in eff_by_name.get(&s.name).map_or(&[][..], |v| &v[..]) {
+                            let os = db.symbol(o);
+                            if os.kind == SymbolKind::Method
+                                && let Some(p) = os.parent
+                                && p != c
+                                && anc_set.contains(&p)
+                            {
+                                match (mine, db.signature(o).map(|s| (s.arity, s.hash))) {
+                                    (Some(a), Some(b)) if a != b => {
+                                        if a.0 == b.0 {
+                                            arity_cands.push(o);
+                                        }
+                                    }
+                                    _ => {
+                                        dsu.union(m, o);
+                                        found = true;
+                                    }
+                                }
+                            }
+                        }
+                        if !found && s.flags.contains(SymbolFlags::OVERRIDE) {
+                            for &o in &arity_cands {
+                                dsu.union(m, o);
+                                found = true;
+                            }
+                        }
+                    }
+                    SymbolKind::Method => {}
+                    _ => continue,
+                }
+                if declared || found {
+                    eff.insert(m);
+                    down_eff.push(m);
+                    eff_by_name.entry(s.name).or_default().push(m);
+                }
+            }
+        }
+
+        let mut root_up_fam: FxHashMap<SymbolId, FamilyId> = FxHashMap::default();
+        for &a in up {
+            for &m in db.children(a) {
+                if !is_def(self, m)
+                    && let Some(f) = db.symbol(m).family
+                {
+                    let r = dsu.find(m);
+                    if let Some(&prev) = root_up_fam.get(&r)
+                        && prev != f
+                    {
+                        return false;
+                    }
+                    root_up_fam.insert(r, f);
+                }
+            }
+        }
+
+        let members: Vec<SymbolId> = down.iter().flat_map(|&c| db.children(c).iter().copied()).collect();
+        for m in members {
+            if is_def(self, m) {
+                continue;
+            }
+            if let Some(f) = db.symbol_mut(m).family.take() {
+                self.families_vec(f).retain(|&x| x != m);
+                for d in self.out_of_line_defs(m).to_vec() {
+                    db.symbol_mut(d).family = None;
+                    self.families_vec(f).retain(|&x| x != d);
+                }
+            }
+        }
+
+        down_eff.sort_unstable();
+        let mut fam_of_root: FxHashMap<SymbolId, FamilyId> = root_up_fam;
+        for m in down_eff {
+            let root = dsu.find(m);
+            let f = *fam_of_root.entry(root).or_insert_with(|| {
+                self.next_family += 1;
+                FamilyId::from_usize(self.next_family as usize - 1)
+            });
+            db.symbol_mut(m).family = Some(f);
+            self.families_vec(f).push(m);
+            for d in self.out_of_line_defs(m).to_vec() {
+                db.symbol_mut(d).family = Some(f);
+                self.families_vec(f).push(d);
+            }
+        }
+        true
     }
 
     /// Redoes the virtual families of `comp`, a set of classes closed under
