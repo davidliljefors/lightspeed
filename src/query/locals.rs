@@ -6,7 +6,7 @@
 use super::types::matching_fwd;
 use super::{Query, ident_at, sig_tokens};
 use crate::lexer::{Keyword, Token, TokenKind as K};
-use crate::symbols::SymbolId;
+use crate::symbols::{SymbolFlags, SymbolId};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum LocalKind {
@@ -309,10 +309,10 @@ impl Query<'_> {
         })
     }
 
-    /// Kind of local each token of the file is bound to (`None` for everything else), and
-    /// whether the token is its declaration, restricted to functions overlapping `[lo, hi)`.
-    /// One pass per function.
-    pub(super) fn local_kinds(&self, toks: &[Token], text: &str, path: &str, lo: u32, hi: u32) -> Vec<Option<(LocalKind, bool)>> {
+    /// Kind of local each token of the file is bound to (`None` for everything else), whether
+    /// the token is its declaration, and whether that declaration is unused in its function body,
+    /// restricted to functions overlapping `[lo, hi)`. One pass per function.
+    pub(super) fn local_kinds(&self, toks: &[Token], text: &str, path: &str, lo: u32, hi: u32) -> Vec<Option<(LocalKind, bool, bool)>> {
         let mut kinds = vec![None; toks.len()];
         self.template_kinds(toks, text, path, lo, hi, &mut kinds);
         let (db, Some(fi)) = (&self.idx.db, self.idx.file_index(path)) else { return kinds };
@@ -323,13 +323,20 @@ impl Query<'_> {
         // Outer functions first, so a nested one (a local class's method) overrides them.
         funcs.sort_by_key(|&id| std::cmp::Reverse(db.symbol(id).extent_end - db.symbol(id).extent_start));
         for f in funcs {
+            let has_body = db.symbol(f).flags.contains(SymbolFlags::DEFINITION);
             if let Some((decls, occ)) = self.bind_function(toks, text, f, None, None) {
-                let mut names: Vec<usize> = decls.iter().map(|d| d.name).collect();
-                names.sort_unstable();
+                let mut used = vec![false; decls.len()];
+                for &(tok, b) in &occ {
+                    if let Some(b) = b && tok != decls[b].name {
+                        used[b] = true;
+                    }
+                }
                 for (tok, b) in occ {
                     if let Some(b) = b {
                         let kind = if decls[b].param { LocalKind::Param } else { LocalKind::Variable };
-                        kinds[tok] = Some((kind, names.binary_search(&tok).is_ok()));
+                        let is_decl = tok == decls[b].name;
+                        let is_unused = has_body && is_decl && !used[b];
+                        kinds[tok] = Some((kind, is_decl, is_unused));
                     }
                 }
             }
@@ -532,7 +539,7 @@ impl Query<'_> {
             }
         }
         if let Some((_, function)) = best {
-            self.collect_function_locals(&toks, text, function, stop_tok, prefix, &mut seen, &mut out);
+            self.collect_function_locals(path, &toks, text, function, stop_tok, prefix, &mut seen, &mut out);
         }
 
         // 2. Enclosing template parameters, innermost first.
@@ -570,6 +577,7 @@ impl Query<'_> {
 
     fn collect_function_locals(
         &self,
+        path: &str,
         toks: &[Token],
         text: &str,
         function: SymbolId,
@@ -734,11 +742,25 @@ impl Query<'_> {
             if !name.starts_with(prefix) || !seen.insert(name.to_owned()) {
                 continue;
             }
-            let detail = if d.decl_start == d.ty_end {
+            let is_auto = toks[d.ty_start..d.ty_end].iter().any(|t| t.text(text) == "auto");
+            let mut detail = if d.decl_start == d.ty_end {
                 squash(span(d.ty_start, d.end))
             } else {
                 format!("{} {}", squash(span(d.ty_start, d.ty_end)), squash(span(d.decl_start, d.end)))
             };
+            if is_auto {
+                let decl_off = if d.binding { toks[d.ty_start].start } else { toks[d.name].start };
+                if let Some((base, ptr)) = self.local_type_with_ptr(path, text, name, decl_off) {
+                    if d.binding {
+                        detail = if ptr > 0 { format!("{base}{}", "*".repeat(ptr as usize)) } else { base };
+                    } else {
+                        let explicit_stars = toks[d.ty_start..d.name].iter().filter(|t| t.kind == K::Star).count();
+                        let extra_stars = (ptr as usize).saturating_sub(explicit_stars);
+                        let rep = if extra_stars > 0 { format!("{base}{}", "*".repeat(extra_stars)) } else { base };
+                        detail = replace_auto_word(&detail, &rep);
+                    }
+                }
+            }
             out.push(LocalCompletion {
                 name: name.to_owned(),
                 kind: if d.param { LocalKind::Param } else { LocalKind::Variable },
@@ -746,6 +768,25 @@ impl Query<'_> {
             });
         }
     }
+}
+
+fn replace_auto_word(s: &str, replacement: &str) -> String {
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i + 4 <= b.len() {
+        if &b[i..i + 4] == b"auto"
+            && (i == 0 || !super::is_ident_byte(b[i - 1]))
+            && (i + 4 == b.len() || !super::is_ident_byte(b[i + 4]))
+        {
+            let mut out = String::with_capacity(s.len() - 4 + replacement.len());
+            out.push_str(&s[..i]);
+            out.push_str(replacement);
+            out.push_str(&s[i + 4..]);
+            return out;
+        }
+        i += 1;
+    }
+    replacement.to_owned()
 }
 
 /// Whether a template declaration/definition starting at `start` (indexed through `end`)

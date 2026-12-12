@@ -170,7 +170,7 @@ impl Server {
         if !defer {
             self.refresh_stale_target(params);
         }
-        if method == "textDocument/documentLink"
+        if matches!(method, "textDocument/documentLink" | "textDocument/definition" | "textDocument/hover")
             && let Some(path) = params["textDocument"]["uri"].as_str().and_then(uri_to_path)
         {
             self.warm_doc_if_needed(&path);

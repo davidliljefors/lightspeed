@@ -154,7 +154,7 @@ impl<'a> Emitter<'a> {
     }
 
     /// Pretends the source had nothing between the last emitted token and 	oks[next].
-    fn rejoin(&mut self, next: &Token) {
+    pub(super) fn rejoin(&mut self, next: &Token) {
         self.last_end = Some(next.start);
     }
 
@@ -329,12 +329,17 @@ impl Query<'_> {
         }
         let class = smallest(&|k| k.is_record())?;
         let missing: Vec<SymbolId> = db.children(class).iter().copied().filter(|&c| db.symbol(c).file == db.symbol(class).file && self.is_unimplemented(c)).collect();
-        if missing.len() < 2 {
+        if missing.is_empty() {
             return None;
         }
         let inserts = self.implement(&missing);
         let target = inserts.first()?.file;
-        let title = format!("Implement {} missing members of '{}' in {}", missing.len(), db.name(class), idx.files[target].path.rsplit('/').next().unwrap_or(""));
+        let fname = idx.files[target].path.rsplit('/').next().unwrap_or("");
+        let title = if missing.len() == 1 {
+            format!("Implement '{}' in {}", db.qualified_name(missing[0]), fname)
+        } else {
+            format!("Implement {} missing members of '{}' in {}", missing.len(), db.name(class), fname)
+        };
         Some(Implementation { title, inserts, replaces: Vec::new() })
     }
 
@@ -358,11 +363,16 @@ impl Query<'_> {
         }
         let class = smallest(&|k| k.is_record())?;
         let missing: Vec<SymbolId> = db.children(class).iter().copied().filter(|&c| db.symbol(c).file == db.symbol(class).file && self.is_unimplemented(c)).collect();
-        if missing.len() < 2 {
+        if missing.is_empty() {
             return None;
         }
         let target = self.target_file(missing[0], &self.siblings(missing[0]))?;
-        Some(format!("Implement {} missing members of '{}' in {}", missing.len(), db.name(class), idx.files[target].path.rsplit('/').next().unwrap_or("")))
+        let fname = idx.files[target].path.rsplit('/').next().unwrap_or("");
+        if missing.len() == 1 {
+            Some(format!("Implement '{}' in {}", db.qualified_name(missing[0]), fname))
+        } else {
+            Some(format!("Implement {} missing members of '{}' in {}", missing.len(), db.name(class), fname))
+        }
     }
 
     /// A function declaration without a body or any definition elsewhere, that belongs in a source file.

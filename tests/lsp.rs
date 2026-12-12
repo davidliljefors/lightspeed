@@ -786,9 +786,9 @@ fn semantic_tokens_over_rpc() {
     assert_eq!(find(4, 17).3, "function");
     // Locals and parameters win over same-named members.
     assert_eq!(find(2, 12).3, "parameter");
-    // Only the declaration carries the `declaration` bit; uses do not.
+    // Only the declaration carries the `declaration` bit; uses do not. Unused `x` also gets `unused` (16).
     assert_eq!((find(2, 12).4, find(4, 2).4), (8, 0));
-    assert_eq!((find(3, 14).4, find(6, 19).4, find(6, 35).4), (8, 8, 0));
+    assert_eq!((find(3, 14).4, find(6, 19).4, find(6, 35).4), (8 | 16, 8, 0));
     assert_eq!((find(4, 4).4, find(4, 17).4), (4, 0), "uses of members: run is pure virtual, f is a use");
     assert_eq!(find(3, 14).3, "variable");
     assert_eq!(find(4, 2).3, "parameter");
@@ -5041,22 +5041,22 @@ fn completion_includes_locals_params_and_ranks_with_sort_text() {
     let find = |lbl: &str| items.iter().find(|i| i["label"] == lbl);
     let local = find("local_var").expect("local_var missing");
     assert_eq!(local["kind"], 6, "{local}");
-    assert_eq!(local["sortText"], "0_local_var", "{local}");
+    assert!(local["sortText"].as_str().unwrap().starts_with("0_"), "{local}");
     assert!(local["detail"].as_str().unwrap_or("").contains("double"), "shadowing inner local must win: {local}");
     assert_eq!(items.iter().filter(|i| i["label"] == "local_var").count(), 1, "shadowed local must be deduplicated");
     let param = find("param_var").expect("param_var missing");
     assert_eq!(param["kind"], 6, "{param}");
-    assert_eq!(param["sortText"], "0_param_var", "{param}");
+    assert!(param["sortText"].as_str().unwrap().starts_with("0_"), "{param}");
     let bind = find("bind_var").expect("structured binding bind_var missing");
     assert_eq!(bind["kind"], 6, "{bind}");
-    assert_eq!(bind["sortText"], "0_bind_var", "{bind}");
+    assert!(bind["sortText"].as_str().unwrap().starts_with("0_"), "{bind}");
     assert!(find("gone_var").is_none(), "out-of-scope local must not appear");
 
     // Direct member (tier 1) vs base member (tier 2) vs local/param (tier 0).
     let member = find("member_var").expect("member_var missing");
     let base = find("base_var").expect("base_var missing");
-    assert_eq!(member["sortText"], "1_member_var", "{member}");
-    assert_eq!(base["sortText"], "2_base_var", "{base}");
+    assert!(member["sortText"].as_str().unwrap().starts_with("1_"), "{member}");
+    assert!(base["sortText"].as_str().unwrap().starts_with("2_"), "{base}");
     assert!(local["sortText"].as_str().unwrap() < member["sortText"].as_str().unwrap());
     assert!(member["sortText"].as_str().unwrap() < base["sortText"].as_str().unwrap());
 
@@ -5065,21 +5065,21 @@ fn completion_includes_locals_params_and_ranks_with_sort_text() {
     c.change(&a, &edited_g);
     let rg = comp_at(&mut c, &edited_g, "    g\n", 5);
     let g_item = rg["result"]["items"].as_array().unwrap().iter().find(|i| i["label"] == "global_var").expect("global_var missing");
-    assert_eq!(g_item["sortText"], "3_global_var", "{g_item}");
+    assert!(g_item["sortText"].as_str().unwrap().starts_with("3_"), "{g_item}");
     assert!(base["sortText"].as_str().unwrap() < g_item["sortText"].as_str().unwrap());
 
     // Template parameter in scope inside `tmpl_fn`.
     let rt = comp_at(&mut c, &edited_g, "  T\n", 3);
     let tp = rt["result"]["items"].as_array().unwrap().iter().find(|i| i["label"] == "TParam").expect("TParam missing");
     assert_eq!(tp["kind"], 25, "{tp}");
-    assert_eq!(tp["sortText"], "0_TParam", "{tp}");
+    assert!(tp["sortText"].as_str().unwrap().starts_with("0_"), "{tp}");
 
     // Unclosed function body mid-edit still completes parameters & locals, and never leaks locals after `.`.
     let unclosed = "struct Box { int field; };\nvoid f(int alpha) { int beta = 1; Box bx; bx.f; al";
     c.change(&a, unclosed);
     let ru = comp_at(&mut c, unclosed, "; al", 4);
     let u_items = ru["result"]["items"].as_array().unwrap();
-    assert!(u_items.iter().any(|i| i["label"] == "alpha" && i["kind"] == 6 && i["sortText"] == "0_alpha"), "{u_items:?}");
+    assert!(u_items.iter().any(|i| i["label"] == "alpha" && i["kind"] == 6 && i["sortText"].as_str().unwrap_or("").starts_with("0_")), "{u_items:?}");
 
     // Member access `bx.` must NOT include local `alpha` or `beta`.
     let rm = comp_at(&mut c, unclosed, "bx.", 3);
@@ -5239,13 +5239,13 @@ fn completion_dedupes_overloads_with_count_and_keeps_distinct_namespace_globals(
     // `tick` overrides `Base::tick` cleanly with tier 1 and NO spurious `(+1 overload)`.
     let ticks: Vec<&Value> = items.iter().filter(|i| i["label"] == "tick").collect();
     assert_eq!(ticks.len(), 1, "overridden method must be deduplicated: {ticks:?}");
-    assert_eq!(ticks[0]["sortText"], "1_tick", "override must rank as tier 1: {}", ticks[0]);
+    assert!(ticks[0]["sortText"].as_str().unwrap().starts_with("1_"), "override must rank as tier 1: {}", ticks[0]);
     assert!(!ticks[0]["detail"].as_str().unwrap_or("").contains("overload"), "override/decl+def must not show overload count: {}", ticks[0]);
 
     // `solo` has decl + out-of-line def -> 1 item, NO overload count, tier 2 (inherited from Base).
     let solos: Vec<&Value> = items.iter().filter(|i| i["label"] == "solo").collect();
     assert_eq!(solos.len(), 1, "{solos:?}");
-    assert_eq!(solos[0]["sortText"], "2_solo", "{}", solos[0]);
+    assert!(solos[0]["sortText"].as_str().unwrap().starts_with("2_"), "{}", solos[0]);
     assert!(!solos[0]["detail"].as_str().unwrap_or("").contains("overload"), "{}", solos[0]);
 
     // Distinct namespace globals `ns1::SharedFn` and `ns2::SharedFn` BOTH appear.
@@ -5474,8 +5474,8 @@ fn completion_preserves_distinct_enclosing_namespace_overloads() {
     assert_eq!(foos.len(), 2, "outer::foo and outer::inner::foo must both appear: {foos:?}");
     let inner = foos.iter().find(|i| i["labelDetails"]["description"] == "outer::inner").expect("outer::inner::foo missing");
     let outer = foos.iter().find(|i| i["labelDetails"]["description"] == "outer").expect("outer::foo missing");
-    assert_eq!(inner["sortText"], "1_foo", "{inner}");
-    assert_eq!(outer["sortText"], "2_foo", "{outer}");
+    assert!(inner["sortText"].as_str().unwrap().starts_with("1_"), "{inner}");
+    assert!(outer["sortText"].as_str().unwrap().starts_with("2_"), "{outer}");
     assert!(!inner["detail"].as_str().unwrap_or("").contains("overload"), "{inner}");
     assert!(!outer["detail"].as_str().unwrap_or("").contains("overload"), "{outer}");
 }
@@ -5613,14 +5613,135 @@ fn completion_locals_cover_catch_if_init_and_lambda_params() {
     };
 
     let if_items = items_on_line(&mut c, 2);
-    assert!(if_items.iter().any(|i| i["label"] == "cond_v" && i["kind"] == 6 && i["sortText"] == "0_cond_v"), "{if_items:?}");
+    assert!(if_items.iter().any(|i| i["label"] == "cond_v" && i["kind"] == 6 && i["sortText"].as_str().unwrap_or("").starts_with("0_")), "{if_items:?}");
 
     let catch_items = items_on_line(&mut c, 5);
-    assert!(catch_items.iter().any(|i| i["label"] == "err_v" && i["kind"] == 6 && i["sortText"] == "0_err_v"), "{catch_items:?}");
+    assert!(catch_items.iter().any(|i| i["label"] == "err_v" && i["kind"] == 6 && i["sortText"].as_str().unwrap_or("").starts_with("0_")), "{catch_items:?}");
 
     let lam_items = items_on_line(&mut c, 8);
     assert!(lam_items.iter().any(|i| i["label"] == "lam_a" && i["kind"] == 6 && i["labelDetails"]["description"] == "parameter"), "{lam_items:?}");
     assert!(lam_items.iter().any(|i| i["label"] == "lam_b" && i["kind"] == 6 && i["labelDetails"]["description"] == "parameter"), "{lam_items:?}");
+}
+
+#[test]
+fn completion_member_ranking_prefers_direct_public_and_filters_noise() {
+    let src = "\
+class Grand {
+public:
+    int grandField;
+};
+class Base : public Grand {
+public:
+    int baseField;
+};
+class Derived : public Base {
+public:
+    Derived();
+    ~Derived();
+    void deletedFn() = delete;
+    void operator=(const Derived&);
+    int __internal;
+    static int staticField;
+    int m_directField;
+    void getTexture();
+private:
+    int m_privField;
+};
+void use(Derived* d) {
+    d->;
+    d->gt;
+}
+";
+    let (_d, root) = tmp();
+    let a = format!("{root}/a.cpp");
+    std::fs::write(&a, src).unwrap();
+    write_cdb_for(&root, &["a.cpp"]);
+    let mut c = Client::new(&root);
+    c.open(&a, src);
+
+    let off = src.find("d->;\n").unwrap() + 3;
+    let (line, character) = offset_to_position(src, &LineIndex::new(src), off as u32);
+    let r = c.request(
+        "textDocument/completion",
+        json!({"textDocument": {"uri": path_to_uri(&a)}, "position": {"line": line, "character": character}}),
+    );
+    let items = r["result"]["items"].as_array().unwrap();
+    let labels: Vec<&str> = items.iter().filter_map(|i| i["label"].as_str()).collect();
+    let pos = |name: &str| labels.iter().position(|&l| l == name).unwrap_or_else(|| panic!("missing {name} in {labels:?}"));
+
+    assert!(!labels.contains(&"Derived"), "ctor should be filtered on ->: {labels:?}");
+    assert!(!labels.contains(&"~Derived"), "dtor should be filtered on ->: {labels:?}");
+    assert!(!labels.contains(&"deletedFn"), "= delete should be filtered on ->: {labels:?}");
+
+    assert!(pos("getTexture") < pos("m_directField"), "methods before fields: {labels:?}");
+    assert!(pos("m_directField") < pos("staticField"), "instance members before static: {labels:?}");
+    assert!(pos("m_directField") < pos("m_privField"), "public before private: {labels:?}");
+    assert!(pos("m_directField") < pos("__internal"), "normal names before __internal: {labels:?}");
+    assert!(pos("getTexture") < pos("operator="), "methods before operator=: {labels:?}");
+    assert!(pos("m_privField") < pos("baseField"), "direct class before base: {labels:?}");
+    assert!(pos("baseField") < pos("grandField"), "immediate base before grandparent: {labels:?}");
+
+    // Case-insensitive subsequence match on known receiver (`d->gt` -> `getTexture`).
+    let off2 = src.find("d->gt;\n").unwrap() + 5;
+    let (l2, ch2) = offset_to_position(src, &LineIndex::new(src), off2 as u32);
+    let r2 = c.request(
+        "textDocument/completion",
+        json!({"textDocument": {"uri": path_to_uri(&a)}, "position": {"line": l2, "character": ch2}}),
+    );
+    let labels2: Vec<&str> = r2["result"]["items"].as_array().unwrap().iter().filter_map(|i| i["label"].as_str()).collect();
+    assert!(labels2.contains(&"getTexture"), "expected subsequence match for gt -> getTexture: {labels2:?}");
+}
+
+#[test]
+fn completion_function_auto_parens_respects_arity_existing_parens_and_addr() {
+    let src = "\
+class Widget {
+public:
+    void reset();
+    void setValue(int v);
+    void overloaded();
+    void overloaded(int x);
+};
+void use(Widget* w) {
+    w->;
+    w->set(1);
+    auto ptr = &Widget::set;
+}
+";
+    let (_d, root) = tmp();
+    let a = format!("{root}/a.cpp");
+    std::fs::write(&a, src).unwrap();
+    write_cdb_for(&root, &["a.cpp"]);
+    let mut c = Client::new(&root);
+    c.open(&a, src);
+
+    let comp_at_off = |c: &mut Client, off: usize| -> Vec<Value> {
+        let (line, character) = offset_to_position(src, &LineIndex::new(src), off as u32);
+        let r = c.request(
+            "textDocument/completion",
+            json!({"textDocument": {"uri": path_to_uri(&a)}, "position": {"line": line, "character": character}}),
+        );
+        r["result"]["items"].as_array().unwrap().clone()
+    };
+
+    let items = comp_at_off(&mut c, src.find("w->;\n").unwrap() + 3);
+    let find = |lbl: &str| items.iter().find(|i| i["label"] == lbl).unwrap();
+    assert_eq!(find("reset")["insertText"], "reset()");
+    assert_eq!(find("reset")["insertTextFormat"], 1);
+    assert_eq!(find("setValue")["insertText"], "setValue($1)$0");
+    assert_eq!(find("setValue")["insertTextFormat"], 2);
+    assert_eq!(find("overloaded")["insertText"], "overloaded($1)$0");
+    assert_eq!(find("overloaded")["insertTextFormat"], 2);
+
+    // Already followed by `(` -> do not duplicate parens.
+    let items_paren = comp_at_off(&mut c, src.find("w->set(1)").unwrap() + 6);
+    let sv_paren = items_paren.iter().find(|i| i["label"] == "setValue").unwrap();
+    assert!(sv_paren.get("insertText").is_none(), "must not add parens before existing `(`: {sv_paren}");
+
+    // Taking function address (`&Widget::set`) -> do not add parens.
+    let items_addr = comp_at_off(&mut c, src.find("&Widget::set;").unwrap() + 12);
+    let sv_addr = items_addr.iter().find(|i| i["label"] == "setValue").unwrap();
+    assert!(sv_addr.get("insertText").is_none(), "must not add parens when taking address: {sv_addr}");
 }
 
 #[test]
@@ -6633,4 +6754,358 @@ fn signature_help_fn_ptr_ellipsis_not_variadic_and_omits_empty_documentation() {
     let r2 = sig_after(&mut c, "set_logger2(1, 2, ");
     assert_eq!(r2["result"]["signatures"][0]["label"], "set_logger2(int level, int a, int b)", "{r2}");
     assert_eq!(r2["result"]["activeParameter"], 2, "{r2}");
+}
+
+#[test]
+fn code_action_expand_macro_inline() {
+    let (_d, root) = tmp();
+    let src = "\
+#define ANSWER 40 + 2
+#define ADD(a, b) ((a) + (b))
+int f() {
+    int x = ANSWER;
+    int y = ADD(x, 10);
+    return x + y;
+}
+";
+    let p = format!("{root}/a.cpp");
+    let u = path_to_uri(&p);
+    std::fs::write(&p, src).unwrap();
+    let mut c = Client::new(&root);
+    c.open(&p, src);
+
+    // Object-like macro `ANSWER`
+    let pos_obj = pos_of(src, "ANSWER;", 0);
+    let r = c.request(
+        "textDocument/codeAction",
+        json!({
+            "textDocument": {"uri": u},
+            "range": {"start": pos_obj, "end": pos_obj},
+            "context": {"diagnostics": []},
+        }),
+    );
+    let acts = r["result"].as_array().unwrap();
+    let act = acts.iter().find(|a| a["title"] == "Expand macro 'ANSWER' inline").expect("expected object-like expand action");
+    let changes = act["edit"]["changes"][&u].as_array().unwrap();
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0]["newText"], "40 + 2");
+
+    // Function-like macro `ADD(x, 10)`
+    let pos_fn = pos_of(src, "ADD(x, 10)", 0);
+    let r2 = c.request(
+        "textDocument/codeAction",
+        json!({
+            "textDocument": {"uri": u},
+            "range": {"start": pos_fn, "end": pos_fn},
+            "context": {"diagnostics": []},
+        }),
+    );
+    let acts2 = r2["result"].as_array().unwrap();
+    let act2 = acts2.iter().find(|a| a["title"] == "Expand macro 'ADD' inline").expect("expected function-like expand action");
+    let changes2 = act2["edit"]["changes"][&u].as_array().unwrap();
+    assert_eq!(changes2.len(), 1);
+    assert_eq!(changes2[0]["newText"], "((x) + (10))");
+
+    // `#define ANSWER` definition site should NOT offer expand
+    let pos_def = pos_of(src, "ANSWER 40", 0);
+    let r3 = c.request(
+        "textDocument/codeAction",
+        json!({
+            "textDocument": {"uri": u},
+            "range": {"start": pos_def, "end": pos_def},
+            "context": {"diagnostics": []},
+        }),
+    );
+    let acts3 = r3["result"].as_array().unwrap();
+    assert!(!acts3.iter().any(|a| a["title"].as_str().unwrap_or("").starts_with("Expand macro")));
+}
+
+#[test]
+fn code_action_expand_macro_in_header_with_inherited_flags() {
+    let (_d, root) = tmp();
+    let inc_dir = format!("{root}/inc");
+    let refl_dir = format!("{inc_dir}/Engine.Reflection");
+    std::fs::create_dir_all(&refl_dir).unwrap();
+    let decl_h = format!("{refl_dir}/DeclareModule.h");
+    std::fs::write(
+        &decl_h,
+        "\
+#pragma once
+namespace fb {
+class ModuleInfo {};
+class RuntimeModule;
+struct ModuleBindContext;
+class TestList;
+#define FB_DECLARE_MODULE(name) \\
+    struct name##_Module \\
+    { \\
+        static FB_##name##_API ::fb::ModuleInfo c_ModuleInfo; \\
+        static constexpr auto getName() -> decltype(#name) { return #name; } \\
+        static FB_##name##_API ::fb::RuntimeModule* bind(const ::fb::ModuleBindContext& bindContext); \\
+        static FB_##name##_API ::fb::RuntimeModule* bind(); \\
+        static FB_##name##_API ::fb::TestList& testList(); \\
+        static FB_##name##_API void forceLinkTypes(); \\
+    }
+}
+",
+    )
+    .unwrap();
+
+    let mod_h = format!("{root}/Module.h");
+    let mod_src = "\
+#pragma once
+#include <Engine.Reflection/DeclareModule.h>
+#define FB_ToolAssetHub_API
+FB_DECLARE_MODULE(ToolAssetHub);
+";
+    std::fs::write(&mod_h, mod_src).unwrap();
+
+    let main_cpp = format!("{root}/main.cpp");
+    std::fs::write(&main_cpp, "#include \"Module.h\"\nint main() { return 0; }\n").unwrap();
+
+    // Only main.cpp is in compile_commands.json; Module.h inherits -I<inc_dir> via flag_entry.
+    let cdb = json!([{
+        "directory": root,
+        "command": format!("clang++ -I{inc_dir} -c main.cpp"),
+        "file": main_cpp,
+    }]);
+    std::fs::write(format!("{root}/compile_commands.json"), cdb.to_string()).unwrap();
+
+    let mut c = Client::new(&root);
+    c.open(&mod_h, mod_src);
+
+    let u = path_to_uri(&mod_h);
+    let pos = pos_of(mod_src, "FB_DECLARE_MODULE(ToolAssetHub)", 0);
+    let r = c.request(
+        "textDocument/codeAction",
+        json!({
+            "textDocument": {"uri": u},
+            "range": {"start": pos, "end": pos},
+            "context": {"diagnostics": []},
+        }),
+    );
+    let acts = r["result"].as_array().unwrap();
+    let act = acts
+        .iter()
+        .find(|a| a["title"] == "Expand macro 'FB_DECLARE_MODULE' inline")
+        .expect("expected expand macro action for FB_DECLARE_MODULE in header");
+    let changes = act["edit"]["changes"][&u].as_array().unwrap();
+    assert_eq!(changes.len(), 1);
+    let expanded = changes[0]["newText"].as_str().unwrap();
+    assert!(expanded.contains("struct ToolAssetHub_Module"), "expanded was:\n{expanded}");
+    assert!(expanded.contains("c_ModuleInfo;"), "expanded was:\n{expanded}");
+    assert!(expanded.contains("return \"ToolAssetHub\";"), "expanded was:\n{expanded}");
+    assert!(expanded.contains('\n'), "complex struct macro should format onto multiple lines:\n{expanded}");
+}
+
+#[test]
+fn code_action_expand_macro_skips_non_expandable() {
+    let (_d, root) = tmp();
+    let src = "\
+#define EMPTY_API
+#define EXPORT_API __declspec(dllexport)
+#define FORCE_INL __forceinline
+#define NO_DISC [[nodiscard]]
+#define FLAG_ON 1
+#ifdef FLAG_ON
+EMPTY_API EXPORT_API FORCE_INL NO_DISC int f() {
+    return __LINE__;
+}
+#endif
+";
+    let p = format!("{root}/b.cpp");
+    let u = path_to_uri(&p);
+    std::fs::write(&p, src).unwrap();
+    let mut c = Client::new(&root);
+    c.open(&p, src);
+
+    for needle in ["FLAG_ON\nEMPTY_API", "EMPTY_API EXPORT_API", "EXPORT_API FORCE_INL", "FORCE_INL NO_DISC", "NO_DISC int", "__LINE__"] {
+        let pos = pos_of(src, needle, 0);
+        let r = c.request(
+            "textDocument/codeAction",
+            json!({
+                "textDocument": {"uri": u},
+                "range": {"start": pos, "end": pos},
+                "context": {"diagnostics": []},
+            }),
+        );
+        let acts = r["result"].as_array().unwrap();
+        assert!(
+            !acts.iter().any(|a| a["title"].as_str().unwrap_or("").starts_with("Expand macro")),
+            "should not offer expand for {needle:?}, got: {acts:?}"
+        );
+    }
+}
+
+#[test]
+fn code_action_move_definition_only_on_function_name() {
+    let h = "#pragma once\nclass Foo {\npublic:\n  int a();\n  int b(int x) {\n    return x + 1;\n  }\n};\n";
+    let c = "#include \"foo.h\"\nint Foo::a() {\n  return 42;\n}\n";
+    let mut p = Project::new(&[("foo.h", h), ("foo.cpp", c)], &["foo.cpp"]);
+
+    // On function name -> offered.
+    assert!(implement_action::actions(&mut p, "foo.h", "b(int", 0).iter().any(|a| a["title"].as_str().unwrap().starts_with("Move")));
+    assert!(implement_action::actions(&mut p, "foo.cpp", "Foo::a", 0).iter().any(|a| a["title"].as_str().unwrap().starts_with("Move")));
+    assert!(implement_action::actions(&mut p, "foo.cpp", "a() {", 0).iter().any(|a| a["title"].as_str().unwrap().starts_with("Move")));
+
+    // Inside function body -> NOT offered.
+    assert!(!implement_action::actions(&mut p, "foo.h", "return x + 1", 0).iter().any(|a| a["title"].as_str().unwrap().starts_with("Move")));
+    assert!(!implement_action::actions(&mut p, "foo.cpp", "return 42", 0).iter().any(|a| a["title"].as_str().unwrap().starts_with("Move")));
+}
+
+#[test]
+fn code_action_implement_single_missing_member_from_class() {
+    let h = "#pragma once\nclass Foo {\npublic:\n  int onlyOne();\n};\n";
+    let c = "#include \"foo.h\"\n";
+    let mut p = Project::new(&[("foo.h", h), ("foo.cpp", c)], &["foo.cpp"]);
+    let acts = implement_action::actions(&mut p, "foo.h", "class Foo", 0);
+    let act = acts
+        .iter()
+        .find(|a| a["title"] == "Implement 'Foo::onlyOne' in foo.cpp")
+        .unwrap_or_else(|| panic!("expected single-member implement action on class header: {acts:?}"));
+    let out = implement_action::edit_result(&p, act, "foo.cpp");
+    assert!(out.contains("int Foo::onlyOne() {\n}"), "{out}");
+}
+
+#[test]
+fn code_action_override_virtuals_inline_and_out_of_line() {
+    let base = "#pragma once\nstruct Base {\n  virtual ~Base() = default;\n  virtual void tick() = 0;\n  virtual int score(int x = 1) const = 0;\n  virtual void onStart();\n  virtual void sealed() final;\n};\n";
+    let derived_h = "#pragma once\n#include \"base.h\"\nclass Derived : public Base {\n  int m_val;\n};\n";
+    let derived_cpp = "#include \"derived.h\"\n";
+    let mut p = Project::new(
+        &[("base.h", base), ("derived.h", derived_h), ("derived.cpp", derived_cpp)],
+        &["derived.cpp"],
+    );
+
+    let acts = implement_action::actions(&mut p, "derived.h", "Derived : public", 0);
+
+    // 1. Pure virtuals inline.
+    let pure_inl = acts
+        .iter()
+        .find(|a| a["title"] == "Override 2 pure virtual methods inline")
+        .unwrap_or_else(|| panic!("missing inline pure override: {acts:?}"));
+    let h_inl = implement_action::edit_result(&p, pure_inl, "derived.h");
+    assert!(h_inl.contains("void tick() override {}"), "{h_inl}");
+    assert!(h_inl.contains("int score(int x = 1) const override { return {}; }"), "{h_inl}");
+
+    // 2. Pure virtuals out-of-line (.h + .cpp).
+    let pure_ool = acts
+        .iter()
+        .find(|a| a["title"] == "Override 2 pure virtual methods in derived.cpp")
+        .unwrap_or_else(|| panic!("missing out-of-line pure override: {acts:?}"));
+    let h_ool = implement_action::edit_result(&p, pure_ool, "derived.h");
+    let c_ool = implement_action::edit_result(&p, pure_ool, "derived.cpp");
+    assert!(h_ool.contains("void tick() override;"), "{h_ool}");
+    assert!(h_ool.contains("int score(int x = 1) const override;"), "{h_ool}");
+    assert!(c_ool.contains("void Derived::tick() {\n}"), "{c_ool}");
+    assert!(c_ool.contains("int Derived::score(int x) const {\n    return {};\n}"), "{c_ool}");
+
+    // 3. Non-pure virtuals (onStart offered inline + out-of-line; final `sealed` skipped).
+    let np_inl = acts
+        .iter()
+        .find(|a| a["title"] == "Override 'Base::onStart' inline")
+        .unwrap_or_else(|| panic!("missing non-pure inline override: {acts:?}"));
+    assert!(implement_action::edit_result(&p, np_inl, "derived.h").contains("void onStart() override {}"));
+    let np_ool = acts
+        .iter()
+        .find(|a| a["title"] == "Override 'Base::onStart' in derived.cpp")
+        .unwrap_or_else(|| panic!("missing non-pure out-of-line override: {acts:?}"));
+    assert!(implement_action::edit_result(&p, np_ool, "derived.cpp").contains("void Derived::onStart() {\n}"));
+    assert!(!acts.iter().any(|a| a["title"].as_str().unwrap_or("").contains("sealed")), "final method must not be offered: {acts:?}");
+}
+
+#[test]
+fn code_action_fill_missing_switch_cases() {
+    let src = "\
+enum class Color { Red, Green, Blue };
+void paint(Color c) {
+    switch (c) {
+    case Color::Red:
+        break;
+    default:
+        break;
+    }
+}
+";
+    let mut p = Project::new(&[("a.cpp", src)], &["a.cpp"]);
+    let acts = implement_action::actions(&mut p, "a.cpp", "switch (c)", 0);
+    let act = acts
+        .iter()
+        .find(|a| a["title"] == "Add 2 missing switch cases")
+        .unwrap_or_else(|| panic!("missing switch cases action: {acts:?}"));
+    let out = implement_action::edit_result(&p, act, "a.cpp");
+    assert!(out.contains("case Color::Green:\n"), "{out}");
+    assert!(out.contains("case Color::Blue:\n"), "{out}");
+    assert!(out.find("case Color::Blue:").unwrap() < out.find("default:").unwrap(), "{out}");
+}
+
+#[test]
+fn code_action_generate_ctor_and_accessors() {
+    let h = "\
+#pragma once
+struct Name {};
+class Person {
+    Name m_name;
+    int m_age;
+public:
+    int publicTag;
+};
+";
+    let c = "#include \"person.h\"\n";
+    let mut p = Project::new(&[("person.h", h), ("person.cpp", c)], &["person.cpp"]);
+
+    // Constructor from fields on class name.
+    let acts = implement_action::actions(&mut p, "person.h", "Person {", 0);
+    let ctor = acts
+        .iter()
+        .find(|a| a["title"] == "Generate constructor for 'Person'")
+        .unwrap_or_else(|| panic!("missing generate ctor: {acts:?}"));
+    let out = implement_action::edit_result(&p, ctor, "person.h");
+    assert!(out.contains("Person(const Name& name, int age, int publicTag_) : m_name(name), m_age(age), publicTag(publicTag_) {}"), "{out}");
+
+    // Getter/setter on private field `m_name`.
+    let acts = implement_action::actions(&mut p, "person.h", "m_name", 0);
+    let acc = acts
+        .iter()
+        .find(|a| a["title"] == "Generate getter and setter for 'm_name'")
+        .unwrap_or_else(|| panic!("missing getter/setter: {acts:?}"));
+    let out = implement_action::edit_result(&p, acc, "person.h");
+    assert!(out.contains("const Name& getName() const { return m_name; }"), "{out}");
+    assert!(out.contains("void setName(const Name& value) { m_name = value; }"), "{out}");
+
+    // Not offered on public field.
+    let pub_acts = implement_action::actions(&mut p, "person.h", "publicTag", 0);
+    assert!(!pub_acts.iter().any(|a| a["title"].as_str().unwrap_or("").contains("getter")), "{pub_acts:?}");
+}
+
+#[test]
+fn code_action_declare_in_header_and_replace_auto() {
+    let h = "#pragma once\nclass Foo {\npublic:\n  int existing();\n};\n";
+    let c = "\
+#include \"foo.h\"
+int Foo::existing() { return 1; }
+int Foo::helper(int x) const {
+    auto v = existing();
+    return v + x;
+}
+";
+    let mut p = Project::new(&[("foo.h", h), ("foo.cpp", c)], &["foo.cpp"]);
+
+    // Declare missing Foo::helper in foo.h.
+    let acts = implement_action::actions(&mut p, "foo.cpp", "Foo::helper", 0);
+    let decl = acts
+        .iter()
+        .find(|a| a["title"] == "Declare 'Foo::helper' in foo.h")
+        .unwrap_or_else(|| panic!("missing declare-in-header action: {acts:?}"));
+    let h_out = implement_action::edit_result(&p, decl, "foo.h");
+    assert!(h_out.contains("int helper(int x) const;"), "{h_out}");
+
+    // Replace `auto` with `int`.
+    let acts = implement_action::actions(&mut p, "foo.cpp", "auto v", 0);
+    let rep = acts
+        .iter()
+        .find(|a| a["title"] == "Replace 'auto' with 'int'")
+        .unwrap_or_else(|| panic!("missing replace-auto action: {acts:?}"));
+    let c_out = implement_action::edit_result(&p, rep, "foo.cpp");
+    assert!(c_out.contains("int v = existing();"), "{c_out}");
 }

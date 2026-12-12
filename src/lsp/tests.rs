@@ -347,6 +347,76 @@ fn apply_detailed_scopes_token_refresh() {
 }
 
 #[test]
+fn definition_on_include_header_resolves_target_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_str().unwrap().replace('\\', "/");
+    let hdr = format!("{root}/my_hdr.h");
+    let a = format!("{root}/a.cpp");
+    let a_src = "#include \"my_hdr.h\"\nint f() { return 0; }\n";
+    std::fs::write(&hdr, "struct H {};\n").unwrap();
+    std::fs::write(&a, a_src).unwrap();
+    std::fs::write(
+        format!("{root}/compile_commands.json"),
+        serde_json::to_string(&json!([{"directory": root, "file": "a.cpp", "arguments": ["clang++", "-c", "a.cpp"]}])).unwrap(),
+    )
+    .unwrap();
+
+    let mut s = Server::new(None);
+    let mut out = Vec::new();
+    s.handle(json!({"id": 1, "method": "initialize", "params": {"rootUri": path_to_uri(&root), "capabilities": {}}}), &mut out);
+    s.handle(json!({"method": "textDocument/didOpen", "params": {"textDocument": {"uri": path_to_uri(&a), "text": a_src}}}), &mut out);
+
+    // Without prior documentLink, definition on the `#include` header name warms on demand and resolves to my_hdr.h.
+    out.clear();
+    s.handle(
+        json!({"id": 2, "method": "textDocument/definition", "params": {"textDocument": {"uri": path_to_uri(&a)}, "position": {"line": 0, "character": 12}}}),
+        &mut out,
+    );
+    let locs = out[0]["result"].as_array().expect("definition result array");
+    assert_eq!(locs.len(), 1, "expected 1 include target location: {locs:?}");
+    let uri = locs[0]["uri"].as_str().expect("location uri");
+    assert!(uri.ends_with("my_hdr.h"), "expected my_hdr.h target, got {uri}");
+
+    // Hover on the `#include` header name shows the resolved header path, not a random symbol.
+    out.clear();
+    s.handle(
+        json!({"id": 3, "method": "textDocument/hover", "params": {"textDocument": {"uri": path_to_uri(&a)}, "position": {"line": 0, "character": 12}}}),
+        &mut out,
+    );
+    let hover_val = out[0]["result"]["contents"]["value"].as_str().expect("hover markdown");
+    assert!(hover_val.contains("my_hdr.h"), "expected my_hdr.h in hover, got {hover_val}");
+}
+
+#[test]
+fn references_ignores_angle_include_header_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_str().unwrap().replace('\\', "/");
+    let a = format!("{root}/EntityBusData.h");
+    let src = "#include <Engine.Entity/EntityBusData.ddf>\nclass EntityBusData {};\nEntityBusData* make();\n";
+    std::fs::write(&a, src).unwrap();
+    std::fs::write(
+        format!("{root}/compile_commands.json"),
+        serde_json::to_string(&json!([{"directory": root, "file": "EntityBusData.h", "arguments": ["clang++", "-c", "EntityBusData.h"]}])).unwrap(),
+    )
+    .unwrap();
+
+    let mut s = Server::new(None);
+    let mut out = Vec::new();
+    s.handle(json!({"id": 1, "method": "initialize", "params": {"rootUri": path_to_uri(&root), "capabilities": {}}}), &mut out);
+    s.handle(json!({"method": "textDocument/didOpen", "params": {"textDocument": {"uri": path_to_uri(&a), "text": src}}}), &mut out);
+
+    out.clear();
+    s.handle(
+        json!({"id": 2, "method": "textDocument/references", "params": {"textDocument": {"uri": path_to_uri(&a)}, "position": {"line": 1, "character": 8}, "context": {"includeDeclaration": true}}}),
+        &mut out,
+    );
+    let locs = out[0]["result"].as_array().expect("references result array");
+    let lines: Vec<u64> = locs.iter().filter_map(|l| l["range"]["start"]["line"].as_u64()).collect();
+    assert!(!lines.contains(&0), "must not report #include <.../EntityBusData.ddf> as a reference: {locs:?}");
+    assert_eq!(lines, vec![1, 2], "expected class decl and usage only: {locs:?}");
+}
+
+#[test]
 fn scopes_at_memoized_matches_linear_scan() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().to_str().unwrap().replace('\\', "/");
@@ -1105,6 +1175,74 @@ fn cdb_change_during_background_build_replays_after_finish() {
     assert!(!idx.db.lookup("sym_a").is_empty());
     assert!(!idx.db.lookup("sym_b").is_empty(), "deferred CDB reload must replay after full index lands");
     assert!(!s.cdb_reload_after_build);
+}
+
+#[test]
+fn definition_toggles_between_def_and_decl() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_string_lossy().replace('\\', "/");
+    let hdr = format!("{root}/foo.h");
+    let cpp = format!("{root}/foo.cpp");
+    let hdr_src = "struct Foo {\n    Foo();\n    void bar();\n};\nvoid free_fn();\n";
+    let cpp_src = concat!(
+        "#include \"foo.h\"\n",
+        "static void helper();\n",
+        "Foo::Foo() {}\n",
+        "void Foo::bar() {}\n",
+        "void free_fn() {}\n",
+        "static void helper() {}\n",
+        "static void only_def() {}\n",
+    );
+    std::fs::write(&hdr, hdr_src).unwrap();
+    std::fs::write(&cpp, cpp_src).unwrap();
+    std::fs::write(
+        dir.path().join("compile_commands.json"),
+        serde_json::to_string(&json!([
+            {"directory": root, "file": "foo.cpp", "arguments": ["clang++", "-c", "foo.cpp"]}
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut s = Server::new(None);
+    let mut out = Vec::new();
+    s.handle(json!({"id": 1, "method": "initialize", "params": {"rootUri": path_to_uri(&root)}}), &mut out);
+
+    let def_at = |s: &mut Server, path: &str, line: u32, ch: u32| -> Vec<(String, u32)> {
+        let mut o = Vec::new();
+        s.handle(
+            json!({"id": 10, "method": "textDocument/definition", "params": {"textDocument": {"uri": path_to_uri(path)}, "position": {"line": line, "character": ch}}}),
+            &mut o,
+        );
+        o[0]["result"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| (v["uri"].as_str().unwrap().to_owned(), v["range"]["start"]["line"].as_u64().unwrap() as u32))
+            .collect()
+    };
+
+    let hdr_uri = path_to_uri(&hdr);
+    let cpp_uri = path_to_uri(&cpp);
+
+    // Constructor: cpp <-> header
+    assert_eq!(def_at(&mut s, &cpp, 2, 6), vec![(hdr_uri.clone(), 1)]);
+    assert_eq!(def_at(&mut s, &hdr, 1, 5), vec![(cpp_uri.clone(), 2)]);
+
+    // Member function: cpp <-> header
+    assert_eq!(def_at(&mut s, &cpp, 3, 11), vec![(hdr_uri.clone(), 2)]);
+    assert_eq!(def_at(&mut s, &hdr, 2, 10), vec![(cpp_uri.clone(), 3)]);
+
+    // Free function: cpp <-> header
+    assert_eq!(def_at(&mut s, &cpp, 4, 6), vec![(hdr_uri.clone(), 4)]);
+    assert_eq!(def_at(&mut s, &hdr, 4, 6), vec![(cpp_uri.clone(), 4)]);
+
+    // Same-file forward declaration: def <-> decl
+    assert_eq!(def_at(&mut s, &cpp, 5, 13), vec![(cpp_uri.clone(), 1)]);
+    assert_eq!(def_at(&mut s, &cpp, 1, 13), vec![(cpp_uri.clone(), 5)]);
+
+    // Single-site definition with no separate declaration still returns [].
+    assert!(def_at(&mut s, &cpp, 6, 13).is_empty());
 }
 
 

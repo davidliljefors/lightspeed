@@ -11,8 +11,9 @@ use crate::lexer::{Keyword, TokenKind as K};
 use crate::symbols::{FileId, SymbolFlags, SymbolId, SymbolKind};
 
 pub const TOKEN_TYPES: [&str; 14] = ["namespace", "class", "struct", "enum", "enumMember", "function", "method", "property", "macro", "type", "variable", "parameter", "typeParameter", "string"];
-pub const MODIFIERS: [&str; 4] = ["static", "readonly", "abstract", "declaration"];
+pub const MODIFIERS: [&str; 5] = ["static", "readonly", "abstract", "declaration", "unused"];
 const DECLARATION: u8 = 8;
+const UNUSED: u8 = 16;
 
 const NAMESPACE: u8 = 0;
 const CLASS: u8 = 1;
@@ -142,13 +143,17 @@ impl Query<'_> {
             if includes.get(inc).is_some_and(|&(s, _)| s <= t.start) {
                 continue;
             }
-            if let Some((k, is_decl)) = locals[i] {
+            if let Some((k, is_decl, is_unused)) = locals[i] {
                 let ty = match k {
                     LocalKind::Param => PARAMETER,
                     LocalKind::Variable => VARIABLE,
                     LocalKind::TemplateParam => TYPE_PARAMETER,
                 };
-                out.push(SemTok { start: t.start, len: t.len, ty, mods: if is_decl { DECLARATION } else { 0 } });
+                let mut mods = if is_decl { DECLARATION } else { 0 };
+                if is_unused {
+                    mods |= UNUSED;
+                }
+                out.push(SemTok { start: t.start, len: t.len, ty, mods });
                 continue;
             }
             let cands = db.lookup(t.text(text));

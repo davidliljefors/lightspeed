@@ -25,7 +25,21 @@ impl Query<'_> {
 
     /// [`Self::definition`] for the identifier token `toks[i]` of an already lexed file.
     pub(super) fn definition_in(&self, toks: &[Token], path: &str, text: &str, i: usize) -> Vec<SymbolId> {
-        self.resolve_identifier(toks, path, text, i, &|_| true, &mut false, true, ctor_refs_enabled(), BracketCtx::Single, None)
+        let mut out = self.resolve_identifier(toks, path, text, i, &|_| true, &mut false, true, ctor_refs_enabled(), BracketCtx::Single, None);
+        if out.len() > 1
+            && let Some(f) = self.idx.file_index(path)
+        {
+            let reach = self.idx.reachable_files(f);
+            let in_reach: Vec<SymbolId> = out
+                .iter()
+                .copied()
+                .filter(|&c| self.location(c).is_some_and(|l| reach.contains(&l.file)))
+                .collect();
+            if !in_reach.is_empty() {
+                out = in_reach;
+            }
+        }
+        out
     }
 
     /// [`Self::definition_in`] considering only symbols whose kind satisfies `kind_ok`.

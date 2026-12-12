@@ -56,6 +56,33 @@ pub(crate) struct Macro {
 
 const FILTER_WORDS: usize = 1024;
 
+/// Compact diff of macro mutations made on top of a sealed base [`MacroTable`].
+/// Replaying it via [`MacroTable::apply_delta`] right after `reset_from(base)`
+/// reproduces the exact post-overlay state while remaining undoable by the next
+/// `reset_from(base)`.
+#[derive(Clone, Default)]
+pub(crate) struct MacroDelta {
+    arena_tail: String,
+    defs_tail: Vec<Macro>,
+    body_tail: Vec<BodyTok>,
+    ops: Vec<DeltaOp>,
+}
+
+#[derive(Clone, Copy)]
+enum DeltaOp {
+    Define(u32),
+    Undef(u32),
+}
+
+impl MacroDelta {
+    pub fn heap_bytes(&self) -> usize {
+        self.arena_tail.capacity()
+            + self.defs_tail.capacity() * std::mem::size_of::<Macro>()
+            + self.body_tail.capacity() * std::mem::size_of::<BodyTok>()
+            + self.ops.capacity() * std::mem::size_of::<DeltaOp>()
+    }
+}
+
 /// How to undo one index change.
 #[derive(Clone, Copy)]
 enum Undo {
@@ -267,5 +294,79 @@ impl MacroTable {
         self.filter = base.filter;
         self.lineage.log.clear();
         self.lineage.synced = base.lineage.seal;
+    }
+
+    /// Captures all mutations made since `reset_from(base)`.
+    pub fn capture_delta(&self, base: &MacroTable) -> MacroDelta {
+        debug_assert!(base.lineage.seal != 0 && self.lineage.synced == base.lineage.seal);
+        let ops = self
+            .lineage
+            .log
+            .iter()
+            .map(|u| match *u {
+                Undo::Defined { idx, .. } => DeltaOp::Define(idx),
+                Undo::Undefined { idx } => DeltaOp::Undef(idx),
+            })
+            .collect();
+        MacroDelta {
+            arena_tail: self.arena[base.arena.len()..].to_owned(),
+            defs_tail: self.defs[base.defs.len()..].to_vec(),
+            body_tail: self.body[base.body.len()..].to_vec(),
+            ops,
+        }
+    }
+
+    /// Replays a [`MacroDelta`] onto a table that was just `reset_from` the same base.
+    /// Every index change is appended to the undo log so the next `reset_from(base)`
+    /// cleanly rolls back both the overlay and the TU's own changes.
+    pub fn apply_delta(&mut self, delta: &MacroDelta) {
+        self.arena.push_str(&delta.arena_tail);
+        self.defs.extend_from_slice(&delta.defs_tail);
+        self.body.extend_from_slice(&delta.body_tail);
+        let arena = &self.arena;
+        let defs = &self.defs;
+        let log = self.lineage.synced != 0;
+        for &op in &delta.ops {
+            match op {
+                DeltaOp::Define(idx) => {
+                    let s = defs[idx as usize].name;
+                    let name = &arena[s.off as usize..(s.off + s.len) as usize];
+                    let h = hash_name(name);
+                    let (w, bit) = filter_pos(h);
+                    self.filter[w] |= bit;
+                    if let Some(slot) = self.index.find_mut(h, |&i| {
+                        let ns = defs[i as usize].name;
+                        &arena[ns.off as usize..(ns.off + ns.len) as usize] == name
+                    }) {
+                        if log {
+                            self.lineage.log.push(Undo::Defined { idx, prev: Some(*slot) });
+                        }
+                        *slot = idx;
+                    } else {
+                        if log {
+                            self.lineage.log.push(Undo::Defined { idx, prev: None });
+                        }
+                        self.index.insert_unique(h, idx, |&i| {
+                            let ns = defs[i as usize].name;
+                            hash_name(&arena[ns.off as usize..(ns.off + ns.len) as usize])
+                        });
+                    }
+                }
+                DeltaOp::Undef(idx) => {
+                    let s = defs[idx as usize].name;
+                    let name = &arena[s.off as usize..(s.off + s.len) as usize];
+                    let h = hash_name(name);
+                    if let Ok(e) = self.index.find_entry(h, |&i| {
+                        let ns = defs[i as usize].name;
+                        &arena[ns.off as usize..(ns.off + ns.len) as usize] == name
+                    }) {
+                        if log {
+                            self.lineage.log.push(Undo::Undefined { idx: *e.get() });
+                        }
+                        e.remove();
+                    }
+                }
+            }
+        }
     }
 }

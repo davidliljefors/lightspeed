@@ -505,3 +505,32 @@ fn definition_drops_macro_expanded_forward_decl_from_relative_force_include() {
     let hits: Vec<_> = defs.iter().map(|&id| (idx.db.file_path(id).to_string(), idx.db.symbol(id).kind)).collect();
     assert_eq!(hits, vec![(def_path, lightspeed::symbols::SymbolKind::Struct)]);
 }
+
+#[test]
+fn definition_prefers_included_symbol_over_unincluded_third_party_macros() {
+    let array_h = "#pragma once\ntemplate<typename T>\nclass TArray { public: T* data; };\n";
+    let skia_h = "#pragma once\n#define TArray SKIA_TArray\n";
+    let skia_cpp = "#include \"skia.h\"\n#define TArray SKIA_TArray\nint skia_fn() { return 0; }\n";
+    let actor_h = "#pragma once\n#include \"Core/Array.h\"\nclass Actor { TArray<int> items; };\n";
+    let actor_cpp = "#include \"Engine/Actor.h\"\nint actor_fn() { return 0; }\n";
+
+    let ws = Ws::new(
+        &[
+            ("Core/Array.h", array_h),
+            ("ThirdParty/skia.h", skia_h),
+            ("ThirdParty/skia.cpp", skia_cpp),
+            ("Engine/Actor.h", actor_h),
+            ("Engine/Actor.cpp", actor_cpp),
+        ],
+        &["Core", "ThirdParty", "Engine"],
+    );
+    let idx = ws.index(&["ThirdParty/skia.cpp", "Engine/Actor.cpp"]);
+    let q = Query::new(&idx, &DiskText);
+
+    let actor_path = ws.path("Engine/Actor.h");
+    let array_path = ws.path("Core/Array.h");
+    let off = actor_h.find("TArray").unwrap() as u32;
+    let defs = q.definition(&actor_path, actor_h, off);
+    let hits: Vec<_> = defs.iter().map(|&id| (idx.db.file_path(id).to_string(), idx.db.symbol(id).kind)).collect();
+    assert_eq!(hits, vec![(array_path, lightspeed::symbols::SymbolKind::Class)]);
+}

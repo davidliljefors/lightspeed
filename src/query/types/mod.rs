@@ -434,6 +434,18 @@ impl Query<'_> {
         self.resolve_records(self.lookup_ty(&ty))
     }
 
+    /// Enum declarations the expression `toks[expr_start..expr_end]` resolves to.
+    pub(super) fn expr_enums_in(&self, path: &str, text: &str, toks: &[Token], expr_start: usize, expr_end: usize, scopes: &[SymbolId]) -> Vec<SymbolId> {
+        if expr_start >= expr_end || expr_end > toks.len() {
+            return Vec::new();
+        }
+        let cx = Cx { path, text, scopes };
+        let Some(ty) = self.expr_ty(&cx, &toks[..expr_start], &toks[expr_start..expr_end], 0) else {
+            return Vec::new();
+        };
+        self.resolve_kinds(self.lookup_ty(&ty), |k| k == SymbolKind::Enum)
+    }
+
     /// Type of the expression `expr`; `prefix` are the tokens before it, in
     /// which variables are looked up.
     fn expr_ty(&self, cx: &Cx, prefix: &[Token], expr: &[Token], depth: u8) -> Option<Ty> {
@@ -694,6 +706,11 @@ impl Query<'_> {
 
     /// Inferred type of the `auto` local `name` declared at `decl_offset`, as written (`Foo<Bar>`).
     pub(super) fn local_type(&self, path: &str, text: &str, name: &str, decl_offset: u32) -> Option<String> {
+        self.local_type_with_ptr(path, text, name, decl_offset).map(|(t, _)| t)
+    }
+
+    /// Inferred type and pointer indirection count of the `auto` local `name` declared at `decl_offset`.
+    pub(super) fn local_type_with_ptr(&self, path: &str, text: &str, name: &str, decl_offset: u32) -> Option<(String, u8)> {
         // Keep tokens up to the end of the declaring statement (or range-for header).
         let mut depth = 0i32;
         let mut cut = text.len();
@@ -718,7 +735,7 @@ impl Query<'_> {
         let cx = Cx { path, text, scopes: &scopes };
         let toks = sig_tokens(&text[..cut]);
         let ty = self.ident_ty(&cx, &toks, name, 0)?;
-        Some(ty.text())
+        Some((ty.text(), ty.ptr))
     }
 
     /// Type of the variable, parameter, field or `this` called `name`.

@@ -34,6 +34,7 @@ mod expr;
 pub(crate) mod macros;
 pub mod vfs;
 
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use hashbrown::HashMap;
@@ -43,7 +44,7 @@ use crate::workspace::compile_commands::{FlagSet, ForceInclude, IncludeDir, is_a
 use crate::base::hash::FieldHasher;
 use crate::lexer::{Keyword, Token, TokenKind, lex_into};
 use expand::{Ctx, ExpTok, F_ARENA, F_BOL, F_MACRO, F_SPACE, Texts};
-use macros::{Macro, MacroKind, MacroTable, NONE};
+use macros::{Macro, MacroDelta, MacroKind, MacroTable, NONE};
 pub use vfs::{DiskFs, FileProvider, MemFs, normalize_path, path_key};
 
 /// Which toolchain's predefined macros to assume (compile_commands does not
@@ -422,18 +423,62 @@ impl<V: Clone> OnceMap<V> {
     }
 }
 
+/// Key identifying a candidate shared base prologue (`force_includes[0]`)
+/// independent of `-I` include directories (which are validated via resolution replay).
+/// Returns `None` when a flag set has fewer than 2 force-includes or `follow_includes` is off.
+pub fn base_prologue_key(flags: &FlagSet, cfg: &PpConfig) -> Option<u64> {
+    if flags.force_includes.len() < 2 || !cfg.follow_includes {
+        return None;
+    }
+    let profile = if cfg.profile == Profile::None { Profile::detect(flags.compiler.as_deref()) } else { cfg.profile };
+    let mut h = FieldHasher::new();
+    h.str(flags.std.as_deref().unwrap_or(""))
+        .u64(profile as u64)
+        .u64(u64::from(cfg.default_cplusplus))
+        .u64(flags.macros.len() as u64);
+    for m in &flags.macros {
+        h.str(&m.name).u64(m.undef as u64).str(m.value.as_deref().unwrap_or(""));
+    }
+    let fi0 = &flags.force_includes[0];
+    h.str(&fi0.name).str(&fi0.base);
+    Some(h.finish())
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PrologueMetrics {
+    pub build_us: u64,
+    pub wait_us: u64,
+    pub base_reused: u32,
+    pub base_fallback: u32,
+}
+
 /// Header directive streams shared by every worker, so each header is read and
 /// lexed once per build instead of once per thread, plus the force-include
 /// prologue of each flag set. The header value is `None` when the file could
 /// not be read.
 pub struct SharedHeaders {
     headers: OnceMap<Option<Arc<HeaderEntry>>>,
+    /// Shared base prologues for `force_includes[0]`, keyed by [`base_prologue_key`].
+    base_prologues: OnceMap<Arc<Prologue>>,
+    /// Per-flag-set prologues (usually thin overlays over a `base_prologues` entry).
     prologues: OnceMap<Arc<Prologue>>,
+    prologue_build_us: AtomicU64,
+    prologue_wait_us: AtomicU64,
+    base_reused: AtomicU32,
+    base_fallback: AtomicU32,
 }
 
 impl Default for SharedHeaders {
     fn default() -> Self {
-        Self { headers: OnceMap::new(SHARED_SHARDS), prologues: OnceMap::new(1) }
+        Self {
+            headers: OnceMap::new(SHARED_SHARDS),
+            base_prologues: OnceMap::new(16),
+            prologues: OnceMap::new(16),
+            prologue_build_us: AtomicU64::new(0),
+            prologue_wait_us: AtomicU64::new(0),
+            base_reused: AtomicU32::new(0),
+            base_fallback: AtomicU32::new(0),
+        }
     }
 }
 
@@ -441,16 +486,53 @@ impl SharedHeaders {
     /// The force-include prologue of flag set `key`, built by whichever
     /// worker asks first (the others wait for it).
     fn get_or_build_prologue(&self, key: u64, build: impl FnOnce() -> Prologue) -> Arc<Prologue> {
-        self.prologues.get_or_init(key, || Arc::new(build())).0
+        let t0 = std::time::Instant::now();
+        let (p, built) = self.prologues.get_or_init(key, || Arc::new(build()));
+        let us = t0.elapsed().as_micros() as u64;
+        if built {
+            self.prologue_build_us.fetch_add(us, Ordering::Relaxed);
+        } else if us > 50 {
+            self.prologue_wait_us.fetch_add(us, Ordering::Relaxed);
+        }
+        p
     }
 
-    /// Drops the force-include prologues; returns `(flag sets, bytes)` freed. Workers that still hold one
-    /// keep it alive, and a later flag set switch just recomputes it.
+    /// The shared base prologue (`force_includes[0]`) for `base_key`.
+    fn get_or_build_base_prologue(&self, base_key: u64, build: impl FnOnce() -> Prologue) -> Arc<Prologue> {
+        let t0 = std::time::Instant::now();
+        let (p, built) = self.base_prologues.get_or_init(base_key, || Arc::new(build()));
+        let us = t0.elapsed().as_micros() as u64;
+        if built {
+            self.prologue_build_us.fetch_add(us, Ordering::Relaxed);
+        } else if us > 50 {
+            self.prologue_wait_us.fetch_add(us, Ordering::Relaxed);
+        }
+        p
+    }
+
+    /// Drops per-flag-set prologues (overlays/standalone) while keeping shared base
+    /// prologues (~6 on UE5) warm for instant live edits. Returns `(flag sets, bytes)` freed.
     pub fn clear_prologues(&self) -> (usize, usize) {
         let all = self.prologues.ready();
         let bytes = all.iter().map(|(_, p)| p.heap_bytes()).sum();
         self.prologues.retain(|_| false);
         (all.len(), bytes)
+    }
+
+    /// `(count, bytes)` of retained shared base prologues.
+    pub fn base_prologue_stats(&self) -> (usize, usize) {
+        let all = self.base_prologues.ready();
+        let bytes = all.iter().map(|(_, p)| p.heap_bytes()).sum();
+        (all.len(), bytes)
+    }
+
+    pub fn prologue_metrics(&self) -> PrologueMetrics {
+        PrologueMetrics {
+            build_us: self.prologue_build_us.load(Ordering::Relaxed),
+            wait_us: self.prologue_wait_us.load(Ordering::Relaxed),
+            base_reused: self.base_reused.load(Ordering::Relaxed),
+            base_fallback: self.base_fallback.load(Ordering::Relaxed),
+        }
     }
 
     /// `(entries, text bytes, token bytes)` currently cached.
@@ -482,14 +564,16 @@ impl SharedHeaders {
 
     /// Forgets one file (it changed on disk).
     pub fn invalidate(&self, key: u64) {
-        self.prologues.retain(|p| p.deps.binary_search(&key).is_err());
+        self.base_prologues.retain(|p| !p.has_dep(key));
+        self.prologues.retain(|p| !p.has_dep(key));
         self.headers.remove(key);
     }
 
     /// Drops shared prologues whose dependency list contains `key` (e.g. a
     /// `name_key` recorded for a previously missing file).
     pub fn invalidate_prologues(&self, key: u64) {
-        self.prologues.retain(|p| p.deps.binary_search(&key).is_err());
+        self.base_prologues.retain(|p| !p.has_dep(key));
+        self.prologues.retain(|p| !p.has_dep(key));
     }
 
     /// Pre-populates the cached directive stream of `path` from `src` if not already present.
@@ -572,10 +656,44 @@ fn log_unresolved_force_include(name: &str, base: &str) {
 }
 
 /// What a flag set's force-includes leave behind: the macro table every TU
-/// starts from, plus the records and state replayed at the start of each TU.
-/// Computed once per flag set and shared by all workers.
+struct ResolutionRecord {
+    name: String,
+    first_comp_hash: u64,
+    name_key: u64,
+    dir_idx: u32,
+    resolved: Option<u64>,
+}
+
+struct BasePrologueCheck {
+    dirs: Vec<IncludeDir>,
+    records: Vec<ResolutionRecord>,
+    has_include_next: bool,
+}
+
+impl BasePrologueCheck {
+    fn heap_bytes(&self) -> usize {
+        self.dirs.iter().map(|d| d.path.capacity() + std::mem::size_of::<IncludeDir>()).sum::<usize>()
+            + self.records.iter().map(|r| r.name.capacity() + std::mem::size_of::<ResolutionRecord>()).sum::<usize>()
+    }
+}
+
+#[derive(Default)]
+struct ResolutionRecorder {
+    seen: FxHashSet<u64>,
+    records: Vec<ResolutionRecord>,
+    has_include_next: bool,
+}
+
+/// Preprocessor state after running a flag set's force-includes (`-include` / `/FI`).
+/// Computed once per flag set and shared by all workers. When a flag set has 2+
+/// force-includes (e.g. a shared engine PCH followed by per-module `Definitions.*.h`),
+/// the per-flag-set entry is a thin overlay (`parent` + `MacroDelta`) referencing
+/// the shared base prologue instead of duplicating the multi-MiB base macro table.
 struct Prologue {
+    parent: Option<Arc<Prologue>>,
     base: MacroTable,
+    delta: Option<MacroDelta>,
+    resolutions: Option<BasePrologueCheck>,
     once: FxHashSet<u64>,
     /// Files actually entered while running the force-includes; when one of
     /// them is later preprocessed as the main file, its own include guard must
@@ -594,6 +712,8 @@ struct Prologue {
 impl Prologue {
     fn heap_bytes(&self) -> usize {
         self.base.heap_bytes()
+            + self.delta.as_ref().map_or(0, MacroDelta::heap_bytes)
+            + self.resolutions.as_ref().map_or(0, BasePrologueCheck::heap_bytes)
             + self.once.capacity() * 8
             + self.entered.capacity() * 8
             + self.deps.capacity() * 8
@@ -603,12 +723,65 @@ impl Prologue {
             + self.diagnostics.capacity() * std::mem::size_of::<PpDiag>()
             + self.pool.capacity()
     }
+
+    fn has_dep(&self, key: u64) -> bool {
+        self.deps.binary_search(&key).is_ok() || self.parent.as_ref().is_some_and(|p| p.has_dep(key))
+    }
+
+    fn has_entered(&self, key: u64) -> bool {
+        self.entered.contains(&key) || self.parent.as_ref().is_some_and(|p| p.has_entered(key))
+    }
+
+    fn apply_to_table(&self, t: &mut MacroTable) {
+        if let (Some(parent), Some(delta)) = (&self.parent, &self.delta) {
+            t.reset_from(&parent.base);
+            t.apply_delta(delta);
+        } else {
+            t.reset_from(&self.base);
+        }
+    }
+
+    fn replay_into(&self, deps: &mut Vec<u64>, once: &mut FxHashSet<u64>, out: &mut PpOutput) {
+        if let Some(parent) = &self.parent {
+            parent.replay_into(deps, once, out);
+        }
+        deps.extend_from_slice(&self.deps);
+        once.extend(self.once.iter().copied());
+        let pool_off = out.pool.len() as u32;
+        out.pool.push_str(&self.pool);
+        if pool_off == 0 {
+            out.includes.extend_from_slice(&self.includes);
+        } else {
+            out.includes.reserve(self.includes.len());
+            for inc in &self.includes {
+                out.includes.push(IncludeRecord {
+                    loc: inc.loc,
+                    angled: inc.angled,
+                    name: (inc.name.0 + pool_off, inc.name.1),
+                    resolved: if inc.resolved.1 > 0 { (inc.resolved.0 + pool_off, inc.resolved.1) } else { (0, 0) },
+                });
+            }
+        }
+        out.defines.extend_from_slice(&self.defines);
+        out.skipped.extend_from_slice(&self.skipped);
+        out.diagnostics.extend_from_slice(&self.diagnostics);
+        out.stats.expansions += self.stats.expansions;
+        out.stats.headers_entered += self.stats.headers_entered;
+        out.stats.skipped_guard += self.stats.skipped_guard;
+        out.stats.skipped_once += self.stats.skipped_once;
+        out.stats.unresolved += self.stats.unresolved;
+        out.stats.header_diags += self.stats.header_diags;
+        out.stats.header_cache_hits += self.stats.header_cache_hits;
+    }
 }
 
 impl Default for Prologue {
     fn default() -> Self {
         Self {
+            parent: None,
             base: MacroTable::new(),
+            delta: None,
+            resolutions: None,
             once: FxHashSet::default(),
             entered: FxHashSet::default(),
             counter: 0,
@@ -641,6 +814,7 @@ pub struct Preprocessor<'fs, P: FileProvider> {
     pub(super) dirs: Vec<IncludeDir>,
     force_includes: Vec<ForceInclude>,
     prologue_entered: Option<FxHashSet<u64>>,
+    res_recorder: Option<ResolutionRecorder>,
 
     /// Working macro table for the current TU.
     pub(super) t: MacroTable,
@@ -710,6 +884,7 @@ impl<'fs, P: FileProvider> Preprocessor<'fs, P> {
             dirs: Vec::new(),
             force_includes: Vec::new(),
             prologue_entered: None,
+            res_recorder: None,
             t: MacroTable::new(),
             ctx: Vec::new(),
             vec_pool: Vec::new(),
@@ -852,7 +1027,7 @@ impl<'fs, P: FileProvider> Preprocessor<'fs, P> {
                 m.disabled = false;
             }
         }
-        self.t.reset_from(&self.prologue.base);
+        self.prologue.apply_to_table(&mut self.t);
         self.reset_tu_state();
 
         let mut main_path = path.to_owned();
@@ -867,22 +1042,14 @@ impl<'fs, P: FileProvider> Preprocessor<'fs, P> {
         if first {
             self.deps.clear();
             self.deps.push(key);
-            let p = &*self.prologue;
-            self.deps.extend_from_slice(&p.deps);
-            self.once.clone_from(&p.once);
-            if p.entered.contains(&key) {
+            self.prologue.replay_into(&mut self.deps, &mut self.once, out);
+            if self.prologue.has_entered(key) {
                 self.once.remove(&key);
                 if let Some(guard) = directives::main_file_guard(src, &toks) {
                     self.t.undef(guard);
                 }
             }
-            self.counter = p.counter;
-            out.includes.extend_from_slice(&p.includes);
-            out.defines.extend_from_slice(&p.defines);
-            out.skipped.extend_from_slice(&p.skipped);
-            out.diagnostics.extend_from_slice(&p.diagnostics);
-            out.pool.push_str(&p.pool);
-            out.stats = p.stats;
+            self.counter = self.prologue.counter;
         }
 
         while let Some(t) = self.expand_next(&mut inp, out, 0, true) {
@@ -927,14 +1094,296 @@ impl<'fs, P: FileProvider> Preprocessor<'fs, P> {
         self.file_depth = 0;
     }
 
+    /// Prebuilds the shared base prologue (`force_includes[0]`) for `flags` into
+    /// [`SharedHeaders`] so multiple distinct bases can be built in parallel before
+    /// the main TU queue starts.
+    pub fn prebuild_base_prologue(&mut self, flags: &FlagSet) {
+        let Some(bkey) = base_prologue_key(flags, &self.cfg) else { return };
+        let Some(shared) = self.shared.clone() else { return };
+        self.set_flags(flags);
+        let _ = shared.get_or_build_base_prologue(bkey, || self.compute_base_prologue());
+    }
+
     /// Selects this flag set's prologue, computing it if no worker has yet.
     fn build_prologue(&mut self) {
         self.prologue_stale = false;
         let key = self.base_key.unwrap_or(0);
         self.prologue = match self.shared.clone() {
-            Some(s) => s.get_or_build_prologue(key, || self.compute_prologue()),
+            Some(s) => s.get_or_build_prologue(key, || self.compute_prologue_with_shared(&s)),
             None => Arc::new(self.compute_prologue()),
         };
+    }
+
+    fn compute_prologue_with_shared(&mut self, shared: &SharedHeaders) -> Prologue {
+        if let Some(bkey) = base_prologue_key(&self.flags, &self.cfg) {
+            let base = shared.get_or_build_base_prologue(bkey, || self.compute_base_prologue());
+            self.deps.clear();
+            let valid = base.resolutions.as_ref().is_some_and(|check| self.resolutions_match(check));
+            if valid {
+                shared.base_reused.fetch_add(1, Ordering::Relaxed);
+                return self.compute_overlay_prologue(base);
+            }
+            shared.base_fallback.fetch_add(1, Ordering::Relaxed);
+        }
+        self.compute_prologue()
+    }
+
+    fn run_force_include_slice(&mut self, start: usize, end: usize, out: &mut PpOutput) {
+        for k in start..end {
+            let name = self.force_includes[k].name.clone();
+            let base = self.force_includes[k].base.clone();
+            self.file_depth = 0;
+            let quote = is_absolute_path(&base);
+            if quote {
+                let mut virt = base.clone();
+                if !virt.ends_with('/') {
+                    virt.push('/');
+                }
+                virt.push_str("<command-line>");
+                self.set_file(0, &virt, 0, NONE);
+            } else {
+                self.set_file(0, "<command-line>", 0, NONE);
+            }
+            if let Some(r) = self.resolve(&name, quote, false) {
+                self.enter_file(r.key, r.dir_idx, out);
+            } else {
+                log_unresolved_force_include(&name, &base);
+            }
+        }
+        self.file_depth = 0;
+    }
+
+    /// Builds a shared base prologue for `force_includes[0]`, recording all
+    /// include resolutions so other flag sets can validate reuse against their `-I`.
+    fn compute_base_prologue(&mut self) -> Prologue {
+        self.build_predefined();
+        let mut p = Prologue { base: self.t.clone(), ..Prologue::default() };
+        if self.force_includes.is_empty() || !self.cfg.follow_includes {
+            p.base.seal();
+            return p;
+        }
+        let mut out = PpOutput::default();
+        self.reset_tu_state();
+        self.deps.clear();
+        self.prologue_entered = Some(FxHashSet::default());
+        self.res_recorder = Some(ResolutionRecorder::default());
+        self.run_force_include_slice(0, 1, &mut out);
+        let rec = self.res_recorder.take().unwrap_or_default();
+        p.entered = self.prologue_entered.take().unwrap_or_default();
+        for c in &self.cond {
+            out.diagnostics.push(PpDiag { loc: c.loc, kind: DiagKind::UnterminatedIf });
+        }
+        self.cond.clear();
+        self.deps.sort_unstable();
+        self.deps.dedup();
+        self.deps.shrink_to_fit();
+        p.once = std::mem::take(&mut self.once);
+        p.counter = self.counter;
+        p.deps = std::mem::take(&mut self.deps);
+        p.includes = out.includes;
+        p.defines = out.defines;
+        p.skipped = out.skipped;
+        p.diagnostics = out.diagnostics;
+        p.pool = out.pool;
+        p.stats = out.stats;
+        p.resolutions = Some(BasePrologueCheck {
+            dirs: self.dirs.clone(),
+            records: rec.records,
+            has_include_next: rec.has_include_next,
+        });
+        p.base.clone_from(&self.t);
+        p.base.seal();
+        p
+    }
+
+    /// Runs `force_includes[1..]` on top of a validated shared `parent` base prologue,
+    /// capturing only the tiny [`MacroDelta`] and incremental metadata.
+    /// `self.deps` already holds any negative probes recorded by `resolutions_match`.
+    fn compute_overlay_prologue(&mut self, parent: Arc<Prologue>) -> Prologue {
+        self.t.reset_from(&parent.base);
+        self.reset_tu_state();
+        self.once.clone_from(&parent.once);
+        self.counter = parent.counter;
+        self.prologue_entered = Some(FxHashSet::default());
+        let mut out = PpOutput::default();
+        self.run_force_include_slice(1, self.force_includes.len(), &mut out);
+        let entered = self.prologue_entered.take().unwrap_or_default();
+        for c in &self.cond {
+            out.diagnostics.push(PpDiag { loc: c.loc, kind: DiagKind::UnterminatedIf });
+        }
+        self.cond.clear();
+        let delta = self.t.capture_delta(&parent.base);
+        let once_extra: FxHashSet<u64> = self.once.iter().copied().filter(|k| !parent.once.contains(k)).collect();
+        self.once.clear();
+        self.deps.sort_unstable();
+        self.deps.dedup();
+        let mut deps = std::mem::take(&mut self.deps);
+        deps.shrink_to_fit();
+        out.includes.shrink_to_fit();
+        out.defines.shrink_to_fit();
+        out.pool.shrink_to_fit();
+        Prologue {
+            parent: Some(parent),
+            base: MacroTable::new(),
+            delta: Some(delta),
+            resolutions: None,
+            once: once_extra,
+            entered,
+            counter: self.counter,
+            deps,
+            includes: out.includes,
+            defines: out.defines,
+            skipped: out.skipped,
+            diagnostics: out.diagnostics,
+            pool: out.pool,
+            stats: out.stats,
+        }
+    }
+
+    /// Validates that every include resolution performed when building `check`
+    /// produces the exact same target under `self.dirs`. Only directories in
+    /// `self.dirs` that are new (absent from `check.dirs`) or reordered earlier
+    /// than a matched base directory can shadow a base resolution; each is
+    /// pre-filtered via [`FileProvider::dir_filter`] to avoid probing nonexistent
+    /// subdirectories. Any negative probes are recorded in `self.deps` so later
+    /// file creation invalidates this overlay.
+    fn resolutions_match(&mut self, check: &BasePrologueCheck) -> bool {
+        if self.dirs == check.dirs {
+            return true;
+        }
+        if check.has_include_next {
+            return false;
+        }
+        // Map each unique directory path in `check.dirs` to its first index.
+        let mut base_pos_of: rustc_hash::FxHashMap<&str, usize> =
+            rustc_hash::FxHashMap::with_capacity_and_hasher(check.dirs.len(), Default::default());
+        for (bi, d) in check.dirs.iter().enumerate() {
+            base_pos_of.entry(d.path.as_str()).or_insert(bi);
+        }
+        // For each dir in `self.dirs`, find its first index in `check.dirs` (or MAX if new),
+        // and for each dir in `check.dirs`, find its first index in `self.dirs`.
+        let mut self_base_pos = vec![usize::MAX; self.dirs.len()];
+        let mut base_to_self: Vec<Option<usize>> = vec![None; check.dirs.len()];
+        for (si, d) in self.dirs.iter().enumerate() {
+            if let Some(&bi) = base_pos_of.get(d.path.as_str()) {
+                self_base_pos[si] = bi;
+                if base_to_self[bi].is_none() {
+                    base_to_self[bi] = Some(si);
+                }
+            }
+        }
+        // A dir at `si` can shadow a later match at `sj > si` only if `self_base_pos[si] == MAX`
+        // (absent from `check.dirs`) or `self_base_pos[si] >= min_{sj > si} self_base_pos[sj]`
+        // (reordered earlier than some base dir that follows it).
+        let mut candidates: Vec<(usize, usize, Option<vfs::DirFilter>)> = Vec::new();
+        let mut min_after = usize::MAX;
+        for si in (0..self.dirs.len()).rev() {
+            let pos = self_base_pos[si];
+            if pos == usize::MAX || pos >= min_after {
+                let filter = self.fs.dir_filter(&self.dirs[si].path);
+                candidates.push((si, pos, filter));
+            }
+            if pos < min_after {
+                min_after = pos;
+            }
+        }
+        candidates.reverse();
+
+        for rec in &check.records {
+            if rec.resolved.is_some() && rec.dir_idx == NONE {
+                continue;
+            }
+            if rec.resolved.is_none() {
+                let mut checked_any = false;
+                for &(si, pos, ref filter) in &candidates {
+                    if pos != usize::MAX {
+                        continue;
+                    }
+                    checked_any = true;
+                    if let Some(f) = filter
+                        && !f.might_contain(&self.dirs[si].path, rec.first_comp_hash)
+                    {
+                        continue;
+                    }
+                    self.path_buf.clear();
+                    self.path_buf.push_str(&self.dirs[si].path);
+                    self.path_buf.push('/');
+                    self.path_buf.push_str(&rec.name);
+                    normalize_path(&mut self.path_buf);
+                    let k = path_key(&self.path_buf);
+                    if self.fs.exists_keyed(&self.path_buf, k) {
+                        return false;
+                    }
+                }
+                if checked_any {
+                    self.deps.push(rec.name_key);
+                }
+            } else if let Some(target_si) = base_to_self.get(rec.dir_idx as usize).copied().flatten() {
+                let b_idx = rec.dir_idx as usize;
+                let mut checked_any = false;
+                for &(si, pos, ref filter) in &candidates {
+                    if si >= target_si {
+                        break;
+                    }
+                    if pos < b_idx {
+                        continue;
+                    }
+                    checked_any = true;
+                    if let Some(f) = filter
+                        && !f.might_contain(&self.dirs[si].path, rec.first_comp_hash)
+                    {
+                        continue;
+                    }
+                    self.path_buf.clear();
+                    self.path_buf.push_str(&self.dirs[si].path);
+                    self.path_buf.push('/');
+                    self.path_buf.push_str(&rec.name);
+                    normalize_path(&mut self.path_buf);
+                    let k = path_key(&self.path_buf);
+                    if self.fs.exists_keyed(&self.path_buf, k) {
+                        if rec.resolved != Some(k) {
+                            return false;
+                        }
+                        self.deps.push(k);
+                        break;
+                    }
+                }
+                if checked_any {
+                    self.deps.push(rec.name_key);
+                }
+            } else {
+                // The winning base dir is absent from `self.dirs`; verify that
+                // searching `self.dirs` still resolves to the exact same file.
+                let b_idx = rec.dir_idx as usize;
+                let mut matched = None;
+                for si in 0..self.dirs.len() {
+                    if self_base_pos[si] < b_idx {
+                        continue;
+                    }
+                    if let Some(f) = self.fs.dir_filter(&self.dirs[si].path)
+                        && !f.might_contain(&self.dirs[si].path, rec.first_comp_hash)
+                    {
+                        continue;
+                    }
+                    self.path_buf.clear();
+                    self.path_buf.push_str(&self.dirs[si].path);
+                    self.path_buf.push('/');
+                    self.path_buf.push_str(&rec.name);
+                    normalize_path(&mut self.path_buf);
+                    let k = path_key(&self.path_buf);
+                    if self.fs.exists_keyed(&self.path_buf, k) {
+                        matched = Some(k);
+                        self.deps.push(k);
+                        break;
+                    }
+                }
+                if matched != rec.resolved {
+                    return false;
+                }
+                self.deps.push(rec.name_key);
+            }
+        }
+        true
     }
 
     /// Runs the flag set's force-included files once, so every TU starts from
@@ -951,28 +1400,7 @@ impl<'fs, P: FileProvider> Preprocessor<'fs, P> {
         self.reset_tu_state();
         self.deps.clear();
         self.prologue_entered = Some(FxHashSet::default());
-        for k in 0..self.force_includes.len() {
-            let name = self.force_includes[k].name.clone();
-            let base = self.force_includes[k].base.clone();
-            self.file_depth = 0;
-            let quote = is_absolute_path(&base);
-            if quote {
-                let mut virt = base.clone();
-                if !virt.ends_with('/') {
-                    virt.push('/');
-                }
-                virt.push_str("<command-line>");
-                self.set_file(0, &virt, 0, NONE);
-            } else {
-                self.set_file(0, "<command-line>", 0, NONE);
-            }
-            if let Some(r) = self.resolve(&name, quote, false) {
-                self.enter_file(r.key, r.dir_idx, &mut out);
-            } else {
-                log_unresolved_force_include(&name, &base);
-            }
-        }
-        self.file_depth = 0;
+        self.run_force_include_slice(0, self.force_includes.len(), &mut out);
         p.entered = self.prologue_entered.take().unwrap_or_default();
         for c in &self.cond {
             out.diagnostics.push(PpDiag { loc: c.loc, kind: DiagKind::UnterminatedIf });
@@ -1226,7 +1654,7 @@ impl<'fs, P: FileProvider> Preprocessor<'fs, P> {
     /// depended on a file of that name being absent.
     pub fn invalidate_path(&mut self, path: &str) {
         let name = vfs::name_key(path);
-        if self.prologue.deps.binary_search(&name).is_ok() {
+        if self.prologue.has_dep(name) {
             self.prologue_stale = true;
         }
         if let Some(s) = &self.shared {
@@ -1255,7 +1683,7 @@ impl<'fs, P: FileProvider> Preprocessor<'fs, P> {
             s.invalidate(key);
         }
         self.guards.remove(&key);
-        if self.prologue.deps.binary_search(&key).is_ok() {
+        if self.prologue.has_dep(key) {
             self.prologue_stale = true;
         }
         self.snapshots.retain(|&k, s| k == key || !s.deps.contains(&key));
@@ -1299,7 +1727,7 @@ impl<'fs, P: FileProvider> Preprocessor<'fs, P> {
 
         if let Some(&(found, po, pl)) = self.resolve_cache.get(&ck) {
             self.deps.extend_from_slice(&self.probes[po as usize..(po + pl) as usize]);
-            return match found {
+            let res = match found {
                 Some((o, l, dir, key)) => {
                     self.path_buf.clear();
                     self.path_buf.push_str(&self.resolved_paths[o as usize..(o + l) as usize]);
@@ -1307,6 +1735,8 @@ impl<'fs, P: FileProvider> Preprocessor<'fs, P> {
                 }
                 None => None,
             };
+            self.record_resolution(name, next, res);
+            return res;
         }
 
         let probe_start = self.probes.len();
@@ -1351,7 +1781,7 @@ impl<'fs, P: FileProvider> Preprocessor<'fs, P> {
         }
         let (po, pl) = (probe_start as u32, (self.probes.len() - probe_start) as u32);
         self.deps.extend_from_slice(&self.probes[probe_start..]);
-        match found {
+        let res = match found {
             Some(dir_idx) => {
                 let key = path_key(&self.path_buf);
                 let o = self.resolved_paths.len() as u32;
@@ -1363,6 +1793,174 @@ impl<'fs, P: FileProvider> Preprocessor<'fs, P> {
                 self.resolve_cache.insert(ck, (None, po, pl));
                 None
             }
+        };
+        self.record_resolution(name, next, res);
+        res
+    }
+
+    fn record_resolution(&mut self, name: &str, next: bool, res: Option<Resolved>) {
+        let Some(rec) = self.res_recorder.as_mut() else { return };
+        if next {
+            rec.has_include_next = true;
+            return;
         }
+        let dir_idx = res.map_or(NONE, |r| r.dir_idx);
+        let resolved = res.map(|r| r.key);
+        let mut h = FieldHasher::new();
+        h.str(name).u64(u64::from(dir_idx)).u64(resolved.unwrap_or(0)).u64(resolved.is_some() as u64);
+        if rec.seen.insert(h.finish()) {
+            let first_comp = if is_absolute_path(name) {
+                ""
+            } else {
+                name.split(['/', '\\']).next().unwrap_or("")
+            };
+            let first_comp_hash = vfs::entry_name_hash(first_comp);
+            let base_name = name.rsplit(['/', '\\']).next().unwrap_or(name);
+            let name_key = vfs::name_key(base_name);
+            rec.records.push(ResolutionRecord {
+                name: name.to_owned(),
+                first_comp_hash,
+                name_key,
+                dir_idx,
+                resolved,
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod prologue_tests {
+    use super::*;
+    use crate::pp::vfs::{MemFs, path_key};
+    use crate::workspace::compile_commands::{FlagSet, ForceInclude, IncludeDir, IncludeKind};
+
+    fn pp_text(out: &PpOutput, src: &str) -> String {
+        let mut s = String::new();
+        for t in &out.tokens {
+            if !s.is_empty() {
+                s.push(' ');
+            }
+            s.push_str(out.text(t, src));
+        }
+        s
+    }
+
+    fn run_tu(
+        fs: &MemFs,
+        shared: &Arc<SharedHeaders>,
+        dirs: &[&str],
+        fis: &[&str],
+        tu_path: &str,
+        tu_text: &str,
+    ) -> String {
+        let flags = FlagSet {
+            include_dirs: dirs
+                .iter()
+                .map(|d| IncludeDir { path: (*d).to_owned(), kind: IncludeKind::Normal })
+                .collect(),
+            force_includes: fis
+                .iter()
+                .map(|f| ForceInclude { name: (*f).to_owned(), base: String::new() })
+                .collect(),
+            ..FlagSet::default()
+        };
+        let mut pp = Preprocessor::new(fs, PpConfig::default());
+        pp.set_shared(Arc::clone(shared));
+        pp.set_flags(&flags);
+        let mut out = PpOutput::default();
+        pp.run(tu_path, tu_text, &mut out);
+        pp_text(&out, tu_text)
+    }
+
+    #[test]
+    fn shared_base_prologue_reused_across_modules_with_macro_delta() {
+        let fs = MemFs::new()
+            .with("/inc/pch.h", "#pragma once\n#include \"core.h\"\n#define PCH_KEEP 10\n#define PCH_OVER 20\n#define PCH_UNDEF 30\n")
+            .with("/inc/core.h", "#pragma once\n#define CORE_VAL 42\n")
+            .with("/modA/defs.h", "#pragma once\n#undef PCH_UNDEF\n#undef PCH_OVER\n#define PCH_OVER 200\n#define MOD_ID 1\n")
+            .with("/modB/defs.h", "#pragma once\n#define MOD_ID 2\n");
+
+        let shared = Arc::new(SharedHeaders::default());
+        let tu = "int a = CORE_VAL + PCH_KEEP + PCH_OVER + MOD_ID;\n#ifdef PCH_UNDEF\nint b = PCH_UNDEF;\n#endif\n";
+
+        let out_a = run_tu(&fs, &shared, &["/modA", "/inc"], &["pch.h", "/modA/defs.h"], "/modA/a.cpp", tu);
+        let out_b = run_tu(&fs, &shared, &["/modB", "/inc"], &["pch.h", "/modB/defs.h"], "/modB/b.cpp", tu);
+        // Second TU in modA exercises reapplying the cached overlay delta cleanly.
+        let out_a2 = run_tu(&fs, &shared, &["/modA", "/inc"], &["pch.h", "/modA/defs.h"], "/modA/a2.cpp", tu);
+
+        assert!(out_a.contains("42 + 10 + 200 + 1"), "unexpected modA output: {out_a}");
+        assert!(!out_a.contains("int b"), "PCH_UNDEF should be undefined in modA: {out_a}");
+        assert_eq!(out_a, out_a2);
+
+        assert!(out_b.contains("42 + 10 + 20 + 2"), "unexpected modB output: {out_b}");
+        assert!(out_b.contains("int b = 30"), "PCH_UNDEF should remain defined in modB: {out_b}");
+
+        let m = shared.prologue_metrics();
+        assert_eq!(m.base_reused, 2, "both modules should reuse the shared base");
+        assert_eq!(m.base_fallback, 0, "no fallbacks expected");
+    }
+
+    #[test]
+    fn shared_base_falls_back_when_consumer_shadows_included_header() {
+        let fs = MemFs::new()
+            .with("/inc/pch.h", "#pragma once\n#include <core.h>\n")
+            .with("/inc/core.h", "#pragma once\n#define CORE_VAL 1\n")
+            .with("/shadow/core.h", "#pragma once\n#define CORE_VAL 999\n")
+            .with("/modA/defs.h", "#pragma once\n#define M 1\n")
+            .with("/modB/defs.h", "#pragma once\n#define M 2\n");
+
+        let shared = Arc::new(SharedHeaders::default());
+        let tu = "int x = CORE_VAL + M;\n";
+
+        let out_a = run_tu(&fs, &shared, &["/modA", "/inc"], &["pch.h", "/modA/defs.h"], "/modA/a.cpp", tu);
+        let out_b = run_tu(&fs, &shared, &["/shadow", "/modB", "/inc"], &["pch.h", "/modB/defs.h"], "/modB/b.cpp", tu);
+
+        assert!(out_a.contains("1 + 1"), "modA should see /inc/core.h: {out_a}");
+        assert!(out_b.contains("999 + 2"), "modB must fall back and see /shadow/core.h: {out_b}");
+
+        let m = shared.prologue_metrics();
+        assert_eq!(m.base_reused, 1);
+        assert_eq!(m.base_fallback, 1);
+    }
+
+    #[test]
+    fn shared_base_falls_back_when_reordered_dirs_shadow_header() {
+        let fs = MemFs::new()
+            .with("/inc/pch.h", "#pragma once\n#include \"cfg.h\"\n")
+            .with("/dir1/cfg.h", "#pragma once\n#define CFG 11\n")
+            .with("/dir2/cfg.h", "#pragma once\n#define CFG 22\n")
+            .with("/modA/defs.h", "#pragma once\n#define M 1\n")
+            .with("/modB/defs.h", "#pragma once\n#define M 2\n");
+
+        let shared = Arc::new(SharedHeaders::default());
+        let tu = "int x = CFG + M;\n";
+
+        let out_a = run_tu(&fs, &shared, &["/inc", "/dir1", "/dir2"], &["pch.h", "/modA/defs.h"], "/modA/a.cpp", tu);
+        let out_b = run_tu(&fs, &shared, &["/inc", "/dir2", "/dir1"], &["pch.h", "/modB/defs.h"], "/modB/b.cpp", tu);
+
+        assert!(out_a.contains("11 + 1"), "modA should resolve /dir1/cfg.h: {out_a}");
+        assert!(out_b.contains("22 + 2"), "modB with swapped dirs must resolve /dir2/cfg.h: {out_b}");
+        assert_eq!(shared.prologue_metrics().base_fallback, 1);
+    }
+
+    #[test]
+    fn shared_base_and_overlay_invalidate_on_header_change() {
+        let mut fs = MemFs::new()
+            .with("/inc/pch.h", "#pragma once\n#include \"core.h\"\n")
+            .with("/inc/core.h", "#pragma once\n#define CORE_VAL 1\n")
+            .with("/modA/defs.h", "#pragma once\n#define M 10\n");
+
+        let shared = Arc::new(SharedHeaders::default());
+        let tu = "int x = CORE_VAL + M;\n";
+
+        let out1 = run_tu(&fs, &shared, &["/modA", "/inc"], &["pch.h", "/modA/defs.h"], "/modA/a.cpp", tu);
+        assert!(out1.contains("1 + 10"), "initial output: {out1}");
+
+        // Edit header inside shared base; invalidating its key must drop both base and overlay.
+        fs.add("/inc/core.h", "#pragma once\n#define CORE_VAL 77\n");
+        shared.invalidate(path_key("/inc/core.h"));
+
+        let out2 = run_tu(&fs, &shared, &["/modA", "/inc"], &["pch.h", "/modA/defs.h"], "/modA/a.cpp", tu);
+        assert!(out2.contains("77 + 10"), "updated output after base header edit: {out2}");
     }
 }

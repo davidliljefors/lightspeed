@@ -214,15 +214,46 @@ const GCC_INCLUDES: &[(&str, IncludeKind)] = &[
 ];
 const MSVC_INCLUDES: &[(&str, IncludeKind)] = &[("external:I", IncludeKind::System), ("imsvc", IncludeKind::System)];
 
-/// Extracts flags from a full argv (`args[0]` is the compiler).
-pub fn parse_args(args: &[String], directory: &str) -> FlagSet {
-    let mut out = FlagSet { compiler: args.first().map(|c| normalize(c.clone())), ..FlagSet::default() };
-    let msvc = args.first().is_some_and(|c| is_msvc_driver(c));
-    let mut i = 1;
+type RspCache = std::sync::Mutex<hashbrown::HashMap<String, std::sync::Arc<Vec<String>>, FxBuildHasher>>;
+
+fn load_rsp_args(path: &str, cache: Option<&RspCache>) -> Option<std::sync::Arc<Vec<String>>> {
+    if let Some(c) = cache {
+        if let Some(hit) = c.lock().unwrap_or_else(|e| e.into_inner()).get(path) {
+            return Some(hit.clone());
+        }
+    }
+    let text = std::fs::read_to_string(path).ok()?;
+    let parsed = std::sync::Arc::new(split_command(&text));
+    if let Some(c) = cache {
+        c.lock().unwrap_or_else(|e| e.into_inner()).insert(path.to_owned(), parsed.clone());
+    }
+    Some(parsed)
+}
+
+fn parse_arg_slice(
+    args: &[String],
+    directory: &str,
+    msvc: bool,
+    depth: u32,
+    out: &mut FlagSet,
+    rsp_cache: Option<&RspCache>,
+) {
+    let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
         let next = args.get(i + 1);
         let mut consumed = 1;
+        if let Some(rsp) = a.strip_prefix('@')
+            && !rsp.is_empty()
+            && depth < 8
+        {
+            let rsp_path = absolutize(directory, rsp);
+            if let Some(rsp_args) = load_rsp_args(&rsp_path, rsp_cache) {
+                parse_arg_slice(&rsp_args, directory, msvc, depth + 1, out, rsp_cache);
+            }
+            i += 1;
+            continue;
+        }
         let slash = msvc && a.starts_with('/');
         if a.starts_with('-') || slash {
             let body = &a[1..];
@@ -258,7 +289,20 @@ pub fn parse_args(args: &[String], directory: &str) -> FlagSet {
         }
         i += consumed;
     }
+}
+
+fn parse_args_with_rsp(args: &[String], directory: &str, rsp_cache: Option<&RspCache>) -> FlagSet {
+    let mut out = FlagSet { compiler: args.first().map(|c| normalize(c.clone())), ..FlagSet::default() };
+    let msvc = args.first().is_some_and(|c| is_msvc_driver(c));
+    if args.len() > 1 {
+        parse_arg_slice(&args[1..], directory, msvc, 0, &mut out, rsp_cache);
+    }
     out
+}
+
+/// Extracts flags from a full argv (`args[0]` is the compiler).
+pub fn parse_args(args: &[String], directory: &str) -> FlagSet {
+    parse_args_with_rsp(args, directory, None)
 }
 
 #[derive(Deserialize)]
@@ -486,13 +530,14 @@ impl CompileDb {
             entry_pairs.push((e.file_id, e.dir_id, pair_idx));
         }
 
+        let rsp_cache = RspCache::default();
         let parsed_pairs: Vec<(FlagSet, u64)> = unique_pairs
             .par_iter()
             .map(|&(dir_id, arg_list_id)| {
                 let a0 = arg_list_offsets[arg_list_id as usize] as usize;
                 let a1 = arg_list_offsets[arg_list_id as usize + 1] as usize;
                 let args: Vec<String> = arg_string_ids[a0..a1].iter().map(|&sid| strings[sid as usize].to_owned()).collect();
-                let flags = parse_args(&args, strings[dir_id as usize]);
+                let flags = parse_args_with_rsp(&args, strings[dir_id as usize], Some(&rsp_cache));
                 let hash = flags.hash();
                 (flags, hash)
             })
@@ -602,6 +647,7 @@ impl CompileDb {
         // Arc, decided here in parallel so the sequential pass below never compares them.
         type Shard = std::sync::Mutex<hashbrown::HashMap<u64, Vec<std::sync::Arc<FlagSet>>, FxBuildHasher>>;
         let interned: Vec<Shard> = (0..64).map(|_| Default::default()).collect();
+        let rsp_cache = RspCache::default();
         let parsed: Vec<(String, std::sync::Arc<FlagSet>, u64)> = raw
             .par_iter()
             .map(|e| {
@@ -610,7 +656,7 @@ impl CompileDb {
                     (None, Some(c)) => split_command(c),
                     (None, None) => Vec::new(),
                 };
-                let flags = parse_args(&args, &e.directory);
+                let flags = parse_args_with_rsp(&args, &e.directory, Some(&rsp_cache));
                 let hash = flags.hash();
                 let mut shard = interned[hash as usize % interned.len()].lock().unwrap_or_else(|e| e.into_inner());
                 let same = shard.entry(hash).or_default();
@@ -955,5 +1001,28 @@ mod tests {
         let mut bad_magic = bytes;
         bad_magic[0] = b'X';
         assert!(matches!(CompileDb::from_bin(&bad_magic), Err(CompileDbError::Bin(_))));
+    }
+
+    #[test]
+    fn expands_response_files_in_args_and_bin() {
+        let dir = tempfile::tempdir().unwrap();
+        let rsp_path = dir.path().join("UE5_includes.rsp");
+        std::fs::write(&rsp_path, "-I\"D:/UE/Engine/Source/Runtime/Core/Public\"\n-I\"D:/UE/With Spaces/Inc\"\n").unwrap();
+        let rsp_arg = format!("@{}", rsp_path.to_string_lossy().replace('\\', "/"));
+
+        // Self-referencing cycle must terminate cleanly without overflowing.
+        let cycle_path = dir.path().join("cycle.rsp");
+        let cycle_arg = format!("@{}", cycle_path.to_string_lossy().replace('\\', "/"));
+        std::fs::write(&cycle_path, format!("-IC:/BeforeCycle\n{cycle_arg}\n")).unwrap();
+
+        let args = ["clang-cl", "/c", "-ID:/UE/Module/Private", rsp_arg.as_str(), cycle_arg.as_str(), "a.cpp"];
+        let bin_bytes = CompileDb::encode_bin(&[("a.cpp", "/p", &args)]);
+        let db = CompileDb::from_bin(&bin_bytes).unwrap();
+        let entry = db.get("/p/a.cpp").unwrap();
+        let incs: Vec<&str> = db.flags(entry).include_dirs.iter().map(|d| d.path.as_str()).collect();
+        assert_eq!(incs[0], "D:/UE/Module/Private");
+        assert!(incs.contains(&"D:/UE/Engine/Source/Runtime/Core/Public"));
+        assert!(incs.contains(&"D:/UE/With Spaces/Inc"));
+        assert!(incs.contains(&"C:/BeforeCycle"));
     }
 }

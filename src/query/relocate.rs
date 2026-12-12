@@ -5,17 +5,74 @@ use super::{Implementation, Query, sig_tokens};
 use crate::lexer::{Token, TokenKind as K};
 use crate::symbols::{SymbolFlags, SymbolId};
 
+/// True when `offset` lies on the callable's qualified name (e.g. `Foo::bar`, `~Foo`, `operator==`)
+/// rather than inside its parameter list or function body.
+fn offset_on_callable_name(text: &str, name0: u32, name1: u32, extent_start: u32, offset: u32) -> bool {
+    if offset > name1 {
+        return false;
+    }
+    if offset >= name0 {
+        return true;
+    }
+    let prefix = match text.get(extent_start as usize..name0 as usize) {
+        Some(p) => p,
+        None => return false,
+    };
+    let toks = sig_tokens(prefix);
+    let mut start = name0;
+    let mut i = toks.len();
+    // Include leading `~` on destructors (`~Foo`) and `operator` keyword if outside `name0`.
+    if i > 0 && matches!(toks[i - 1].kind, K::Tilde) {
+        i -= 1;
+        start = extent_start + toks[i].start;
+    }
+    // Walk backwards over `Qual::` / `Qual<...>::` qualifier chains.
+    while i >= 2 && toks[i - 1].kind == K::ColonColon {
+        i -= 1; // step onto `::`
+        start = extent_start + toks[i].start;
+        // Skip optional template argument list `<...>` before `::`.
+        if i > 0 && toks[i - 1].kind == K::Gt {
+            let mut depth = 1i32;
+            i -= 1;
+            while i > 0 && depth > 0 {
+                i -= 1;
+                match toks[i].kind {
+                    K::Gt => depth += 1,
+                    K::Lt => depth -= 1,
+                    _ => {}
+                }
+            }
+            if depth != 0 {
+                break;
+            }
+            start = extent_start + toks[i].start;
+        }
+        if i > 0 && toks[i - 1].kind == K::Ident {
+            i -= 1;
+            start = extent_start + toks[i].start;
+        } else {
+            break;
+        }
+    }
+    offset >= start && offset <= name1
+}
+
 impl Query<'_> {
     /// Title of the move-definition action at `offset`, without reading the target `.cpp` for `move_out`
     /// or lexing full headers for `move_in`.
     pub fn move_definition_preview_at(&self, path: &str, offset: u32) -> Option<String> {
         let (db, idx) = (&self.idx.db, self.idx);
         let fi = idx.file_index(path)?;
+        let text = self.texts.text(path)?;
         let id = idx
             .file_symbols(fi)
             .filter(|&id| {
                 let s = db.symbol(id);
-                s.kind.is_callable() && s.extent_start <= offset && offset < s.extent_end
+                if !s.kind.is_callable() || offset < s.extent_start || offset >= s.extent_end {
+                    return false;
+                }
+                let (name0, name1) = db.name_range(id);
+                offset_on_callable_name(text.as_str(), name0, name1, s.extent_start, offset)
             })
             .min_by_key(|&id| db.symbol(id).extent_end - db.symbol(id).extent_start)?;
         let s = db.symbol(id);
@@ -29,7 +86,6 @@ impl Query<'_> {
                 return None;
             }
             let target = self.target_file(id, &self.siblings(id)).filter(|&t| t != fi)?;
-            let text = self.texts.text(path)?;
             self.movable_body_slice(id, text.as_str(), true)?;
             Some(format!("Move '{}' definition to {}", db.qualified_name(id), idx.files[target].path.rsplit('/').next().unwrap_or("")))
         } else {
@@ -38,7 +94,6 @@ impl Query<'_> {
                 return None;
             }
             let dfile = idx.file_index(db.file_path(decl))?;
-            let text = self.texts.text(path)?;
             let (slice, toks, lparen, rparen) = self.movable_body_slice(id, text.as_str(), false)?;
             let dtext = self.texts.text(&idx.files[dfile].path)?;
             let dslice = dtext.as_str().get(d.extent_start as usize..d.extent_end as usize)?;
@@ -96,11 +151,16 @@ impl Query<'_> {
     pub fn move_definition_at(&self, path: &str, offset: u32) -> Option<Implementation> {
         let (db, idx) = (&self.idx.db, self.idx);
         let fi = idx.file_index(path)?;
+        let text = self.texts.text(path)?;
         let id = idx
             .file_symbols(fi)
             .filter(|&id| {
                 let s = db.symbol(id);
-                s.kind.is_callable() && s.extent_start <= offset && offset < s.extent_end
+                if !s.kind.is_callable() || offset < s.extent_start || offset >= s.extent_end {
+                    return false;
+                }
+                let (name0, name1) = db.name_range(id);
+                offset_on_callable_name(text.as_str(), name0, name1, s.extent_start, offset)
             })
             .min_by_key(|&id| db.symbol(id).extent_end - db.symbol(id).extent_start)?;
         let s = db.symbol(id);

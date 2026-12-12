@@ -231,6 +231,76 @@ fn completion_ranked_tiers_and_locals_in_scope() {
 }
 
 #[test]
+fn completion_unknown_receiver_empty_and_namespace_requires_prefix() {
+    let src = "\
+struct Other { void unrelated_fn(); int unrelated_field; };
+namespace app {
+    void ns_helper();
+    int ns_global = 1;
+    void run(int* my_int_ptr) {
+        my_int_ptr->$
+    }
+}
+";
+    let ws = Ws::new(&[("a.cpp", &src.replace('$', ""))], &[]);
+    let idx = ws.index(&["a.cpp"]);
+    let q = Query::new(&idx, &DiskText);
+    let p = ws.path("a.cpp");
+    let (t, o) = cursor(src);
+
+    // Primitive/unknown receiver (`int* ->`) must not dump unrelated class members.
+    let (ranked, _) = q.completions_ranked(&p, &t, o, 100);
+    assert!(ranked.is_empty(), "unknown/primitive receiver should yield no completions");
+
+    // Inside a namespace with empty prefix, namespace symbols must not be dumped.
+    let ns_empty = src.replace("my_int_ptr->$", "$");
+    let ws2 = Ws::new(&[("a.cpp", &ns_empty.replace('$', ""))], &[]);
+    let idx2 = ws2.index(&["a.cpp"]);
+    let (t2, o2) = cursor(&ns_empty);
+    let (ranked2, incomplete2) = Query::new(&idx2, &DiskText).completions_ranked(&ws2.path("a.cpp"), &t2, o2, 100);
+    assert!(incomplete2, "empty prefix in namespace must mark incomplete");
+    assert!(
+        !ranked2.iter().any(|&(id, _)| matches!(idx2.db.name(id), "ns_helper" | "ns_global")),
+        "namespace symbols should not appear on empty prefix"
+    );
+
+    // Once the user types a prefix character, namespace symbols appear.
+    let ns_pref = src.replace("my_int_ptr->$", "ns_$");
+    let ws3 = Ws::new(&[("a.cpp", &ns_pref.replace('$', ""))], &[]);
+    let idx3 = ws3.index(&["a.cpp"]);
+    let (t3, o3) = cursor(&ns_pref);
+    let (ranked3, _) = Query::new(&idx3, &DiskText).completions_ranked(&ws3.path("a.cpp"), &t3, o3, 100);
+    assert!(
+        ranked3.iter().any(|&(id, _)| idx3.db.name(id) == "ns_helper"),
+        "namespace symbols should appear after typing a prefix"
+    );
+}
+
+#[test]
+fn completion_resolves_auto_local_types() {
+    let src = "\
+struct Editor { int id; };
+Editor* getEditor();
+const Editor& getEditorRef();
+void run() {
+    auto ed = getEditor();
+    const auto* ed_ptr = getEditor();
+    const auto& ed_ref = getEditorRef();
+    $
+}
+";
+    let ws = Ws::new(&[("a.cpp", &src.replace('$', ""))], &[]);
+    let idx = ws.index(&["a.cpp"]);
+    let q = Query::new(&idx, &DiskText);
+    let (t, o) = cursor(src);
+    let locals = q.locals_in_scope(&ws.path("a.cpp"), &t, o, "");
+    let detail_of = |name: &str| locals.iter().find(|l| l.name == name).map(|l| l.detail.as_str());
+    assert_eq!(detail_of("ed"), Some("Editor* ed"));
+    assert_eq!(detail_of("ed_ptr"), Some("const Editor* ed_ptr"));
+    assert_eq!(detail_of("ed_ref"), Some("const Editor& ed_ref"));
+}
+
+#[test]
 fn completion_summaries_show_types_and_signatures() {
     let src = "struct T { virtual const char* name(int a, float b = 1.0f) const = 0; static constexpr int kMax = 4; eastl::vector<int> items; T(int x) : v(x) {} int v; };\n\
                #define MAX_ITEMS 16\nenum class E { One = 1, Two };\nclass Foo : public T { };\n";

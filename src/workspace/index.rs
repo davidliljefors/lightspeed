@@ -201,6 +201,9 @@ pub struct BuildStats {
     pub rss_after_compact: usize,
     /// (flag sets, bytes) of the force-include prologues dropped when the build finished.
     pub prologues: (usize, usize),
+    /// (bases, bytes) of retained shared base prologues kept warm for live edits.
+    pub base_prologues: (usize, usize),
+    pub prologue_metrics: crate::pp::PrologueMetrics,
     pub waves: u32,
     pub parallel_wall_ms: f64,
     pub absorb_wall_ms: f64,
@@ -225,6 +228,16 @@ impl BuildStats {
             ms(self.lex_idents_us),
             ms(self.scope_us),
         );
+        let pm = self.prologue_metrics;
+        if pm.build_us > 0 || pm.wait_us > 0 || pm.base_reused > 0 || pm.base_fallback > 0 {
+            s.push_str(&format!(
+                "\n  prologues: build {:.0} ms cpu, wait {:.0} ms | base reused {}, fallback {}",
+                ms(pm.build_us),
+                ms(pm.wait_us),
+                pm.base_reused,
+                pm.base_fallback,
+            ));
+        }
         if let Some(c) = &self.cache {
             s.push('\n');
             s.push_str(&c.report());
@@ -644,9 +657,15 @@ impl Index {
                 jobs.push(Job { path: p, flag_entry: Some(i as u32), is_tu: true });
             }
         }
-        // Same flag sets back to back: a worker then rolls its macro table back
-        // between TUs instead of recopying the (possibly large) base each time.
-        jobs.sort_by_key(|j| j.flag_entry.map_or(0, |i| idx.cdb.entries[i as usize].flags.index()));
+        // Group by shared base prologue first, then flag set: workers then keep
+        // their macro table synced to the same sealed base and roll back instead
+        // of recopying a multi-MiB PCH table.
+        let pp_cfg = PpConfig::default();
+        let flag_base_keys: Vec<u64> = idx.cdb.flag_sets.iter().map(|fs| crate::pp::base_prologue_key(fs, &pp_cfg).unwrap_or(0)).collect();
+        jobs.sort_by_key(|j| {
+            let fi = j.flag_entry.map_or(0, |i| idx.cdb.entries[i as usize].flags.index());
+            (flag_base_keys.get(fi).copied().unwrap_or(0), fi)
+        });
         if let Some(p) = progress {
             p.total.store(jobs.len() as u32, Relaxed);
         }
@@ -657,6 +676,34 @@ impl Index {
         let shared = idx.shared.clone();
         let caching = cache_cfg.is_some();
         let snap = snapshot.as_ref();
+
+        // Prebuild distinct shared base prologues in parallel before the main
+        // worker queue starts so 64 workers don't stall behind a single thread.
+        if !jobs.is_empty() {
+            let mut seen_bases: hashbrown::HashSet<u64, FxBuildHasher> = Default::default();
+            let mut base_reps: Vec<usize> = Vec::new();
+            for (fi, &bk) in flag_base_keys.iter().enumerate() {
+                if bk != 0 && seen_bases.insert(bk) {
+                    base_reps.push(fi);
+                }
+            }
+            if !base_reps.is_empty() {
+                use rayon::prelude::*;
+                base_reps.par_iter().for_each(|&fi| {
+                    WORKER.with(|cell| {
+                        let mut slot = cell.borrow_mut();
+                        let w = match slot.as_mut() {
+                            Some((g, w)) if *g == generation => w,
+                            _ => {
+                                *slot = Some((generation, Worker::new(&shared)));
+                                &mut slot.as_mut().unwrap().1
+                            }
+                        };
+                        w.pp.prebuild_base_prologue(&cdb_ro.flag_sets.as_slice()[fi]);
+                    });
+                });
+            }
+        }
 
         let mut completed: Vec<(Job, Analysis)> = Vec::with_capacity(jobs.len());
         let mut deferred: hashbrown::HashMap<u64, Job, FxBuildHasher> = hashbrown::HashMap::default();
@@ -861,9 +908,11 @@ impl Index {
         let t = std::time::Instant::now();
         idx.flush();
         idx.stats.flush_wall_ms = t.elapsed().as_secs_f64() * 1e3;
-        // Each flag set keeps its force-include macro table (gigabytes on a game engine) for the workers;
-        // single-file updates recompute the one they need.
+        // Each flag set keeps its overlay prologue for the workers; drop overlays
+        // after the bulk build while keeping the handful of shared base PCHs warm.
         idx.stats.prologues = idx.shared.clear_prologues();
+        idx.stats.base_prologues = idx.shared.base_prologue_stats();
+        idx.stats.prologue_metrics = idx.shared.prologue_metrics();
         idx.stats.rss_after_compact = release_workers();
         if let (Some(c), Some(cs)) = (cache_cfg, cstats) {
             idx.stats.cache = Some(cs);
@@ -1096,7 +1145,13 @@ impl Index {
             s.push_str(&format!(" {label} {},", mib(b)));
         }
         s.push_str(&format!("\n  hierarchy {} | per-file info {} ({} files, {idents} ident hashes)", mib(self.hier.heap_bytes()), mib(files), self.files.len()));
-        s.push_str(&format!("\n  force-include prologues dropped after the build: {} flag sets, {}", self.stats.prologues.0, mib(self.stats.prologues.1)));
+        s.push_str(&format!(
+            "\n  force-include prologues dropped after the build: {} flag sets, {} (shared bases retained: {}, {})",
+            self.stats.prologues.0,
+            mib(self.stats.prologues.1),
+            self.stats.base_prologues.0,
+            mib(self.stats.base_prologues.1),
+        ));
         s.push_str("\n  workers (all threads):");
         for (label, m) in WORKER_MEM_LABELS.iter().zip(&WORKER_MEM) {
             s.push_str(&format!(" {label} {},", mib(m.load(std::sync::atomic::Ordering::Relaxed))));

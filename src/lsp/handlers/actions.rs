@@ -61,11 +61,74 @@ impl Server {
                         "data": {"action": "overridePure", "uri": uri, "position": pos},
                     }));
                 }
+                if let Some(title) = q.override_pure_inline_preview_at(&path, off) {
+                    actions.push(json!({
+                        "title": title,
+                        "kind": "refactor.rewrite",
+                        "data": {"action": "overridePureInline", "uri": uri, "position": pos},
+                    }));
+                }
+                if let Some(title) = q.override_pure_out_of_line_preview_at(&path, off) {
+                    actions.push(json!({
+                        "title": title,
+                        "kind": "refactor.rewrite",
+                        "data": {"action": "overridePureOutOfLine", "uri": uri, "position": pos},
+                    }));
+                }
+                for ov in q.override_virtuals_preview_at(&path, off) {
+                    actions.push(json!({
+                        "title": ov.title,
+                        "kind": "refactor.rewrite",
+                        "data": {"action": "overrideVirtual", "uri": uri, "position": pos, "methodId": ov.method_id, "inline": ov.inline},
+                    }));
+                }
                 if let Some(title) = q.move_definition_preview_at(&path, off) {
                     actions.push(json!({
                         "title": title,
                         "kind": "refactor.rewrite",
                         "data": {"action": "moveDefinition", "uri": uri, "position": pos},
+                    }));
+                }
+                if let Some(title) = q.expand_macro_preview_at(&path, text.as_str(), off) {
+                    actions.push(json!({
+                        "title": title,
+                        "kind": "refactor.rewrite",
+                        "data": {"action": "expandMacro", "uri": uri, "position": pos},
+                    }));
+                }
+                if let Some(title) = q.fill_switch_cases_preview_at(&path, text.as_str(), off) {
+                    actions.push(json!({
+                        "title": title,
+                        "kind": "refactor.rewrite",
+                        "data": {"action": "fillSwitchCases", "uri": uri, "position": pos},
+                    }));
+                }
+                if let Some(title) = q.generate_ctor_preview_at(&path, off) {
+                    actions.push(json!({
+                        "title": title,
+                        "kind": "refactor.rewrite",
+                        "data": {"action": "generateCtor", "uri": uri, "position": pos},
+                    }));
+                }
+                if let Some(title) = q.generate_accessors_preview_at(&path, off) {
+                    actions.push(json!({
+                        "title": title,
+                        "kind": "refactor.rewrite",
+                        "data": {"action": "generateAccessors", "uri": uri, "position": pos},
+                    }));
+                }
+                if let Some(title) = q.declare_in_header_preview_at(&path, off) {
+                    actions.push(json!({
+                        "title": title,
+                        "kind": "refactor.rewrite",
+                        "data": {"action": "declareInHeader", "uri": uri, "position": pos},
+                    }));
+                }
+                if let Some(title) = q.replace_auto_preview_at(&path, text.as_str(), off) {
+                    actions.push(json!({
+                        "title": title,
+                        "kind": "refactor.rewrite",
+                        "data": {"action": "replaceAuto", "uri": uri, "position": pos},
                     }));
                 }
             }
@@ -98,7 +161,52 @@ impl Server {
                 {
                     actions.push(json!({"title": imp.title, "kind": "refactor.rewrite", "edit": edit}));
                 }
+                if let Some(imp) = q.override_pure_inline_at(&path, off)
+                    && let Some(edit) = self.insertion_edit(&imp.inserts)
+                {
+                    actions.push(json!({"title": imp.title, "kind": "refactor.rewrite", "edit": edit}));
+                }
+                if let Some(imp) = q.override_pure_out_of_line_at(&path, off)
+                    && let Some(edit) = self.insertion_edit(&imp.inserts)
+                {
+                    actions.push(json!({"title": imp.title, "kind": "refactor.rewrite", "edit": edit}));
+                }
+                for imp in q.override_virtuals_at(&path, off) {
+                    if let Some(edit) = self.insertion_edit(&imp.inserts) {
+                        actions.push(json!({"title": imp.title, "kind": "refactor.rewrite", "edit": edit}));
+                    }
+                }
                 if let Some(imp) = q.move_definition_at(&path, off)
+                    && let Some(edit) = self.implementation_edit(&imp)
+                {
+                    actions.push(json!({"title": imp.title, "kind": "refactor.rewrite", "edit": edit}));
+                }
+                if let Some(imp) = q.expand_macro_at(&path, text.as_str(), off)
+                    && let Some(edit) = self.implementation_edit(&imp)
+                {
+                    actions.push(json!({"title": imp.title, "kind": "refactor.rewrite", "edit": edit}));
+                }
+                if let Some(imp) = q.fill_switch_cases_at(&path, text.as_str(), off)
+                    && let Some(edit) = self.implementation_edit(&imp)
+                {
+                    actions.push(json!({"title": imp.title, "kind": "refactor.rewrite", "edit": edit}));
+                }
+                if let Some(imp) = q.generate_ctor_at(&path, off)
+                    && let Some(edit) = self.implementation_edit(&imp)
+                {
+                    actions.push(json!({"title": imp.title, "kind": "refactor.rewrite", "edit": edit}));
+                }
+                if let Some(imp) = q.generate_accessors_at(&path, off)
+                    && let Some(edit) = self.implementation_edit(&imp)
+                {
+                    actions.push(json!({"title": imp.title, "kind": "refactor.rewrite", "edit": edit}));
+                }
+                if let Some(imp) = q.declare_in_header_at(&path, off)
+                    && let Some(edit) = self.implementation_edit(&imp)
+                {
+                    actions.push(json!({"title": imp.title, "kind": "refactor.rewrite", "edit": edit}));
+                }
+                if let Some(imp) = q.replace_auto_at(&path, text.as_str(), off)
                     && let Some(edit) = self.implementation_edit(&imp)
                 {
                     actions.push(json!({"title": imp.title, "kind": "refactor.rewrite", "edit": edit}));
@@ -136,10 +244,66 @@ impl Server {
                 let imp = q.override_pure_at(&path, off)?;
                 title_ok(&imp.title).then(|| self.insertion_edit(&imp.inserts))?
             }
+            "overridePureInline" => {
+                let at = json!({"textDocument": {"uri": data["uri"]}, "position": data["position"]});
+                let (path, _, off) = self.cursor(&at)?;
+                let imp = q.override_pure_inline_at(&path, off)?;
+                title_ok(&imp.title).then(|| self.insertion_edit(&imp.inserts))?
+            }
+            "overridePureOutOfLine" => {
+                let at = json!({"textDocument": {"uri": data["uri"]}, "position": data["position"]});
+                let (path, _, off) = self.cursor(&at)?;
+                let imp = q.override_pure_out_of_line_at(&path, off)?;
+                title_ok(&imp.title).then(|| self.insertion_edit(&imp.inserts))?
+            }
+            "overrideVirtual" => {
+                let at = json!({"textDocument": {"uri": data["uri"]}, "position": data["position"]});
+                let (path, _, off) = self.cursor(&at)?;
+                let method_id = data["methodId"].as_u64()? as u32;
+                let inline = data["inline"].as_bool()?;
+                let imp = q.override_virtual_by_id(&path, off, method_id, inline)?;
+                title_ok(&imp.title).then(|| self.insertion_edit(&imp.inserts))?
+            }
             "moveDefinition" => {
                 let at = json!({"textDocument": {"uri": data["uri"]}, "position": data["position"]});
                 let (path, _, off) = self.cursor(&at)?;
                 let imp = q.move_definition_at(&path, off)?;
+                title_ok(&imp.title).then(|| self.implementation_edit(&imp))?
+            }
+            "expandMacro" => {
+                let at = json!({"textDocument": {"uri": data["uri"]}, "position": data["position"]});
+                let (path, text, off) = self.cursor(&at)?;
+                let imp = q.expand_macro_at(&path, text.as_str(), off)?;
+                title_ok(&imp.title).then(|| self.implementation_edit(&imp))?
+            }
+            "fillSwitchCases" => {
+                let at = json!({"textDocument": {"uri": data["uri"]}, "position": data["position"]});
+                let (path, text, off) = self.cursor(&at)?;
+                let imp = q.fill_switch_cases_at(&path, text.as_str(), off)?;
+                title_ok(&imp.title).then(|| self.implementation_edit(&imp))?
+            }
+            "generateCtor" => {
+                let at = json!({"textDocument": {"uri": data["uri"]}, "position": data["position"]});
+                let (path, _, off) = self.cursor(&at)?;
+                let imp = q.generate_ctor_at(&path, off)?;
+                title_ok(&imp.title).then(|| self.implementation_edit(&imp))?
+            }
+            "generateAccessors" => {
+                let at = json!({"textDocument": {"uri": data["uri"]}, "position": data["position"]});
+                let (path, _, off) = self.cursor(&at)?;
+                let imp = q.generate_accessors_at(&path, off)?;
+                title_ok(&imp.title).then(|| self.implementation_edit(&imp))?
+            }
+            "declareInHeader" => {
+                let at = json!({"textDocument": {"uri": data["uri"]}, "position": data["position"]});
+                let (path, _, off) = self.cursor(&at)?;
+                let imp = q.declare_in_header_at(&path, off)?;
+                title_ok(&imp.title).then(|| self.implementation_edit(&imp))?
+            }
+            "replaceAuto" => {
+                let at = json!({"textDocument": {"uri": data["uri"]}, "position": data["position"]});
+                let (path, text, off) = self.cursor(&at)?;
+                let imp = q.replace_auto_at(&path, text.as_str(), off)?;
                 title_ok(&imp.title).then(|| self.implementation_edit(&imp))?
             }
             "addInclude" => {

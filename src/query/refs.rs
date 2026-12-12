@@ -274,6 +274,9 @@ impl Query<'_> {
                 break;
             }
             hits_seen += 1;
+            if super::occurrences::in_include_directive(text, tok.start as usize) {
+                continue;
+            }
             let loc = Location { file: fi as u32, start: tok.start, end: tok.end() };
             if decl_sites.binary_search_by(|d| (d.file, d.start).cmp(&(loc.file, loc.start))).is_ok() {
                 certain.push(loc);

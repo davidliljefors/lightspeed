@@ -30,7 +30,7 @@ pub struct OccurrenceStats {
 }
 
 /// Whether `at` lies on a `#include`/`#import` line, where `foo.h` is a path, not a member access.
-fn in_include_directive(text: &str, at: usize) -> bool {
+pub(super) fn in_include_directive(text: &str, at: usize) -> bool {
     let line = text[..at].rsplit('\n').next().unwrap_or("").trim_start();
     line.strip_prefix('#').is_some_and(|d| {
         let d = d.trim_start();

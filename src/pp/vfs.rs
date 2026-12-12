@@ -16,7 +16,41 @@ pub trait FileProvider: Sync {
     fn exists_keyed(&self, path: &str, _key: u64) -> bool {
         self.exists(path)
     }
+    /// Optional fast pre-filter for checking whether `dir` could contain a direct
+    /// child (file or subdirectory) with a given [`entry_name_hash`]. Returning
+    /// `None` disables the pre-filter and falls back to [`Self::exists_keyed`].
+    fn dir_filter(&self, _dir: &str) -> Option<DirFilter> {
+        None
+    }
     fn load(&self, path: &str) -> Option<SourceFile>;
+}
+
+/// Handle to a cached directory's direct child entry set (files and subdirs).
+#[derive(Clone)]
+pub struct DirFilter(std::sync::Arc<std::sync::OnceLock<dir_cache::Dir>>);
+
+impl DirFilter {
+    /// Returns `false` only when `dir` is known from disk not to contain any
+    /// direct child (file, directory, or symlink) whose name hashes to `hash`.
+    /// A `hash` of `0` (used for `.` / `..` / empty components) always returns `true`.
+    #[inline]
+    pub fn might_contain(&self, dir: &str, hash: u64) -> bool {
+        if hash == 0 {
+            return true;
+        }
+        dir_cache::might_contain(&self.0, dir, hash)
+    }
+}
+
+/// Hash of a single path component (file or directory name), matching the
+/// case-sensitivity of [`dir_cache`]. Returns `0` for `.`, `..`, or empty names
+/// so callers treat them as unfilterable.
+pub fn entry_name_hash(comp: &str) -> u64 {
+    if comp.is_empty() || comp == "." || comp == ".." {
+        return 0;
+    }
+    let h = dir_cache::entry_hash(comp);
+    if h == 0 { 1 } else { h }
 }
 
 /// The real file system. Existence checks are answered from process-wide
@@ -33,6 +67,10 @@ impl FileProvider for DiskFs {
 
     fn exists_keyed(&self, path: &str, key: u64) -> bool {
         dir_cache::is_file(path, key)
+    }
+
+    fn dir_filter(&self, dir: &str) -> Option<DirFilter> {
+        Some(DirFilter(dir_cache::cell_of(dir)))
     }
 
     fn load(&self, path: &str) -> Option<SourceFile> {
@@ -93,10 +131,13 @@ mod dir_cache {
     use super::path_key;
     use crate::base::hash::hash_bytes;
 
-    /// The files of one directory, as [`path_key`]s of their full paths.
+    /// The files of one directory, as [`path_key`]s of their full paths, plus
+    /// optional case-insensitive hashes of all direct child entry names (files,
+    /// subdirectories, and symlinks) when listed from disk.
     pub struct Dir {
         path: String,
         keys: HashSet<u64, FxBuildHasher>,
+        entries: Option<HashSet<u64, FxBuildHasher>>,
     }
 
     impl Dir {
@@ -162,19 +203,51 @@ mod dir_cache {
         }
     }
 
+    pub fn entry_hash(s: &str) -> u64 {
+        ci_hash(s)
+    }
+
     pub fn list(dir: &str) -> Dir {
-        let mut out = Dir { path: dir.to_owned(), keys: HashSet::default() };
-        each_file(dir, |full| {
-            out.keys.insert(path_key(full));
-        });
+        let mut out = Dir {
+            path: dir.to_owned(),
+            keys: HashSet::default(),
+            entries: Some(HashSet::default()),
+        };
+        let p = match dir {
+            "" => "/".to_owned(),
+            d if d.ends_with(':') => format!("{d}/"),
+            d => d.to_owned(),
+        };
+        let Ok(rd) = std::fs::read_dir(&p) else { return out };
+        let entries = out.entries.as_mut().unwrap();
+        let mut full = String::with_capacity(dir.len() + 64);
+        for e in rd.flatten() {
+            let Some(n) = e.file_name().to_str().map(str::to_owned) else { continue };
+            entries.insert(ci_hash(&n));
+            let Ok(ft) = e.file_type() else { continue };
+            let is_file = ft.is_file() || (ft.is_symlink() && Path::new(&e.path()).is_file());
+            if is_file {
+                full.clear();
+                full.push_str(dir);
+                full.push('/');
+                full.push_str(&n);
+                out.keys.insert(path_key(&full));
+            }
+        }
         out
     }
 
-    fn cell_of(dir: &str) -> Arc<OnceLock<Dir>> {
+    pub fn cell_of(dir: &str) -> Arc<OnceLock<Dir>> {
         let key = ci_hash(dir);
         let shard = &shards()[key as usize % SHARDS];
         let cell = shard.read().unwrap().get(&key).cloned();
         cell.unwrap_or_else(|| shard.write().unwrap().entry(key).or_default().clone())
+    }
+
+    #[inline]
+    pub fn might_contain(cell: &OnceLock<Dir>, dir: &str, hash: u64) -> bool {
+        let d = cell.get_or_init(|| list(dir));
+        d.entries.as_ref().is_none_or(|e| e.contains(&hash))
     }
 
     pub fn is_file(path: &str, key: u64) -> bool {
@@ -194,7 +267,11 @@ mod dir_cache {
     pub fn seed(dir: &str, keys: &[u64]) {
         let key = ci_hash(dir);
         let cell = Arc::new(OnceLock::new());
-        let _ = cell.set(Dir { path: dir.to_owned(), keys: keys.iter().copied().collect() });
+        let _ = cell.set(Dir {
+            path: dir.to_owned(),
+            keys: keys.iter().copied().collect(),
+            entries: None,
+        });
         shards()[key as usize % SHARDS].write().unwrap().insert(key, cell);
     }
 

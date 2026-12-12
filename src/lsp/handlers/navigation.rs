@@ -102,7 +102,40 @@ fn is_direct_write(toks: &[Token], text: &str, idx: usize) -> bool {
 
 impl Server {
     pub(in crate::lsp) fn definition(&self, params: &Value) -> Option<Value> {
-        self.navigate(params, true, true, self.caps.definition_link, |q, p, t, o| q.definition(p, t, o))
+        if let Some((path, _text, off)) = self.cursor(params)
+            && let Some(idx) = self.index.as_ref()
+            && let Some(link) = idx.include_links(&path).iter().find(|l| l.start <= off && off <= l.end)
+        {
+            let zero = json!({"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}});
+            let target_uri = crate::lsp::position::path_to_uri(&link.path);
+            if self.caps.definition_link {
+                let mut obj = json!({
+                    "targetUri": target_uri,
+                    "targetRange": zero.clone(),
+                    "targetSelectionRange": zero,
+                });
+                if let Some(origin) = self.now(&path).and_then(|n| n.range(link.start, link.end)) {
+                    obj["originSelectionRange"] = origin;
+                }
+                return Some(Value::Array(vec![obj]));
+            }
+            return Some(json!([{"uri": target_uri, "range": zero}]));
+        }
+        self.navigate(params, true, true, self.caps.definition_link, |q, p, t, o| {
+            let defs = q.definition(p, t, o);
+            if let [only] = defs.as_slice()
+                && let Some(loc) = q.location(*only)
+                && self.index.as_ref().and_then(|idx| idx.file_index(p)) == Some(loc.file as usize)
+                && loc.start <= o
+                && o <= loc.end
+            {
+                let decls = q.declarations(p, t, o);
+                if !decls.is_empty() {
+                    return decls;
+                }
+            }
+            defs
+        })
     }
 
     /// Shared body of the "go to ..." requests. Locals are not indexed symbols,

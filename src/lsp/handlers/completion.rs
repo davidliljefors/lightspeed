@@ -110,6 +110,8 @@ enum OverloadKey {
 struct CompletionGroup<'a> {
     best: SymbolId,
     tier: u8,
+    depth: u8,
+    score: u16,
     name: &'a str,
     kind: SymbolKind,
     container: String,
@@ -170,11 +172,32 @@ impl Server {
             ps -= 1;
         }
         let prefix = &src[ps..off_usize];
+        let after_has_paren = src[off_usize..].bytes().find(|&c| c != b' ' && c != b'\t') == Some(b'(');
+        let taking_addr = {
+            let mut i = ps;
+            loop {
+                while i > 0 && (b[i - 1] == b' ' || b[i - 1] == b'\t') {
+                    i -= 1;
+                }
+                if i >= 2 && &b[i - 2..i] == b"::" {
+                    i -= 2;
+                    while i > 0 && (b[i - 1] == b' ' || b[i - 1] == b'\t') {
+                        i -= 1;
+                    }
+                    while i > 0 && (b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_' || b[i - 1] >= 0x80) {
+                        i -= 1;
+                    }
+                } else {
+                    break;
+                }
+            }
+            i > 0 && b[i - 1] == b'&' && !(i >= 2 && b[i - 2] == b'&')
+        };
 
         let overlay = Overlay(&self.docs, self.index.as_ref());
         let q = Query::new(idx, &overlay);
         let locals = q.locals_in_scope(&path, src, off, prefix);
-        let (ranked, truncated) = q.completions_ranked(&path, src, off, COMPLETION_LIMIT);
+        let (scored, truncated) = q.completions_scored(&path, src, off, COMPLETION_LIMIT);
 
         let overload_key = |id: SymbolId| -> OverloadKey {
             let canon = idx.hier.canonical(id);
@@ -186,9 +209,9 @@ impl Server {
                 OverloadKey::Sym(canon)
             }
         };
-        let rank_of = |id: SymbolId, tier: u8| {
+        let rank_of = |id: SymbolId, tier: u8, depth: u8, score: u16| {
             let f = idx.db.symbol(id).flags;
-            (tier, f.contains(SymbolFlags::DELETED), !f.contains(SymbolFlags::DEFINITION))
+            (tier, depth, score, f.contains(SymbolFlags::DELETED), !f.contains(SymbolFlags::DEFINITION))
         };
 
         let mut groups: Vec<CompletionGroup<'_>> = Vec::new();
@@ -197,7 +220,11 @@ impl Server {
         let mut member_idx: HashMap<(&str, u8), usize> = HashMap::new();
         let mut container_idx: HashMap<(&str, u8, String), usize> = HashMap::new();
 
-        for (id, tier) in ranked {
+        for cand in scored {
+            let id = cand.id;
+            let tier = cand.tier;
+            let depth = cand.depth;
+            let score = cand.score;
             let sym = idx.db.symbol(id);
             let name = idx.db.name(id);
             let kind = sym.kind;
@@ -217,9 +244,11 @@ impl Server {
                 if kind.is_callable() {
                     g.overloads.insert(overload_key(id));
                 }
-                if rank_of(id, tier) < rank_of(g.best, g.tier) {
+                if rank_of(id, tier, depth, score) < rank_of(g.best, g.tier, g.depth, g.score) {
                     g.best = id;
                     g.tier = tier;
+                    g.depth = depth;
+                    g.score = score;
                     g.container = container;
                 }
             } else {
@@ -233,7 +262,7 @@ impl Server {
                 } else {
                     container_idx.insert((name, kind as u8, container.clone()), gi);
                 }
-                groups.push(CompletionGroup { best: id, tier, name, kind, container, overloads });
+                groups.push(CompletionGroup { best: id, tier, depth, score, name, kind, container, overloads });
             }
         }
 
@@ -243,17 +272,19 @@ impl Server {
         let mut items: Vec<Value> = Vec::with_capacity(locals.len() + groups.len());
         let local_names: HashSet<String> = locals.iter().map(|l| l.name.clone()).collect();
         for l in locals {
-            let (kind, desc) = match l.kind {
-                LocalKind::Param => (6, "parameter"),
-                LocalKind::Variable => (6, "local"),
-                LocalKind::TemplateParam => (25, "template parameter"),
+            let (kind, desc, kind_pen) = match l.kind {
+                LocalKind::Param => (6, "parameter", 0u16),
+                LocalKind::Variable => (6, "local", 0u16),
+                LocalKind::TemplateParam => (25, "template parameter", 20u16),
             };
+            let match_pen = if prefix.is_empty() || l.name.starts_with(prefix) { 0u16 } else { 10u16 };
+            let local_score = kind_pen + match_pen;
             items.push(json!({
                 "label": l.name,
                 "kind": kind,
                 "detail": l.detail,
                 "labelDetails": {"description": desc},
-                "sortText": format!("0_{}", l.name),
+                "sortText": format!("0_00_{:03}_{}", local_score, l.name.to_ascii_lowercase()),
             }));
         }
         for (g, summary) in groups.into_iter().zip(summaries) {
@@ -266,14 +297,35 @@ impl Server {
                 let suffix = if extra == 1 { " (+1 overload)".to_owned() } else { format!(" (+{extra} overloads)") };
                 detail.push_str(&suffix);
             }
-            items.push(json!({
+            let mut item = json!({
                 "label": g.name,
                 "kind": lsp_completion_kind(g.kind),
                 "detail": detail,
                 "labelDetails": {"description": g.container},
-                "sortText": format!("{}_{}", g.tier, g.name),
-            }));
+                "sortText": format!("{}_{:02}_{:03}_{}", g.tier, g.depth, g.score, g.name.to_ascii_lowercase()),
+            });
+            if !after_has_paren
+                && !taking_addr
+                && matches!(g.kind, SymbolKind::Function | SymbolKind::Method)
+                && !g.name.starts_with("operator")
+            {
+                let canon = idx.hier.canonical(g.best);
+                let zero_args = g.overloads.len() <= 1 && idx.db.signature(canon).is_some_and(|s| s.arity == 0);
+                if zero_args {
+                    item["insertText"] = json!(format!("{}()", g.name));
+                    item["insertTextFormat"] = json!(1);
+                } else {
+                    item["insertText"] = json!(format!("{}($1)$0", g.name));
+                    item["insertTextFormat"] = json!(2);
+                }
+            }
+            items.push(item);
         }
+        items.sort_by(|a, b| {
+            let sa = a["sortText"].as_str().unwrap_or("");
+            let sb = b["sortText"].as_str().unwrap_or("");
+            sa.cmp(sb)
+        });
         Some(json!({"isIncomplete": truncated, "items": items}))
     }
 
