@@ -310,7 +310,18 @@ impl Query<'_> {
                     .map(|n| in_scope.iter().chain(&in_bases).flat_map(|&s| db.children(s).iter().copied()).filter(|&c| db.symbol(c).name == n && db.symbol(c).kind == crate::symbols::SymbolKind::TypeAlias).collect())
                     .unwrap_or_default();
                 let aliases: Vec<SymbolId> = if nested.is_empty() {
-                    db.lookup(qual[0]).iter().copied().filter(|&c| db.symbol(c).kind == crate::symbols::SymbolKind::TypeAlias).collect()
+                    db.lookup(qual[0])
+                        .iter()
+                        .copied()
+                        .filter(|&c| {
+                            let s = db.symbol(c);
+                            s.kind == crate::symbols::SymbolKind::TypeAlias
+                                && !s.parent.is_some_and(|p| {
+                                    let p = hier.canonical(p);
+                                    db.symbol(p).kind.is_record() && !in_scope.contains(&p) && !in_bases.contains(&p)
+                                })
+                        })
+                        .collect()
                 } else {
                     nested
                 };
@@ -355,7 +366,27 @@ impl Query<'_> {
                 // Nothing lives under the written qualifier, so any survivor is a same-named stranger.
                 *guessed = true;
                 if !narrowed {
-                    if shareable
+                    let base_fallback = if !member && !global {
+                        in_scope
+                            .iter()
+                            .copied()
+                            .find(|&s| db.symbol(s).kind.is_record())
+                            .filter(|&cls| {
+                                let want_q = qual.join("::");
+                                let cls_q = db.qualified_name(cls);
+                                !(cls_q == want_q || cls_q.strip_suffix(&want_q).is_some_and(|p| p.ends_with("::")))
+                            })
+                            .map(|cls| {
+                                let mut bases = Vec::new();
+                                hier.all_bases(cls, &mut bases);
+                                bases
+                            })
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    if base_fallback.is_empty()
+                        && shareable
                         && !member
                         && let Some(n) = name_id
                     {
@@ -366,6 +397,16 @@ impl Query<'_> {
                         shared_key = Some(key);
                     }
                     cands = all_named();
+                    if !base_fallback.is_empty() {
+                        let from_bases: Vec<SymbolId> = cands
+                            .iter()
+                            .copied()
+                            .filter(|&c| db.symbol(c).parent.is_some_and(|p| base_fallback.contains(&hier.canonical(p))))
+                            .collect();
+                        if !from_bases.is_empty() {
+                            cands = from_bases;
+                        }
+                    }
                 }
             } else {
                 filtered.sort_unstable();
@@ -679,5 +720,135 @@ impl Query<'_> {
         }
         let name = db.names.get(db.symbol(p).name);
         decls().names_contain(name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::query::DiskText;
+    use crate::workspace::compile_commands::CompileDb;
+    use crate::workspace::index::{Index, IndexConfig};
+
+    struct TestIdx {
+        _dir: tempfile::TempDir,
+        root: String,
+        idx: Index,
+    }
+
+    impl TestIdx {
+        fn new(files: &[(&str, &str)], tus: &[&str]) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().to_str().unwrap().replace('\\', "/");
+            for (rel, content) in files {
+                let p = dir.path().join(rel);
+                std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+                std::fs::write(p, content).unwrap();
+            }
+            let entries: Vec<String> = tus
+                .iter()
+                .map(|f| {
+                    format!(
+                        r#"{{"directory":"{}","file":"{f}","arguments":["clang++","-c","{f}","-I","{}"]}}"#,
+                        root, root
+                    )
+                })
+                .collect();
+            let cdb = CompileDb::from_json(&format!("[{}]", entries.join(","))).unwrap();
+            let idx = Index::build(cdb, IndexConfig::default());
+            Self { _dir: dir, root, idx }
+        }
+
+        fn path(&self, rel: &str) -> String {
+            format!("{}/{rel}", self.root)
+        }
+
+        fn defs_at(&self, rel: &str, src: &str, offset: usize) -> Vec<String> {
+            let q = Query::new(&self.idx, &DiskText);
+            let mut out: Vec<String> = q
+                .definition(&self.path(rel), src, offset as u32)
+                .into_iter()
+                .map(|id| self.idx.db.qualified_name(id))
+                .collect();
+            out.sort();
+            out
+        }
+    }
+
+    #[test]
+    fn unrelated_member_typedef_does_not_leak() {
+        let src = "\
+struct UnrelatedTarget { static void foo(); };
+struct OtherTypedef { typedef UnrelatedTarget Alias; };
+struct OtherUsing { using Alias2 = UnrelatedTarget; };
+struct Base { virtual void foo() {} };
+struct Derived : public Base {
+    void foo() override {
+        Alias::foo();
+        Alias2::foo();
+    }
+};
+";
+        let ti = TestIdx::new(&[("a.cpp", src)], &["a.cpp"]);
+        let off1 = src.find("Alias::foo()").unwrap() + "Alias::".len();
+        let off2 = src.find("Alias2::foo()").unwrap() + "Alias2::".len();
+        assert_eq!(ti.defs_at("a.cpp", src, off1), vec!["Base::foo"]);
+        assert_eq!(ti.defs_at("a.cpp", src, off2), vec!["Base::foo"]);
+    }
+
+    #[test]
+    fn global_and_namespace_type_aliases_still_resolve() {
+        let src = "\
+struct Target { static void foo(); };
+using GlobalAlias = Target;
+namespace ns {
+struct NsTarget { static void bar(); };
+using NsAlias = NsTarget;
+void inside() {
+    NsAlias::bar();
+}
+}
+void caller() {
+    GlobalAlias::foo();
+}
+";
+        let ti = TestIdx::new(&[("a.cpp", src)], &["a.cpp"]);
+        let off1 = src.find("GlobalAlias::foo()").unwrap() + "GlobalAlias::".len();
+        let off2 = src.find("NsAlias::bar()").unwrap() + "NsAlias::".len();
+        assert_eq!(ti.defs_at("a.cpp", src, off1), vec!["Target::foo"]);
+        assert_eq!(ti.defs_at("a.cpp", src, off2), vec!["ns::NsTarget::bar"]);
+    }
+
+    #[test]
+    fn unresolved_qualified_call_in_method_prefers_base_class() {
+        let src = "\
+struct Other { void foo() {} };
+struct Base { virtual void foo() {} };
+struct Derived : public Base {
+    void foo() override {
+        UnknownBaseAlias::foo();
+    }
+};
+";
+        let ti = TestIdx::new(&[("a.cpp", src)], &["a.cpp"]);
+        let off = src.find("UnknownBaseAlias::foo()").unwrap() + "UnknownBaseAlias::".len();
+        assert_eq!(ti.defs_at("a.cpp", src, off), vec!["Base::foo"]);
+    }
+
+    #[test]
+    fn class_own_super_alias_resolves_to_custom_base() {
+        let src = "\
+struct Base { virtual void foo() {} };
+struct CustomBase : public Base { void foo() override {} };
+struct Derived : public CustomBase {
+    using Super = CustomBase;
+    void foo() override {
+        Super::foo();
+    }
+};
+";
+        let ti = TestIdx::new(&[("a.cpp", src)], &["a.cpp"]);
+        let off = src.find("Super::foo()").unwrap() + "Super::".len();
+        assert_eq!(ti.defs_at("a.cpp", src, off), vec!["CustomBase::foo"]);
     }
 }

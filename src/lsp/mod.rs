@@ -32,6 +32,7 @@ use std::sync::mpsc::Sender;
 use hashbrown::HashSet;
 use serde_json::Value;
 
+use crate::diagnostics::DiagnosticsMode;
 use crate::workspace::index::{Index, Progress};
 use crate::pp::vfs::path_key;
 use crate::query::{DiskText, Text, TextSource, identifier_at};
@@ -64,13 +65,15 @@ struct Doc {
     text: Arc<str>,
     /// The text the index was last built from, once known. Differs from `text` while an edit is pending.
     indexed: Option<Arc<str>>,
+    /// Client document version from `didOpen` / `didChange`, if provided.
+    version: Option<i64>,
     /// Buffer differs from what the index holds.
     dirty: bool,
 }
 
 impl Doc {
-    fn new(path: String, text: &str, indexed: Option<Arc<str>>) -> Self {
-        Self { path, text: text.into(), indexed, dirty: true }
+    fn new(path: String, text: &str, indexed: Option<Arc<str>>, version: Option<i64>) -> Self {
+        Self { path, text: text.into(), indexed, version, dirty: true }
     }
 
     /// The text the index (and so every query) sees.
@@ -152,6 +155,8 @@ struct ClientCaps {
     type_definition_link: bool,
     /// `textDocument.codeAction.dataSupport` && `"edit"` in `resolveSupport.properties`.
     code_action_resolve: bool,
+    /// `workspace.workspaceEdit.documentChanges`.
+    workspace_edit_document_changes: bool,
     /// `textDocument.inactiveRegionsCapabilities.inactiveRegions`.
     inactive_regions: bool,
 }
@@ -163,6 +168,8 @@ struct Settings {
     /// Find-references lists only occurrences proven to be the symbol (`references.certainOnly`);
     /// otherwise unresolved same-named occurrences are included too. Rename is always certain-only.
     certain_only: bool,
+    /// Diagnostic publishing mode (`diagnostics`). Defaults to [`DiagnosticsMode::Off`].
+    diagnostics: DiagnosticsMode,
 }
 
 /// Last full token data sent per open document, for `full/delta`. Behind a mutex
@@ -330,6 +337,9 @@ const CANCELLED: &str = "request cancelled";
 pub struct Server {
     cdb_hint: Option<PathBuf>,
     cancel: Arc<CancelState>,
+    /// Incremented by the stdin reader thread on every incoming RPC message so
+    /// background semantic diagnostics can abort promptly when new input arrives.
+    input_seq: Arc<std::sync::atomic::AtomicU64>,
     /// A generated `.ninja` file used instead of a compile database; no workspace search.
     ninja: Option<PathBuf>,
     index: Option<Index>,
@@ -347,6 +357,10 @@ pub struct Server {
     rescan_after_build: bool,
     /// Open document keys waiting for idle `Index::warm` (inactive regions + include links).
     warm_pending: HashSet<u64>,
+    /// Open document paths waiting for a debounced or retried diagnostic publish.
+    diag_pending: rustc_hash::FxHashSet<PathBuf>,
+    /// Earliest instant at which debounced `didChange` diagnostics may publish.
+    diag_due: Option<std::time::Instant>,
     /// Resolved compile database path currently loaded (watched for incremental reloads).
     cdb_path: Option<PathBuf>,
     /// Set when the compile database changes on disk while a full build is still running.
@@ -365,6 +379,10 @@ pub struct Server {
     shutdown: bool,
     caps: ClientCaps,
     settings: Settings,
+    /// Explicit CLI `--diagnostics` override (takes precedence over `initializationOptions`).
+    diagnostics_cli: Option<DiagnosticsMode>,
+    /// Last published `(version, digest)` per open document, to avoid duplicate notifications.
+    diag_cache: HashMap<u64, (Option<i64>, u64)>,
     refresh_seq: u64,
     regions_dirty: bool,
     sem: SemanticCache,
@@ -377,6 +395,7 @@ impl Server {
         Self {
             cdb_hint,
             cancel: Arc::default(),
+            input_seq: Arc::default(),
             ninja: None,
             index: None,
             partial_index: false,
@@ -387,6 +406,8 @@ impl Server {
             fs_dirty_during_build: HashSet::new(),
             rescan_after_build: false,
             warm_pending: HashSet::new(),
+            diag_pending: rustc_hash::FxHashSet::default(),
+            diag_due: None,
             cdb_path: None,
             cdb_reload_after_build: false,
             events: None,
@@ -399,7 +420,9 @@ impl Server {
             last_progress: ((0, 0), std::time::Instant::now()),
             shutdown: false,
             caps: ClientCaps::default(),
-            settings: Settings { max_signatures: 3, certain_only: true },
+            settings: Settings { max_signatures: 3, certain_only: true, diagnostics: DiagnosticsMode::Off },
+            diagnostics_cli: None,
+            diag_cache: HashMap::new(),
             refresh_seq: 0,
             regions_dirty: false,
             sem: SemanticCache::default(),
@@ -408,9 +431,11 @@ impl Server {
         }
     }
 
-    /// Reads `{"signatureHelp": {"maxOverloads": n}, "references": {"certainOnly": bool}}` from `initializationOptions`
+    /// Reads `{"signatureHelp": {"maxOverloads": n}, "references": {"certainOnly": bool}, "diagnostics": ...}` from `initializationOptions`
     /// or a `workspace/didChangeConfiguration` payload (optionally under `lightspeed`).
-    pub(in crate::lsp) fn apply_settings(&mut self, v: &Value) {
+    /// Returns true if the effective diagnostics mode changed.
+    pub(in crate::lsp) fn apply_settings(&mut self, v: &Value) -> bool {
+        let prev_diag = self.diagnostics_mode();
         let v = v.get("lightspeed").unwrap_or(v);
         if let Some(n) = v.pointer("/signatureHelp/maxOverloads").and_then(Value::as_u64) {
             self.settings.max_signatures = (n as usize).clamp(1, 20);
@@ -418,6 +443,20 @@ impl Server {
         if let Some(b) = v.pointer("/references/certainOnly").and_then(Value::as_bool) {
             self.settings.certain_only = b;
         }
+        if let Some(m) = v.get("diagnostics").and_then(DiagnosticsMode::from_json) {
+            self.settings.diagnostics = m;
+        }
+        self.diagnostics_mode() != prev_diag
+    }
+
+    /// Sets the CLI `--diagnostics` override (takes precedence over `initializationOptions`).
+    pub fn set_diagnostics(&mut self, mode: Option<DiagnosticsMode>) {
+        self.diagnostics_cli = mode;
+    }
+
+    /// Effective diagnostics mode (CLI flag overrides `initializationOptions`).
+    pub fn diagnostics_mode(&self) -> DiagnosticsMode {
+        self.diagnostics_cli.unwrap_or(self.settings.diagnostics)
     }
 
     /// Index from a generated `.ninja` file instead of a `compile_commands.json`.

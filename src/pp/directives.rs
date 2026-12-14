@@ -4,7 +4,8 @@ use super::expand::{ExpTok, F_SPACE, Texts};
 use super::expr;
 use super::macros::{BodyTok, Macro, MacroKind, NONE, NO_PARAM};
 use super::vfs::FileProvider;
-use super::{Cond, DefineRecord, DiagKind, IncludeRecord, Input, PpOutput, Preprocessor};
+use super::{Cond, DefineRecord, DiagKind, IncludeContext, IncludeRecord, Input, PpOutput, Preprocessor};
+use crate::base::hash::FieldHasher;
 use crate::lexer::{Lexer, Token, TokenFlags, TokenKind as K, lex_into};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -93,13 +94,18 @@ impl<P: FileProvider> Preprocessor<'_, P> {
                 Some((loc, len, function_like)) => {
                     if depth == 0 {
                         out.defines.push(DefineRecord { name_loc: loc, name_len: len, function_like, undef: false });
+                        let name = &src[loc as usize..(loc + len) as usize];
+                        let def_end = args.last().map_or((loc + len) as usize, |t| t.end() as usize);
+                        let raw_def = &src[loc as usize..def_end];
+                        self.local_defines.insert(name.to_owned(), raw_def.to_owned());
                     }
                 }
                 None => out.diag(depth, hash_loc, DiagKind::BadDefine),
             },
             "undef" => match args.first().filter(|t| matches!(t.kind, K::Ident | K::Keyword)) {
                 Some(t) => {
-                    self.t.undef(t.text(src));
+                    let name = t.text(src);
+                    self.t.undef(name);
                     if depth == 0 {
                         out.defines.push(DefineRecord {
                             name_loc: t.start,
@@ -107,6 +113,7 @@ impl<P: FileProvider> Preprocessor<'_, P> {
                             function_like: false,
                             undef: true,
                         });
+                        self.local_defines.remove(name);
                     }
                 }
                 None => out.diag(depth, hash_loc, DiagKind::BadDirective),
@@ -114,10 +121,16 @@ impl<P: FileProvider> Preprocessor<'_, P> {
             "include" | "import" => self.do_include(args, inp, out, hash_loc, false),
             "include_next" => self.do_include(args, inp, out, hash_loc, true),
             "if" => {
+                if depth == 0 {
+                    out.cond_locs.push(hash_loc);
+                }
                 let v = self.eval_cond(args, inp, out, hash_loc);
                 self.open_cond(v, hash_loc, inp, out);
             }
             n @ ("ifdef" | "ifndef") => {
+                if depth == 0 {
+                    out.cond_locs.push(hash_loc);
+                }
                 let v = match args.first() {
                     Some(t) => self.is_defined(t.text(src)) == (n == "ifdef"),
                     None => {
@@ -128,6 +141,9 @@ impl<P: FileProvider> Preprocessor<'_, P> {
                 self.open_cond(v, hash_loc, inp, out);
             }
             n @ ("elif" | "elifdef" | "elifndef") => {
+                if depth == 0 {
+                    out.cond_locs.push(hash_loc);
+                }
                 if self.cond.len() <= self.cond_base {
                     out.diag(depth, hash_loc, DiagKind::ElseWithoutIf);
                     return;
@@ -154,6 +170,9 @@ impl<P: FileProvider> Preprocessor<'_, P> {
                 }
             }
             "else" => {
+                if depth == 0 {
+                    out.cond_locs.push(hash_loc);
+                }
                 if self.cond.len() <= self.cond_base {
                     out.diag(depth, hash_loc, DiagKind::ElseWithoutIf);
                     return;
@@ -235,11 +254,21 @@ impl<P: FileProvider> Preprocessor<'_, P> {
         }
         let mut list = self.take_vec();
         list.extend(args.iter().map(|&t| ExpTok::from_src(t)));
+        let raw_has = args.iter().any(|t| t.kind == K::Ident && super::expand::is_pp_feature_builtin(t.text(inp.src)));
         let mut res = self.take_vec();
         let saved = std::mem::replace(&mut self.in_if, true);
+        let saved_has = std::mem::replace(&mut self.saw_has_builtin, false);
         self.expand_list(&list, inp, out, &mut res);
+        let texts = Texts { arena: &self.t.arena, src: inp.src };
+        let has_unknown_call = res.windows(2).any(|w| {
+            matches!(w[0].kind, K::Ident | K::Keyword)
+                && w[1].kind == K::LParen
+                && !matches!(texts.get(&w[0]), "not" | "compl" | "and" | "or" | "bitand" | "bitor" | "xor" | "not_eq")
+        });
+        let involved_has = raw_has || self.saw_has_builtin || has_unknown_call;
+        self.saw_has_builtin = saved_has;
         self.in_if = saved;
-        let r = expr::eval(&res, Texts { arena: &self.t.arena, src: inp.src });
+        let r = expr::eval(&res, texts);
         self.give_vec(list);
         self.give_vec(res);
         match r {
@@ -249,7 +278,7 @@ impl<P: FileProvider> Preprocessor<'_, P> {
                     expr::EvalError::Syntax => DiagKind::BadExpression,
                     expr::EvalError::DivByZero => DiagKind::DivisionByZero,
                 };
-                out.diag(inp.depth, loc, kind);
+                out.diag_cond(inp.depth, loc, kind, involved_has);
                 false
             }
         }
@@ -352,6 +381,9 @@ impl<P: FileProvider> Preprocessor<'_, P> {
 
     fn do_include(&mut self, args: &[Token], inp: &mut Input<'_>, out: &mut PpOutput, loc: u32, next: bool) {
         let depth = inp.depth;
+        if depth == 0 {
+            out.include_locs.push(loc);
+        }
         let mut list = self.take_vec();
         list.extend(args.iter().map(|&t| ExpTok::from_src(t)));
         let mut name = std::mem::take(&mut self.scratch2);
@@ -393,7 +425,28 @@ impl<P: FileProvider> Preprocessor<'_, P> {
                 if depth as usize + 1 > self.cfg.max_include_depth as usize {
                     out.diag(depth, loc, DiagKind::IncludeTooDeep);
                 } else {
-                    self.enter_file(r.key, r.dir_idx, out);
+                    let ctx_path = (depth == 0 && !self.local_defines.is_empty()).then(|| self.path_buf.clone());
+                    let entry = self.enter_file(r.key, r.dir_idx, out);
+                    if let (Some(inc_path), Some(entry)) = (ctx_path, entry)
+                        && !self.once.contains(&r.key)
+                        && self.guards.get(&r.key) == Some(&None)
+                    {
+                        let mut macros: Vec<(String, String)> = self
+                            .local_defines
+                            .iter()
+                            .filter(|(k, _)| entry.mentions_ident(k))
+                            .map(|(k, v)| (k.clone(), v.clone()))
+                            .collect();
+                        if !macros.is_empty() {
+                            macros.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+                            let mut h = FieldHasher::new();
+                            h.u64(macros.len() as u64);
+                            for (k, v) in &macros {
+                                h.str(k).str(v);
+                            }
+                            out.contexts.push(IncludeContext { path: inc_path, macros, hash: h.finish() });
+                        }
+                    }
                 }
             }
             Some(_) => {}
@@ -430,6 +483,30 @@ impl<P: FileProvider> Preprocessor<'_, P> {
             _ => {}
         }
     }
+}
+
+/// Returns true when the file has an unconditional (top-level) `#pragma once`.
+pub(super) fn has_top_level_pragma_once(src: &str, toks: &[Token]) -> bool {
+    let mut depth = 0u32;
+    let mut i = 0;
+    while i < toks.len() {
+        if toks[i].kind == K::Hash && bol(&toks[i]) {
+            if let Some(d) = toks.get(i + 1).filter(|t| !bol(t)) {
+                match classify(d.text(src)) {
+                    Class::If => depth += 1,
+                    Class::Endif => depth = depth.saturating_sub(1),
+                    Class::Other if depth == 0 && d.text(src) == "pragma" => {
+                        if toks.get(i + 2).is_some_and(|t| !bol(t) && t.text(src) == "once") {
+                            return true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        i += 1;
+    }
+    false
 }
 
 /// If the whole file is wrapped in `#ifndef X ... #endif` (or
@@ -476,6 +553,7 @@ pub(super) fn detect_guard<'a>(src: &'a str, toks: &[Token]) -> Option<&'a str> 
         let Some(n) = toks.get(i + 1).filter(|n| !bol(n)) else { continue };
         match classify(n.text(src)) {
             Class::If => nest += 1,
+            Class::Else | Class::Elif if nest == 1 => return None,
             Class::Endif => {
                 nest -= 1;
                 if nest == 0 {
@@ -595,7 +673,7 @@ pub(super) fn main_file_guard<'a>(src: &'a str, toks: &[Token]) -> Option<&'a st
             if let Some(d) = toks.get(k + 1).filter(|t| !bol(t)) {
                 match classify(d.text(src)) {
                     Class::If => depth += 1,
-                    Class::Else if depth == 1 => return None,
+                    Class::Else | Class::Elif if depth == 1 => return None,
                     Class::Endif => {
                         depth -= 1;
                         if depth == 0 {

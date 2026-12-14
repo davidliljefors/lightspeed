@@ -1,6 +1,6 @@
 //! Moving a member function's definition between its class and a source file.
 
-use super::implement::{Replacement, body_bounds_split, is_header, line_start, reindent};
+use super::implement::{EditFocus, Replacement, body_bounds_split, first_non_ws, is_header, line_start, reindent};
 use super::{Implementation, Query, sig_tokens};
 use crate::lexer::{Token, TokenKind as K};
 use crate::symbols::{SymbolFlags, SymbolId};
@@ -209,14 +209,16 @@ impl Query<'_> {
         if inserts.iter().any(|i| i.file == fi) {
             return None;
         }
-        let target = inserts.first()?.file;
+        let first = inserts.first()?;
+        let target = first.file;
+        let focus = Some(EditFocus { file: target, edit_index: 0, utf8_offset: first_non_ws(&first.text) });
         let mut stop = toks[end].end();
         if text[stop as usize..].trim_start().starts_with(';') {
             stop += text[stop as usize..].find(';')? as u32 + 1;
         }
         let replaces = vec![Replacement { file: fi, start: toks[tail - 1].end(), end: stop, text: ";".into() }];
         let title = format!("Move '{}' definition to {}", db.qualified_name(id), idx.files[target].path.rsplit('/').next().unwrap_or(""));
-        Some(Implementation { title, inserts, replaces })
+        Some(Implementation { title, inserts, replaces, focus })
     }
 
     fn move_in(&self, id: SymbolId, decl: SymbolId, fi: usize) -> Option<Implementation> {
@@ -283,12 +285,15 @@ impl Query<'_> {
                 from -= 1;
             }
         }
+        let new_decl = format!("({params}){quals} {body}");
+        let focus_off = new_decl.find('{').unwrap_or(0) as u32;
         let replaces = vec![
-            Replacement { file: dfile, start: dtoks[dlparen].start, end: dtoks[semi].end(), text: format!("({params}){quals} {body}") },
+            Replacement { file: dfile, start: dtoks[dlparen].start, end: dtoks[semi].end(), text: new_decl },
             Replacement { file: fi, start: from as u32, end: to as u32, text: String::new() },
         ];
         let title = format!("Move '{}' definition into the class", db.qualified_name(id));
-        Some(Implementation { title, inserts: Vec::new(), replaces })
+        let focus = Some(EditFocus { file: dfile, edit_index: 0, utf8_offset: focus_off });
+        Some(Implementation { title, inserts: Vec::new(), replaces, focus })
     }
 }
 

@@ -127,8 +127,19 @@ impl Server {
             ("textDocument/didOpen", _) => self.did_open(&params, out),
             ("textDocument/didChange", _) => self.did_change(&params),
             ("textDocument/didSave", _) => self.did_save(&params, out),
-            ("textDocument/didClose", _) => self.did_close(&params),
-            ("workspace/didChangeConfiguration", _) => self.apply_settings(&params["settings"]),
+            ("textDocument/didClose", _) => self.did_close(&params, out),
+            ("workspace/didChangeConfiguration", _) => {
+                if self.apply_settings(&params["settings"]) {
+                    self.diag_cache.clear();
+                    self.diag_pending.clear();
+                    self.diag_due = None;
+                    if self.diagnostics_mode().is_enabled() {
+                        self.publish_all_diagnostics(out);
+                    } else {
+                        self.clear_all_diagnostics(out);
+                    }
+                }
+            }
             (m, Some(id)) => self.request(m, &id, &params, out),
             _ => {}
         }
@@ -199,6 +210,7 @@ impl Server {
         if self.regions_dirty {
             self.regions_dirty = false;
             self.publish_all_inactive_regions(out);
+            self.publish_all_diagnostics(out);
         }
     }
 
@@ -222,6 +234,7 @@ impl Server {
         let ca = &td["codeAction"];
         self.caps.code_action_resolve = ca["dataSupport"].as_bool() == Some(true)
             && ca["resolveSupport"]["properties"].as_array().is_some_and(|p| p.iter().any(|v| v == "edit"));
+        self.caps.workspace_edit_document_changes = params["capabilities"]["workspace"]["workspaceEdit"]["documentChanges"].as_bool() == Some(true);
         self.caps.inactive_regions = td["inactiveRegionsCapabilities"]["inactiveRegions"].as_bool() == Some(true);
         self.apply_settings(&params["initializationOptions"]);
         if let Some(w) = self.start_index(root.as_deref()) {
@@ -252,7 +265,9 @@ impl Server {
             && let Some(path) = uri_to_path(uri)
         {
             let key = path_key(&path);
-            self.docs.insert(key, Doc::new(path.clone(), text, None));
+            let version = td["version"].as_i64();
+            self.docs.insert(key, Doc::new(path.clone(), text, None, version));
+            self.diag_pending.remove(std::path::Path::new(&path));
             if self.building.is_some()
                 && let Ok(mut open) = self.startup_open.lock()
             {
@@ -275,8 +290,10 @@ impl Server {
             if self.regions_dirty {
                 self.regions_dirty = false;
                 self.publish_all_inactive_regions(out);
+                self.publish_all_diagnostics(out);
             } else if !self.background {
                 self.publish_inactive_regions(&path, out);
+                self.publish_diagnostics(&path, out);
             }
         }
     }
@@ -286,6 +303,7 @@ impl Server {
         let (Some(path), Some(changes)) = (uri, params["contentChanges"].as_array()) else { return };
         let key = path_key(&path);
         let old = self.docs.get(&key);
+        let version = params["textDocument"]["version"].as_i64().or_else(|| old.and_then(|d| d.version));
         // Changes without a range replace everything; ranged ones apply in order on top of the buffer.
         let mut text: Option<String> = None;
         for c in changes {
@@ -308,7 +326,11 @@ impl Server {
         }
         if let Some(text) = text {
             let indexed = old.and_then(|d| d.indexed.clone());
-            self.docs.insert(key, Doc::new(path, &text, indexed));
+            if self.background && self.diagnostics_mode().is_enabled() {
+                self.diag_pending.insert(std::path::PathBuf::from(&path));
+                self.diag_due = Some(std::time::Instant::now() + super::session::DIAG_DEBOUNCE);
+            }
+            self.docs.insert(key, Doc::new(path, &text, indexed, version));
         }
     }
 
@@ -319,7 +341,8 @@ impl Server {
             if let Some(d) = self.docs.get(&key) {
                 if d.text.as_ref() != text {
                     let indexed = d.indexed.clone();
-                    self.docs.insert(key, Doc::new(path.clone(), text, indexed));
+                    let version = d.version;
+                    self.docs.insert(key, Doc::new(path.clone(), text, indexed, version));
                 }
             } else {
                 if self.building.is_some() {
@@ -335,9 +358,21 @@ impl Server {
         }
         crate::pp::vfs::invalidate_dir_of(&path);
         self.inc_cache.invalidate_dir_of(&path);
-        if self.apply_pending() {
+        self.diag_pending.remove(std::path::Path::new(&path));
+        if self.diag_pending.is_empty() {
+            self.diag_due = None;
+        }
+        let applied = self.apply_detailed(false);
+        if applied.changed {
+            self.regions_dirty = false;
             self.refresh_tokens(out);
+            if applied.refresh_tokens {
+                self.refresh_open_diagnostics();
+            }
             self.publish_all_inactive_regions(out);
+            self.publish_all_diagnostics(out);
+        } else {
+            self.publish_diagnostics(&path, out);
         }
     }
 
@@ -455,15 +490,27 @@ impl Server {
         )
     }
 
-    fn did_close(&mut self, params: &Value) {
+    fn did_close(&mut self, params: &Value, out: &mut Vec<Value>) {
         if let Some(path) = params["textDocument"]["uri"].as_str().and_then(uri_to_path) {
             let key = path_key(&path);
             self.sem.docs.lock().unwrap().remove(&key);
             self.warm_pending.remove(&key);
+            self.diag_cache.remove(&key);
+            self.diag_pending.remove(std::path::Path::new(&path));
             if let Ok(mut open) = self.startup_open.lock() {
                 open.remove(&key);
             }
             if self.docs.remove(&key).is_some() {
+                if self.diagnostics_mode().is_enabled() {
+                    out.push(json!({
+                        "jsonrpc": "2.0",
+                        "method": "textDocument/publishDiagnostics",
+                        "params": {
+                            "uri": super::position::path_to_uri(&path),
+                            "diagnostics": [],
+                        }
+                    }));
+                }
                 if let Some(idx) = self.index.as_mut() {
                     idx.forget_links(&path);
                 }

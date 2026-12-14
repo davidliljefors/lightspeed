@@ -19,7 +19,7 @@ use crate::hierarchy::Hierarchy;
 use crate::lexer::{Token, TokenKind, lex_into};
 use crate::parser::{ParseOutput, parse};
 use crate::pp::vfs::{DiskFs, normalize_path, path_key};
-use crate::pp::{PpConfig, PpOutput, Preprocessor};
+use crate::pp::{IncludeContext, PpConfig, PpOutput, Preprocessor};
 use crate::base::source::SourceFile;
 use crate::store::{self, CacheConfig, Probe, RecSrc, RecordParts, Snapshot};
 use crate::symbols::{SymbolDb, SymbolId};
@@ -80,6 +80,8 @@ pub struct FileInfo {
     pub stale: bool,
     /// [`path_key`]s of the files this one includes directly.
     pub includes: Vec<u64>,
+    /// Macro contexts this file established at unguarded `#include` sites.
+    pub contexts: Vec<IncludeContext>,
     /// Using-directives and namespace aliases at namespace level.
     pub decls: crate::scope_decls::ScopeDecls,
 }
@@ -262,6 +264,7 @@ struct Analysis {
     shard: SymbolDb,
     idents: Vec<u32>,
     includes: Vec<String>,
+    contexts: Vec<IncludeContext>,
     decls: crate::scope_decls::ScopeDecls,
     content_hash: u64,
     /// [`directive_hash`] of the analysed text; 0 when it came from the cache.
@@ -281,7 +284,8 @@ impl Analysis {
             Some((_, RecSrc::Fresh(b))) => b.capacity(),
             _ => 0,
         };
-        self.shard.heap_bytes() + self.idents.capacity() * 4 + self.includes.iter().map(|s| s.capacity() + 24).sum::<usize>() + self.decls.heap_bytes() + rec
+        let ctx_bytes: usize = self.contexts.iter().map(IncludeContext::heap_bytes).sum();
+        self.shard.heap_bytes() + self.idents.capacity() * 4 + self.includes.iter().map(|s| s.capacity() + 24).sum::<usize>() + ctx_bytes + self.decls.heap_bytes() + rec
     }
 }
 
@@ -367,6 +371,9 @@ impl Worker {
             self.last_flags = Some(flags_hash);
         }
         self.pp.run(path, text, &mut self.out);
+        let mut shard = SymbolDb::new();
+        let file = shard.files.intern(path);
+        parse(&self.out, text, &mut shard, file, &mut self.pres);
     }
 
     fn analyze(&mut self, path: &str, text: &str, flags: &FlagSet, flags_hash: u64, rec_fp: Option<u64>) -> Analysis {
@@ -404,6 +411,7 @@ impl Worker {
                 p
             })
             .collect();
+        let contexts = std::mem::take(&mut self.out.contexts);
         let t_lex = t.elapsed().as_micros() as u32;
         let t = std::time::Instant::now();
         let mut decls = crate::scope_decls::scan(&self.toks, text, self.toks.len(), true);
@@ -413,7 +421,7 @@ impl Worker {
         let rec = rec_fp.map(|fp| {
             let mut buf = Vec::new();
             store::encode_record(
-                &RecordParts { path, flags_fp: fp, content_hash, deps: &self.out.deps, idents: &idents, includes: &includes, decls: &decls, shard: &shard },
+                &RecordParts { path, flags_fp: fp, content_hash, deps: &self.out.deps, idents: &idents, includes: &includes, contexts: &contexts, decls: &decls, shard: &shard },
                 &mut buf,
             );
             buf.shrink_to_fit();
@@ -422,7 +430,99 @@ impl Worker {
         let t_enc = t.elapsed().as_micros() as u32;
         let outcome = if rec.is_some() { Outcome::Absent } else { Outcome::Off };
         let directives = directive_hash(text);
-        let a = Analysis { shard, idents, includes, decls, content_hash, directives, times: [0, t_pp, t_parse, t_lex, t_scope, t_enc], decode_us: 0, outcome, rec };
+        let a = Analysis { shard, idents, includes, contexts, decls, content_hash, directives, times: [0, t_pp, t_parse, t_lex, t_scope, t_enc], decode_us: 0, outcome, rec };
+        if self.out.heap_bytes() > OUTPUT_TRIM_BYTES {
+            OUTPUT_TRIMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.out.trim(OUTPUT_TRIM_BYTES);
+        }
+        if self.toks.capacity() > 1 << 22 {
+            self.toks = Vec::new();
+        }
+        self.publish_memory();
+        a
+    }
+
+    /// Analyses an unguarded `.inl` / X-macro file once per unique [`IncludeContext`],
+    /// merging all resulting symbols into a single shard whose locations point into `path`.
+    #[allow(clippy::too_many_arguments)]
+    fn analyze_with_contexts(
+        &mut self,
+        path: &str,
+        text: &str,
+        flags: &FlagSet,
+        flags_hash: u64,
+        contexts: &[IncludeContext],
+        includers: &[u64],
+        rec_fp: Option<u64>,
+    ) -> Analysis {
+        if self.last_flags != Some(flags_hash) {
+            self.pp.set_flags(flags);
+            self.last_flags = Some(flags_hash);
+        }
+        let content_hash = hash_bytes(text.as_bytes());
+        let mut shard = SymbolDb::new();
+        let file = shard.files.intern(path);
+        shard.files.set_content_hash(file, content_hash);
+        let mut all_deps: Vec<u64> = includers.to_vec();
+        let mut includes: Vec<String> = Vec::new();
+        let mut seen_inc: rustc_hash::FxHashSet<u64> = Default::default();
+        let mut t_pp = 0u32;
+        let mut t_parse = 0u32;
+        for (idx, ctx) in contexts.iter().enumerate() {
+            let t = std::time::Instant::now();
+            self.pp.run_with_defines(path, text, &ctx.macros, &mut self.out);
+            t_pp = t_pp.saturating_add(t.elapsed().as_micros() as u32);
+            all_deps.extend_from_slice(&self.out.deps);
+            for r in &self.out.includes {
+                if let Some(p) = self.out.include_path(r) {
+                    let mut p = p.to_owned();
+                    normalize_path(&mut p);
+                    if seen_inc.insert(path_key(&p)) {
+                        includes.push(p);
+                    }
+                }
+            }
+            let t = std::time::Instant::now();
+            if idx == 0 {
+                parse(&self.out, text, &mut shard, file, &mut self.pres);
+            } else {
+                let mut sub = SymbolDb::new();
+                let sf = sub.files.intern(path);
+                sub.files.set_content_hash(sf, content_hash);
+                parse(&self.out, text, &mut sub, sf, &mut self.pres);
+                shard.merge_dedup(&sub);
+            }
+            t_parse = t_parse.saturating_add(t.elapsed().as_micros() as u32);
+        }
+        all_deps.sort_unstable();
+        all_deps.dedup();
+
+        let t = std::time::Instant::now();
+        self.toks.clear();
+        lex_into(text, &mut self.toks);
+        let mut idents: Vec<u32> =
+            self.toks.iter().filter(|t| t.kind == TokenKind::Ident && t.keyword != crate::lexer::Keyword::Reserved).map(|t| ident_hash(t.text(text))).collect();
+        idents.sort_unstable();
+        idents.dedup();
+        let t_lex = t.elapsed().as_micros() as u32;
+        let t = std::time::Instant::now();
+        let mut decls = crate::scope_decls::scan(&self.toks, text, self.toks.len(), true);
+        decls.normalize();
+        let t_scope = t.elapsed().as_micros() as u32;
+        let t = std::time::Instant::now();
+        let rec = rec_fp.map(|fp| {
+            let mut buf = Vec::new();
+            store::encode_record(
+                &RecordParts { path, flags_fp: fp, content_hash, deps: &all_deps, idents: &idents, includes: &includes, contexts: &[], decls: &decls, shard: &shard },
+                &mut buf,
+            );
+            buf.shrink_to_fit();
+            (store::record_key(path_key(path), fp), RecSrc::Fresh(buf))
+        });
+        let t_enc = t.elapsed().as_micros() as u32;
+        let outcome = if rec.is_some() { Outcome::Absent } else { Outcome::Off };
+        let directives = directive_hash(text);
+        let a = Analysis { shard, idents, includes, contexts: Vec::new(), decls, content_hash, directives, times: [0, t_pp, t_parse, t_lex, t_scope, t_enc], decode_us: 0, outcome, rec };
         if self.out.heap_bytes() > OUTPUT_TRIM_BYTES {
             OUTPUT_TRIMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.out.trim(OUTPUT_TRIM_BYTES);
@@ -439,6 +539,24 @@ struct Job {
     path: String,
     flag_entry: Option<u32>,
     is_tu: bool,
+    contexts: Vec<IncludeContext>,
+    includers: Vec<u64>,
+}
+
+struct ContextGroup {
+    path: String,
+    flag_entry: Option<u32>,
+    contexts: HashMap<u64, IncludeContext, FxBuildHasher>,
+    includers: rustc_hash::FxHashSet<u64>,
+}
+
+fn context_flags_fp(base_fp: u64, contexts: &[IncludeContext]) -> u64 {
+    let mut h = crate::base::hash::FieldHasher::new();
+    h.u64(base_fp).u64(contexts.len() as u64);
+    for c in contexts {
+        h.u64(c.hash);
+    }
+    h.finish()
 }
 
 /// A resolved `#include` in an open buffer: the byte range of the header name (without its delimiters) and the file it names.
@@ -493,8 +611,13 @@ pub struct Index {
     links: HashMap<u64, Vec<IncludeLink>, FxBuildHasher>,
     /// Inactive `#if`/`#ifdef` byte ranges of open buffers, keyed by [`path_key`].
     skipped: HashMap<u64, Vec<(u32, u32)>, FxBuildHasher>,
+    /// Phase 1 diagnostic snapshots of open buffers, keyed by [`path_key`].
+    diags: HashMap<u64, crate::diagnostics::FileDiagData, FxBuildHasher>,
     /// Who includes whom, built on demand to find the dependents of a changed header.
     rev_includes: Option<HashMap<u64, Vec<u32>, FxBuildHasher>>,
+    /// Reverse map from unguarded `.inl` `path_key` to includer `path_key`s that
+    /// established [`IncludeContext`]s for it.
+    ctx_includers: HashMap<u64, Vec<u64>, FxBuildHasher>,
     /// Stale files to refresh in the background (see [`STALE_EAGER_LIMIT`]).
     stale_queue: Vec<u32>,
 }
@@ -538,9 +661,64 @@ impl Index {
             saver: None,
             links: HashMap::with_hasher(FxBuildHasher),
             skipped: HashMap::with_hasher(FxBuildHasher),
+            diags: HashMap::with_hasher(FxBuildHasher),
             rev_includes: None,
+            ctx_includers: HashMap::with_hasher(FxBuildHasher),
             stale_queue: Vec::new(),
         }
+    }
+
+    fn register_contexts(&mut self, includer_key: u64, contexts: &[IncludeContext]) {
+        for c in contexts {
+            let entry = self.ctx_includers.entry(path_key(&c.path)).or_default();
+            if !entry.contains(&includer_key) {
+                entry.push(includer_key);
+            }
+        }
+    }
+
+    fn unregister_contexts(&mut self, includer_key: u64, contexts: &[IncludeContext]) {
+        for c in contexts {
+            let k = path_key(&c.path);
+            if let Some(list) = self.ctx_includers.get_mut(&k) {
+                list.retain(|&x| x != includer_key);
+                if list.is_empty() {
+                    self.ctx_includers.remove(&k);
+                }
+            }
+        }
+    }
+
+    /// Gathers all unique [`IncludeContext`]s targeting `inl_key` across live includers,
+    /// sorted deterministically by context hash, plus the sorted includer `path_key`s.
+    fn contexts_for(&self, inl_key: u64) -> (Vec<IncludeContext>, Vec<u64>) {
+        let Some(inc_keys) = self.ctx_includers.get(&inl_key) else {
+            return (Vec::new(), Vec::new());
+        };
+        let mut by_hash: HashMap<u64, IncludeContext, FxBuildHasher> = HashMap::with_hasher(FxBuildHasher);
+        let mut includers = Vec::new();
+        for &ik in inc_keys {
+            let Some(&slot) = self.by_path.get(&ik) else { continue };
+            let f = &self.files[slot as usize];
+            if !f.alive {
+                continue;
+            }
+            let mut matched = false;
+            for c in &f.contexts {
+                if path_key(&c.path) == inl_key {
+                    by_hash.entry(c.hash).or_insert_with(|| c.clone());
+                    matched = true;
+                }
+            }
+            if matched {
+                includers.push(ik);
+            }
+        }
+        let mut contexts: Vec<IncludeContext> = by_hash.into_values().collect();
+        contexts.sort_unstable_by_key(|c| c.hash);
+        includers.sort_unstable();
+        includers.dedup();
+        (contexts, includers)
     }
 
     /// Records the resolved includes of the file the worker just preprocessed.
@@ -560,6 +738,34 @@ impl Index {
         let key = path_key(path);
         self.links.insert(key, links);
         self.skipped.insert(key, out.skipped.clone());
+        let entry = self.cdb.get(path);
+        let is_exact_tu = entry.is_some();
+        let has_system_includes = entry.is_some_and(|e| self.cdb.flags(e).has_reliable_system_includes());
+        let profile = self.worker.pp.effective_profile();
+        let diag_data = crate::diagnostics::analyze_file(
+            &self.worker.out,
+            &self.worker.pres,
+            text,
+            crate::diagnostics::FileDiagContext {
+                is_exact_tu,
+                has_system_includes,
+                profile,
+                mode: crate::diagnostics::DiagnosticsMode::All,
+            },
+        );
+        self.diags.insert(key, diag_data);
+    }
+
+    /// Diagnostic snapshot of an open buffer, if captured.
+    pub fn diagnostics(&self, path: &str) -> Option<&crate::diagnostics::FileDiagData> {
+        let key = if crate::pp::vfs::needs_normalize(path) {
+            let mut p = path.to_owned();
+            normalize_path(&mut p);
+            path_key(&p)
+        } else {
+            path_key(path)
+        };
+        self.diags.get(&key)
     }
 
     /// True if inactive regions have been captured for this open buffer.
@@ -608,6 +814,7 @@ impl Index {
         };
         self.links.remove(&key);
         self.skipped.remove(&key);
+        self.diags.remove(&key);
     }
 
     /// Blocks until a background cache write (if any) finished.
@@ -654,7 +861,7 @@ impl Index {
             let mut p = e.file.clone();
             normalize_path(&mut p);
             if seen.insert(path_key(&p)) {
-                jobs.push(Job { path: p, flag_entry: Some(i as u32), is_tu: true });
+                jobs.push(Job { path: p, flag_entry: Some(i as u32), is_tu: true, contexts: Vec::new(), includers: Vec::new() });
             }
         }
         // Group by shared base prologue first, then flag set: workers then keep
@@ -707,6 +914,7 @@ impl Index {
 
         let mut completed: Vec<(Job, Analysis)> = Vec::with_capacity(jobs.len());
         let mut deferred: hashbrown::HashMap<u64, Job, FxBuildHasher> = hashbrown::HashMap::default();
+        let mut context_map: hashbrown::HashMap<u64, ContextGroup, FxBuildHasher> = hashbrown::HashMap::default();
         let collect_result = |idx: &mut Index,
                               cstats: &mut Option<CacheStats>,
                               recs: &mut Vec<(u64, RecSrc)>,
@@ -714,6 +922,7 @@ impl Index {
                               spill_failed: &mut bool,
                               seen: &mut hashbrown::HashSet<u64, FxBuildHasher>,
                               deferred: &mut hashbrown::HashMap<u64, Job, FxBuildHasher>,
+                              context_map: &mut hashbrown::HashMap<u64, ContextGroup, FxBuildHasher>,
                               completed: &mut Vec<(Job, Analysis)>,
                               job: Job,
                               res: Option<Analysis>|
@@ -762,13 +971,32 @@ impl Index {
             }
             let mut next = Vec::new();
             if idx.cfg.index_headers {
+                let mut ctx_targets: rustc_hash::FxHashSet<u64> = Default::default();
+                if !a.contexts.is_empty() {
+                    let includer_pk = path_key(&job.path);
+                    for ctx in &a.contexts {
+                        let pk = path_key(&ctx.path);
+                        ctx_targets.insert(pk);
+                        let group = context_map.entry(pk).or_insert_with(|| ContextGroup {
+                            path: ctx.path.clone(),
+                            flag_entry: job.flag_entry,
+                            contexts: HashMap::with_hasher(FxBuildHasher),
+                            includers: Default::default(),
+                        });
+                        if job.flag_entry < group.flag_entry {
+                            group.flag_entry = job.flag_entry;
+                        }
+                        group.contexts.entry(ctx.hash).or_insert_with(|| ctx.clone());
+                        group.includers.insert(includer_pk);
+                    }
+                }
                 let job_fp = match job.flag_entry {
                     Some(i) => flag_fps_ro[cdb_ro.entries[i as usize].flags.index()],
                     None => default_fp,
                 };
                 for h in &a.includes {
                     let pk = path_key(h);
-                    if seen.contains(&pk) {
+                    if seen.contains(&pk) || ctx_targets.contains(&pk) || context_map.contains_key(&pk) {
                         continue;
                     }
                     // When a warm cache is present, defer headers that miss under this TU's flags
@@ -783,12 +1011,12 @@ impl Index {
                                     prev.flag_entry = job.flag_entry;
                                 }
                             })
-                            .or_insert_with(|| Job { path: h.clone(), flag_entry: job.flag_entry, is_tu: false });
+                            .or_insert_with(|| Job { path: h.clone(), flag_entry: job.flag_entry, is_tu: false, contexts: Vec::new(), includers: Vec::new() });
                         continue;
                     }
                     deferred.remove(&pk);
                     seen.insert(pk);
-                    next.push(Job { path: h.clone(), flag_entry: job.flag_entry, is_tu: false });
+                    next.push(Job { path: h.clone(), flag_entry: job.flag_entry, is_tu: false, contexts: Vec::new(), includers: Vec::new() });
                     if let Some(p) = progress {
                         p.total.fetch_add(1, Relaxed);
                     }
@@ -796,6 +1024,57 @@ impl Index {
             }
             completed.push((job, a));
             next
+        };
+
+        let drain_context_jobs = |seen: &mut hashbrown::HashSet<u64, FxBuildHasher>,
+                                  context_map: &mut hashbrown::HashMap<u64, ContextGroup, FxBuildHasher>,
+                                  completed: &mut Vec<(Job, Analysis)>,
+                                  recs: &mut Vec<(u64, RecSrc)>|
+         -> Vec<Job> {
+            let mut out = Vec::new();
+            for (pk, mut group) in context_map.drain() {
+                if !seen.insert(pk) {
+                    // Replace any earlier standalone or partial-context analysis of this file,
+                    // merging previously discovered contexts and removing its stale cache record.
+                    if let Some(pos) = completed.iter().position(|(j, _)| path_key(&j.path) == pk) {
+                        let (old_job, _) = completed.swap_remove(pos);
+                        let old_base_fp = match old_job.flag_entry {
+                            Some(i) => flag_fps_ro[cdb_ro.entries[i as usize].flags.index()],
+                            None => default_fp,
+                        };
+                        let old_fp = if old_job.contexts.is_empty() {
+                            old_base_fp
+                        } else {
+                            context_flags_fp(old_base_fp, &old_job.contexts)
+                        };
+                        let old_rk = store::record_key(pk, old_fp);
+                        recs.retain(|(rk, _)| *rk != old_rk);
+                        if old_job.flag_entry < group.flag_entry {
+                            group.flag_entry = old_job.flag_entry;
+                        }
+                        for c in old_job.contexts {
+                            group.contexts.entry(c.hash).or_insert(c);
+                        }
+                        for inc in old_job.includers {
+                            group.includers.insert(inc);
+                        }
+                    }
+                } else if let Some(p) = progress {
+                    p.total.fetch_add(1, Relaxed);
+                }
+                let mut contexts: Vec<IncludeContext> = group.contexts.into_values().collect();
+                contexts.sort_unstable_by_key(|c| c.hash);
+                let mut includers: Vec<u64> = group.includers.into_iter().collect();
+                includers.sort_unstable();
+                out.push(Job {
+                    path: group.path,
+                    flag_entry: group.flag_entry,
+                    is_tu: false,
+                    contexts,
+                    includers,
+                });
+            }
+            out
         };
 
         let t_pipe = std::time::Instant::now();
@@ -809,21 +1088,30 @@ impl Index {
                 loop {
                     while let Some(job) = queue.pop_front() {
                         let res = analyze_one(&job, &cdb_ro, &flag_fps_ro, default_fp, generation, &shared, snap, caching, progress);
-                        for h in collect_result(&mut idx, &mut cstats, &mut recs, &mut spill, &mut spill_failed, &mut seen, &mut deferred, &mut completed, job, res) {
+                        for h in collect_result(&mut idx, &mut cstats, &mut recs, &mut spill, &mut spill_failed, &mut seen, &mut deferred, &mut context_map, &mut completed, job, res) {
                             queue.push_back(h);
                         }
                     }
-                    if deferred.is_empty() {
-                        break;
-                    }
-                    for (pk, j) in deferred.drain() {
-                        if seen.insert(pk) {
-                            queue.push_back(j);
-                            if let Some(p) = progress {
-                                p.total.fetch_add(1, Relaxed);
+                    if !deferred.is_empty() {
+                        for (pk, j) in deferred.drain() {
+                            if !context_map.contains_key(&pk) && seen.insert(pk) {
+                                queue.push_back(j);
+                                if let Some(p) = progress {
+                                    p.total.fetch_add(1, Relaxed);
+                                }
                             }
                         }
+                        if !queue.is_empty() {
+                            continue;
+                        }
                     }
+                    if !context_map.is_empty() {
+                        for j in drain_context_jobs(&mut seen, &mut context_map, &mut completed, &mut recs) {
+                            queue.push_back(j);
+                        }
+                        continue;
+                    }
+                    break;
                 }
             } else {
                 let initial = jobs.len();
@@ -862,17 +1150,20 @@ impl Index {
                     let mut remaining = initial;
                     while remaining > 0 {
                         let Ok((job, res)) = res_rx.recv() else { break };
-                        let mut next = collect_result(&mut idx, &mut cstats, &mut recs, &mut spill, &mut spill_failed, &mut seen, &mut deferred, &mut completed, job, res);
+                        let mut next = collect_result(&mut idx, &mut cstats, &mut recs, &mut spill, &mut spill_failed, &mut seen, &mut deferred, &mut context_map, &mut completed, job, res);
                         remaining -= 1;
                         if remaining == 0 && next.is_empty() && !deferred.is_empty() {
                             for (pk, j) in deferred.drain() {
-                                if seen.insert(pk) {
+                                if !context_map.contains_key(&pk) && seen.insert(pk) {
                                     next.push(j);
                                     if let Some(p) = progress {
                                         p.total.fetch_add(1, Relaxed);
                                     }
                                 }
                             }
+                        }
+                        if remaining == 0 && next.is_empty() && !context_map.is_empty() {
+                            next.extend(drain_context_jobs(&mut seen, &mut context_map, &mut completed, &mut recs));
                         }
                         let pushed = next.len();
                         remaining += pushed;
@@ -1007,8 +1298,14 @@ impl Index {
                 // The include-graph caches are costly to refill, so keep them
                 // when the file's includes and scope declarations are unchanged.
                 let graph_changed = f.includes != includes || f.decls != a.decls;
+                let old_contexts = std::mem::replace(&mut f.contexts, a.contexts);
                 f.includes = includes;
                 f.decls = a.decls;
+                if old_contexts != self.files[i as usize].contexts {
+                    let new_contexts = self.files[i as usize].contexts.clone();
+                    self.unregister_contexts(key, &old_contexts);
+                    self.register_contexts(key, &new_contexts);
+                }
                 if graph_changed {
                     self.scope_cache.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
                     self.reach_cache.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
@@ -1054,7 +1351,10 @@ impl Index {
         f.content_hash = a.content_hash;
         f.stale = false;
         f.includes = includes;
+        f.contexts = a.contexts;
         f.decls = a.decls;
+        let new_contexts = f.contexts.clone();
+        self.register_contexts(key, &new_contexts);
         let t2 = std::time::Instant::now();
         let old_len = old_range.len();
         let patched = was_clean;
@@ -1093,6 +1393,11 @@ impl Index {
     }
 
     fn kill_slot(&mut self, slot: usize) {
+        let key = path_key(&self.files[slot].path);
+        let old_contexts = std::mem::take(&mut self.files[slot].contexts);
+        if !old_contexts.is_empty() {
+            self.unregister_contexts(key, &old_contexts);
+        }
         let f = &mut self.files[slot];
         if f.alive && f.syms.1 > f.syms.0 {
             self.db.kill_range(f.syms.0 as usize, f.syms.1 as usize);
@@ -1163,6 +1468,81 @@ impl Index {
     /// Live files that `file` includes directly.
     pub fn included_files(&self, file: usize) -> impl Iterator<Item = usize> + '_ {
         self.files[file].includes.iter().filter_map(|k| self.by_path.get(k)).map(|&i| i as usize).filter(|&i| self.files[i].alive)
+    }
+
+    /// Returns any entered header paths that are not yet alive in `self.by_path`.
+    pub fn entered_headers_indexed(&self, entered: &[String]) -> Vec<String> {
+        let mut missing = Vec::new();
+        for p in entered {
+            let key = path_key(p);
+            let alive = self.by_path.get(&key).is_some_and(|&i| self.files[i as usize].alive);
+            if !alive {
+                missing.push(p.clone());
+            }
+        }
+        missing
+    }
+
+    /// Resolves every entered header path to its live index in `self.files`,
+    /// strictly excluding `main_file`. Returns `None` if any entered header is
+    /// not yet alive in `self`.
+    pub fn entered_header_indices(&self, main_file: usize, entered: &[String]) -> Option<Vec<usize>> {
+        let mut indices = Vec::with_capacity(entered.len());
+        for p in entered {
+            let key = path_key(p);
+            let &idx = self.by_path.get(&key)?;
+            let idx = idx as usize;
+            if !self.files[idx].alive {
+                return None;
+            }
+            if idx != main_file {
+                indices.push(idx);
+            }
+        }
+        Some(indices)
+    }
+
+    /// True if `name` appears in `FileInfo::idents` of any file in `file_indices`.
+    #[inline]
+    pub fn ident_in_any_file(&self, file_indices: &[usize], name: &str) -> bool {
+        let h = ident_hash(name);
+        file_indices.iter().any(|&fi| self.files[fi].idents.binary_search(&h).is_ok())
+    }
+
+    /// Lazily indexes any headers in `missing` that are not yet alive in `self`,
+    /// using `flag_entry`. Returns `true` if any header was newly indexed (the
+    /// caller should call [`Self::flush`] before querying).
+    pub fn index_missing_headers(&mut self, missing: &[String], flag_entry: Option<u32>) -> bool {
+        if !self.cfg.index_headers || missing.is_empty() {
+            return false;
+        }
+        let mut any = false;
+        let mut seen: hashbrown::HashSet<u64, FxBuildHasher> = Default::default();
+        for p in missing {
+            let mut norm = p.clone();
+            normalize_path(&mut norm);
+            let key = path_key(&norm);
+            if !seen.insert(key) {
+                continue;
+            }
+            if self.by_path.get(&key).is_some_and(|&i| self.files[i as usize].alive) {
+                continue;
+            }
+            let Ok(sf) = SourceFile::load(&norm) else {
+                continue;
+            };
+            let text = sf.text();
+            self.texts.put(&norm, text);
+            let (flags, hash) = flags_of(&self.cdb, flag_entry);
+            let a = self.worker.analyze(&norm, text, flags, hash, None);
+            let new_dir = a.directives;
+            let _ = self.absorb(&norm, flag_entry, false, a);
+            if let Some(&i) = self.by_path.get(&key) {
+                self.files[i as usize].disk_directives = new_dir;
+            }
+            any = true;
+        }
+        any
     }
 
     /// `file` and every file it includes, directly or not.
@@ -1285,9 +1665,15 @@ impl Index {
                 crate::pp::vfs::invalidate_dir_of(&p);
                 self.worker.pp.invalidate_path(&p);
             }
+            let old_contexts = existing.map(|i| self.files[i].contexts.clone()).unwrap_or_default();
             let (flags, hash) = flags_of(&self.cdb, flag_entry);
             let t = std::time::Instant::now();
-            let a = self.worker.analyze(&p, src, flags, hash, None);
+            let (inl_ctxs, inl_includers) = self.contexts_for(path_key(&p));
+            let a = if inl_ctxs.is_empty() {
+                self.worker.analyze(&p, src, flags, hash, None)
+            } else {
+                self.worker.analyze_with_contexts(&p, src, flags, hash, &inl_ctxs, &inl_includers, None)
+            };
             if is_root {
                 self.capture_links(&p, src);
             }
@@ -1296,6 +1682,8 @@ impl Index {
             let t = std::time::Instant::now();
             let was_dirty = self.dirty;
             let new_dir = a.directives;
+            let new_contexts = a.contexts.clone();
+            let new_ctx_targets: rustc_hash::FxHashSet<u64> = new_contexts.iter().map(|c| path_key(&c.path)).collect();
             let inc = self.absorb(&p, flag_entry, is_tu, a);
             if !is_buffer {
                 if let Some(&i) = self.by_path.get(&path_key(&p)) {
@@ -1318,7 +1706,33 @@ impl Index {
                 if self.dirty && !was_dirty { "shape changed (full index rebuild pending)" } else { "same shape or already dirty" },
             );
             if self.cfg.index_headers {
-                pending.extend(inc.into_iter().map(|h| (h, flag_entry)));
+                let mut reindex_inls: Vec<String> = Vec::new();
+                if old_contexts != new_contexts {
+                    let mut seen_inl: rustc_hash::FxHashSet<u64> = Default::default();
+                    for c in old_contexts.iter().chain(new_contexts.iter()) {
+                        let k = path_key(&c.path);
+                        if k != path_key(&p) && seen_inl.insert(k) {
+                            reindex_inls.push(c.path.clone());
+                        }
+                    }
+                }
+                pending.extend(
+                    inc.into_iter()
+                        .filter(|h| !new_ctx_targets.contains(&path_key(h)))
+                        .map(|h| (h, flag_entry)),
+                );
+                if is_root
+                    && let Some(d) = self.diags.get(&path_key(&p))
+                {
+                    let missing = self.entered_headers_indexed(&d.entered_headers);
+                    pending.extend(
+                        missing
+                            .into_iter()
+                            .filter(|h| !new_ctx_targets.contains(&path_key(h)))
+                            .map(|h| (h, flag_entry)),
+                    );
+                }
+                pending.extend(reindex_inls.into_iter().map(|h| (h, flag_entry)));
             }
         }
     }
@@ -1392,6 +1806,13 @@ impl Index {
         let (flags, hash) = flags_of(&self.cdb, flag_entry);
         self.worker.warm(&p, text, flags, hash);
         self.capture_links(&p, text);
+        if self.cfg.index_headers
+            && let Some(missing) = self.diags.get(&path_key(&p)).map(|d| self.entered_headers_indexed(&d.entered_headers))
+            && !missing.is_empty()
+            && self.index_missing_headers(&missing, flag_entry)
+        {
+            self.flush();
+        }
     }
 
     /// Warms the compressed text store, shared header directive streams and
@@ -1633,10 +2054,11 @@ fn analyze_one(
     progress: Option<&Progress>,
 ) -> Option<Analysis> {
     let r = (|| {
-        let fp = match j.flag_entry {
+        let base_fp = match j.flag_entry {
             Some(i) => flag_fps[cdb.entries[i as usize].flags.index()],
             None => default_fp,
         };
+        let fp = if j.contexts.is_empty() { base_fp } else { context_flags_fp(base_fp, &j.contexts) };
         let mut outcome = Outcome::Absent;
         if let Some(s) = snap {
             let t = std::time::Instant::now();
@@ -1647,6 +2069,7 @@ fn analyze_one(
                         shard: d.shard,
                         idents: d.idents,
                         includes: d.includes,
+                        contexts: d.contexts,
                         decls: d.decls,
                         content_hash: d.content_hash,
                         directives: 0,
@@ -1672,7 +2095,11 @@ fn analyze_one(
                 *w = Worker::new(shared);
                 *g = generation;
             }
-            let mut a = w.analyze(&j.path, src.text(), flags, hash, caching.then_some(fp));
+            let mut a = if j.contexts.is_empty() {
+                w.analyze(&j.path, src.text(), flags, hash, caching.then_some(fp))
+            } else {
+                w.analyze_with_contexts(&j.path, src.text(), flags, hash, &j.contexts, &j.includers, caching.then_some(fp))
+            };
             a.times[0] = load;
             if caching {
                 a.outcome = outcome;

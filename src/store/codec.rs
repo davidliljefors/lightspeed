@@ -17,7 +17,7 @@ use std::fmt;
 
 const MAGIC: &[u8; 4] = b"LSSD";
 /// Bump whenever the layout or the meaning of stored data changes.
-pub const FORMAT_VERSION: u32 = 5;
+pub const FORMAT_VERSION: u32 = 7;
 const SYMBOL_BYTES: usize = 32;
 const BASE_BYTES: usize = 20;
 
@@ -130,6 +130,16 @@ pub fn encode_shard(key: &ShardKey, db: &SymbolDb, out: &mut Vec<u8>) {
         w.u32(s.symbol.index() as u32);
         w.u32(s.arity as u32);
         w.u32(s.hash);
+    }
+
+    w.len(db.macro_names().len());
+    for &s in db.macro_names() {
+        w.u32(s.index() as u32);
+    }
+
+    w.len(db.incomplete_records().len());
+    for &s in db.incomplete_records() {
+        w.u32(s.index() as u32);
     }
 
     let sum = hash_bytes(&w.0);
@@ -299,6 +309,28 @@ fn decode_body(body: &[u8], key: &ShardKey) -> R<SymbolDb> {
         db.add_signature(Signature { symbol: SymbolId::from_usize(s as usize), arity: arity as u16, hash });
     }
 
+    let n_mac = r.count(4)?;
+    let mut prev_mac: Option<u32> = None;
+    for _ in 0..n_mac {
+        let s = r.idx(n_syms)?;
+        if prev_mac.is_some_and(|p| p >= s) {
+            return Err(bad("bad macro_name"));
+        }
+        prev_mac = Some(s);
+        db.mark_macro_name(SymbolId::from_usize(s as usize));
+    }
+
+    let n_inc = r.count(4)?;
+    let mut prev_inc: Option<u32> = None;
+    for _ in 0..n_inc {
+        let s = r.idx(n_syms)?;
+        if prev_inc.is_some_and(|p| p >= s) {
+            return Err(bad("bad incomplete_record"));
+        }
+        prev_inc = Some(s);
+        db.mark_incomplete_record(SymbolId::from_usize(s as usize));
+    }
+
     if r.pos != body.len() {
         return Err(bad("trailing bytes"));
     }
@@ -331,6 +363,7 @@ mod tests {
         db.add_base(BaseEdge { derived: c, base_name: base, qual: None, base: None, access: Access::Public, is_virtual: true });
         db.add_out_of_line(c, base);
         db.add_signature(Signature { symbol: c, arity: 2, hash: 0xDEAD });
+        db.mark_incomplete_record(c);
         db.rebuild_indexes();
         db
     }
@@ -340,6 +373,8 @@ mod tests {
         assert_eq!(a.bases(), b.bases());
         assert_eq!(a.out_of_line(), b.out_of_line());
         assert_eq!(a.signatures(), b.signatures());
+        assert_eq!(a.macro_names(), b.macro_names());
+        assert_eq!(a.incomplete_records(), b.incomplete_records());
         assert_eq!(a.names.iter().collect::<Vec<_>>(), b.names.iter().collect::<Vec<_>>());
         assert_eq!(a.files.len(), b.files.len());
         for f in a.files.ids() {

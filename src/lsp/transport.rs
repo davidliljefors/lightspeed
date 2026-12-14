@@ -50,9 +50,10 @@ pub(super) fn error(id: &Value, code: i32, message: &str) -> Value {
 }
 
 /// Convenience for the CLI: serve on the process's stdio.
-pub fn serve_stdio(cdb: Option<PathBuf>, ninja: Option<PathBuf>) -> i32 {
+pub fn serve_stdio(cdb: Option<PathBuf>, ninja: Option<PathBuf>, diagnostics: Option<crate::diagnostics::DiagnosticsMode>) -> i32 {
     let stdin = std::io::BufReader::new(std::io::stdin());
     let mut server = Server::new(cdb);
     server.set_ninja(ninja);
+    server.set_diagnostics(diagnostics);
     server.run(stdin, std::io::stdout())
 }

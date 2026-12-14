@@ -35,7 +35,7 @@ mod templates;
 pub(crate) mod types;
 
 pub use calls::CallSite;
-pub use implement::{Implementation, Insertion, Replacement};
+pub use implement::{EditFocus, Implementation, Insertion, Replacement};
 pub use include::{IncludeFix, IncludePreview};
 pub use overrides::VirtualOverridePreview;
 pub use hover::Hover;
@@ -95,7 +95,7 @@ pub struct Location {
     pub end: u32,
 }
 
-fn sig_tokens(text: &str) -> Vec<Token> {
+pub(crate) fn sig_tokens(text: &str) -> Vec<Token> {
     let mut t = Vec::with_capacity(text.len() / 6 + 16);
     lex_into(text, &mut t);
     t.retain(|t| t.kind != TokenKind::Comment);
@@ -256,8 +256,28 @@ impl<'a> Query<'a> {
         self
     }
 
+    pub(crate) fn index(&self) -> &'a Index {
+        self.idx
+    }
+
     pub(crate) fn cancelled(&self) -> bool {
         self.cancel.is_some_and(|c| c())
+    }
+
+    /// True if any `using namespace ...;` directive is in effect at `at` (either in `path`
+    /// before `at` or exported by any included header).
+    pub(crate) fn has_using_namespace_at(&self, path: &str, toks: &[Token], text: &str, at: usize) -> bool {
+        let local = self.scope_decls_at(path, toks, text, at, false);
+        if !local.names.is_empty() {
+            return true;
+        }
+        if let Some(fi) = self.idx.file_index(path) {
+            let inc = self.idx.included_decls(fi);
+            if !inc.names.is_empty() {
+                return true;
+            }
+        }
+        false
     }
 
     /// `scope_decls::scan` using a thread-local resumable cursor keyed by `(query_id, path, toks, text, exported)`.
@@ -321,20 +341,24 @@ impl<'a> Query<'a> {
         table
     }
 
+    fn scope_table(&self, fi: usize) -> Arc<Vec<(u32, Option<SymbolId>)>> {
+        let cached = self.file_scopes.read().unwrap().get(&fi).cloned();
+        match cached {
+            Some(t) => t,
+            None => {
+                let built = Arc::new(self.build_scope_table(fi));
+                self.file_scopes.write().unwrap().insert(fi, built.clone());
+                built
+            }
+        }
+    }
+
     /// Scope declarations enclosing `offset`, innermost first. Out-of-line
     /// definitions contribute their class through the in-class declaration.
     pub fn scopes_at(&self, fi: Option<usize>, offset: u32) -> Vec<SymbolId> {
         let (db, hier) = (&self.idx.db, &self.idx.hier);
         let best = if let Some(fi) = fi {
-            let cached = self.file_scopes.read().unwrap().get(&fi).cloned();
-            let table = match cached {
-                Some(t) => t,
-                None => {
-                    let built = Arc::new(self.build_scope_table(fi));
-                    self.file_scopes.write().unwrap().insert(fi, built.clone());
-                    built
-                }
-            };
+            let table = self.scope_table(fi);
             table.partition_point(|&(start, _)| start <= offset).checked_sub(1).and_then(|k| table[k].1)
         } else {
             None
@@ -348,6 +372,56 @@ impl<'a> Query<'a> {
             cur = db.symbol(x).parent;
         }
         out
+    }
+
+    /// Enclosing non-lambda callable definition in `fi` whose extent contains `offset`
+    /// (with `offset > name_offset`). Walks up to the outermost enclosing callable
+    /// definition so local declarations in outer functions remain visible.
+    pub(crate) fn enclosing_callable(&self, fi: Option<usize>, offset: u32) -> Option<SymbolId> {
+        let fi = fi?;
+        let table = self.scope_table(fi);
+        let best = table.partition_point(|&(start, _)| start <= offset).checked_sub(1).and_then(|k| table[k].1)?;
+        let db = &self.idx.db;
+        let mut cur = Some(best);
+        let mut found = None;
+        while let Some(id) = cur {
+            let s = db.symbol(id);
+            if s.kind.is_callable() && s.flags.contains(SymbolFlags::DEFINITION) && offset > s.name_offset {
+                found = Some(id);
+            }
+            cur = s.parent;
+        }
+        found
+    }
+
+    /// True if `offset` lies inside a callable definition's body (after its name).
+    pub(crate) fn in_callable_body(&self, fi: Option<usize>, offset: u32) -> bool {
+        let Some(fi) = fi else { return false };
+        let table = self.scope_table(fi);
+        let best = table.partition_point(|&(start, _)| start <= offset).checked_sub(1).and_then(|k| table[k].1);
+        let Some(id) = best else { return false };
+        let s = self.idx.db.symbol(id);
+        s.kind.is_callable() && s.flags.contains(SymbolFlags::DEFINITION) && offset > s.name_offset
+    }
+
+    /// True if `offset` in file `fi` lies inside any template function, method, or class template.
+    pub(crate) fn in_template_scope(&self, fi: Option<usize>, offset: u32) -> bool {
+        let Some(fi) = fi else { return false };
+        let table = self.scope_table(fi);
+        let best = table.partition_point(|&(start, _)| start <= offset).checked_sub(1).and_then(|k| table[k].1);
+        let (db, hier) = (&self.idx.db, &self.idx.hier);
+        let mut cur = best;
+        while let Some(id) = cur {
+            if db.symbol(id).flags.contains(SymbolFlags::TEMPLATE) {
+                return true;
+            }
+            let canon = hier.canonical(id);
+            if canon != id && db.symbol(canon).flags.contains(SymbolFlags::TEMPLATE) {
+                return true;
+            }
+            cur = db.symbol(canon).parent;
+        }
+        false
     }
 
     fn scope_set(&self, scopes: &[SymbolId]) -> (Vec<SymbolId>, Vec<SymbolId>) {

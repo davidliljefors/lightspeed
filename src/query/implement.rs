@@ -21,10 +21,25 @@ pub struct Replacement {
     pub text: String,
 }
 
+/// Where the editor should move the caret after applying an `Implementation`,
+/// expressed as a UTF-8 byte offset inside a specific edit's `newText`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EditFocus {
+    pub file: usize,
+    /// Index into the file's edit list (inserts for that file come before replaces).
+    pub edit_index: usize,
+    pub utf8_offset: u32,
+}
+
 pub struct Implementation {
     pub title: String,
     pub inserts: Vec<Insertion>,
     pub replaces: Vec<Replacement>,
+    pub focus: Option<EditFocus>,
+}
+
+pub(super) fn first_non_ws(s: &str) -> u32 {
+    s.bytes().position(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n')).unwrap_or(0) as u32
 }
 
 /// Where a new definition goes relative to existing text.
@@ -320,9 +335,11 @@ impl Query<'_> {
         };
         if let Some(m) = smallest(&|k| k.is_callable()).filter(|&m| self.is_unimplemented(m)) {
             let inserts = self.implement(&[m]);
-            let target = inserts.first()?.file;
+            let first = inserts.first()?;
+            let target = first.file;
+            let focus = Some(EditFocus { file: target, edit_index: 0, utf8_offset: first_non_ws(&first.text) });
             let title = format!("Implement '{}' in {}", db.qualified_name(m), idx.files[target].path.rsplit('/').next().unwrap_or(""));
-            return Some(Implementation { title, inserts, replaces: Vec::new() });
+            return Some(Implementation { title, inserts, replaces: Vec::new(), focus });
         }
         if smallest(&|k| k.is_callable()).is_some() {
             return None;
@@ -333,14 +350,16 @@ impl Query<'_> {
             return None;
         }
         let inserts = self.implement(&missing);
-        let target = inserts.first()?.file;
+        let first = inserts.first()?;
+        let target = first.file;
+        let focus = Some(EditFocus { file: target, edit_index: 0, utf8_offset: first_non_ws(&first.text) });
         let fname = idx.files[target].path.rsplit('/').next().unwrap_or("");
         let title = if missing.len() == 1 {
             format!("Implement '{}' in {}", db.qualified_name(missing[0]), fname)
         } else {
             format!("Implement {} missing members of '{}' in {}", missing.len(), db.name(class), fname)
         };
-        Some(Implementation { title, inserts, replaces: Vec::new() })
+        Some(Implementation { title, inserts, replaces: Vec::new(), focus })
     }
 
     /// Title of the implementation action at `offset`, without reading or formatting the target file.

@@ -1,6 +1,6 @@
 //! "Implement pure virtual methods": declares, inside a class, the inherited pure virtuals nothing implements yet.
 
-use super::implement::{Emitter, dir, is_header, line_start, matching, stem, template_headers};
+use super::implement::{EditFocus, Emitter, dir, first_non_ws, is_header, line_start, matching, stem, template_headers};
 use super::{Implementation, Insertion, Query, sig_tokens};
 use crate::base::ids::Idx;
 use crate::lexer::{Keyword, Token, TokenKind as K};
@@ -343,7 +343,8 @@ impl Query<'_> {
             1 => "Implement 1 pure virtual method".to_string(),
             n => format!("Implement {n} pure virtual methods"),
         };
-        Some(Implementation { title, inserts: vec![Insertion { file: fi, offset: ins_off as u32, text: block }], replaces: Vec::new() })
+        let focus = Some(EditFocus { file: fi, edit_index: 0, utf8_offset: first_non_ws(&block) });
+        Some(Implementation { title, inserts: vec![Insertion { file: fi, offset: ins_off as u32, text: block }], replaces: Vec::new(), focus })
     }
 
     /// Formats `m` as an inline override (`void foo() override {}` or `int bar() const override { return {}; }`).
@@ -605,7 +606,8 @@ impl Query<'_> {
             1 => "Override 1 pure virtual method inline".to_string(),
             n => format!("Override {n} pure virtual methods inline"),
         };
-        Some(Implementation { title, inserts: vec![Insertion { file: fi, offset: ins_off as u32, text: block }], replaces: Vec::new() })
+        let focus = Some(EditFocus { file: fi, edit_index: 0, utf8_offset: first_non_ws(&block) });
+        Some(Implementation { title, inserts: vec![Insertion { file: fi, offset: ins_off as u32, text: block }], replaces: Vec::new(), focus })
     }
 
     /// Title for overriding missing pure virtuals out-of-line (declaration in `.h` + stubs in `.cpp`).
@@ -659,6 +661,7 @@ impl Query<'_> {
             1 => format!("Override 1 pure virtual method in {fname}"),
             n => format!("Override {n} pure virtual methods in {fname}"),
         };
+        let focus = Some(EditFocus { file: target, edit_index: 0, utf8_offset: first_non_ws(&cpp_block) });
         Some(Implementation {
             title,
             inserts: vec![
@@ -666,6 +669,7 @@ impl Query<'_> {
                 Insertion { file: target, offset: tail_off, text: cpp_block },
             ],
             replaces: Vec::new(),
+            focus,
         })
     }
 
@@ -782,10 +786,12 @@ impl Query<'_> {
         if inline {
             let decl = self.override_inline_declaration(class, m)?;
             let block = format_class_public_block(&[decl], &brace_indent, &member_indent, public, own_line);
+            let focus = Some(EditFocus { file: fi, edit_index: 0, utf8_offset: first_non_ws(&block) });
             Some(Implementation {
                 title: format!("Override '{qname}' inline"),
                 inserts: vec![Insertion { file: fi, offset: ins_off as u32, text: block }],
                 replaces: Vec::new(),
+                focus,
             })
         } else {
             let target = self.class_target_cpp(class)?;
@@ -803,6 +809,7 @@ impl Query<'_> {
             let cpp_block = format!("{}{def}\n", "\n".repeat(pre));
 
             let fname = self.idx.files[target].path.rsplit('/').next().unwrap_or("");
+            let focus = Some(EditFocus { file: target, edit_index: 0, utf8_offset: first_non_ws(&cpp_block) });
             Some(Implementation {
                 title: format!("Override '{qname}' in {fname}"),
                 inserts: vec![
@@ -810,6 +817,7 @@ impl Query<'_> {
                     Insertion { file: target, offset: tail_off, text: cpp_block },
                 ],
                 replaces: Vec::new(),
+                focus,
             })
         }
     }

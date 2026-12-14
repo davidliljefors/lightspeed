@@ -632,3 +632,64 @@ fn include_lookalikes_in_comments_and_raw_strings_are_not_strings() {
     let strings: Vec<_> = toks.iter().filter(|t| t.ty == 13).map(|t| t.start).collect();
     assert_eq!(strings, [at("real.h")]);
 }
+
+#[test]
+fn semantic_tokens_colour_ctor_member_initializers_as_properties() {
+    let hdr = "\
+struct Base { Base(int v); };
+int helper(int v);
+int m_log(int v);
+struct Runner : Base {
+    int m_executionMode;
+    int m_log;
+    int m_dependencies;
+    int m_accessLevel;
+    Runner(int executionMode, int log, int dependencies, int accessLevel)
+        : Base(executionMode)
+        , m_executionMode(executionMode)
+        , m_log(helper(log))
+        , m_dependencies(dependencies)
+        , m_accessLevel{accessLevel}
+    {}
+    Runner(int log);
+};
+";
+    let src = "\
+#include \"h.h\"
+Runner::Runner(int log)
+    : Base(0)
+    , m_executionMode(0)
+    , m_log(log)
+    , m_dependencies(0)
+    , m_accessLevel(0)
+{}
+";
+    let ws = Ws::new(&[("h.h", hdr), ("a.cpp", src)], &[]);
+    let idx = ws.index(&["a.cpp"]);
+    let q = Query::new(&idx, &DiskText);
+
+    let ty_at = |text: &str, toks: &[lightspeed::query::SemTok], needle: &str, occ: usize| {
+        let off = text.match_indices(needle).nth(occ).unwrap().0 as u32;
+        toks.iter().find(|t| t.start == off).map(|t| lightspeed::query::SEMANTIC_TYPES[t.ty as usize])
+    };
+
+    let h_toks = q.semantic_tokens(&ws.path("h.h"), hdr, None);
+    assert_eq!(ty_at(hdr, &h_toks, "Base", 3), Some("class"));
+    assert_eq!(ty_at(hdr, &h_toks, "m_executionMode", 1), Some("property"));
+    assert_eq!(ty_at(hdr, &h_toks, "m_log", 2), Some("property"));
+    assert_eq!(ty_at(hdr, &h_toks, "helper", 1), Some("function"));
+    assert_eq!(ty_at(hdr, &h_toks, "m_dependencies", 1), Some("property"));
+    assert_eq!(ty_at(hdr, &h_toks, "m_accessLevel", 1), Some("property"));
+    assert_eq!(ty_at(hdr, &h_toks, "executionMode", 2), Some("parameter"));
+    assert_eq!(ty_at(hdr, &h_toks, "log", 2), Some("parameter"));
+    assert_eq!(ty_at(hdr, &h_toks, "log", 4), Some("parameter"));
+
+    let c_toks = q.semantic_tokens(&ws.path("a.cpp"), src, None);
+    assert_eq!(ty_at(src, &c_toks, "Base", 0), Some("class"));
+    assert_eq!(ty_at(src, &c_toks, "m_executionMode", 0), Some("property"));
+    assert_eq!(ty_at(src, &c_toks, "m_log", 0), Some("property"));
+    assert_eq!(ty_at(src, &c_toks, "m_dependencies", 0), Some("property"));
+    assert_eq!(ty_at(src, &c_toks, "m_accessLevel", 0), Some("property"));
+    assert_eq!(ty_at(src, &c_toks, "log", 2), Some("parameter"));
+}
+

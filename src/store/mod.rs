@@ -56,6 +56,7 @@ pub mod codec;
 
 use crate::base::hash::{FieldHasher, hash_bytes};
 use crate::base::source::SourceFile;
+use crate::pp::IncludeContext;
 use crate::pp::vfs::{list_dir_entries, seed_dir};
 use crate::scope_decls::ScopeDecls;
 use crate::store::codec::{DecodeError, ShardKey, decode_shard, encode_shard};
@@ -64,7 +65,7 @@ use crate::symbols::SymbolDb;
 const FILE_MAGIC: &[u8; 4] = b"LSIX";
 const RECORD_MAGIC: &[u8; 4] = b"LSRC";
 /// Bump when the layout of this file changes (code changes are covered by [`fingerprint`]).
-const FORMAT_VERSION: u32 = 1;
+const FORMAT_VERSION: u32 = 2;
 const HEADER_LEN: usize = 16;
 const TRAILER_LEN: usize = 64;
 const MANIFEST_ENTRY: usize = 20;
@@ -142,6 +143,7 @@ pub struct RecordParts<'a> {
     pub deps: &'a [u64],
     pub idents: &'a [u32],
     pub includes: &'a [String],
+    pub contexts: &'a [IncludeContext],
     pub decls: &'a ScopeDecls,
     pub shard: &'a SymbolDb,
 }
@@ -152,6 +154,7 @@ pub struct Decoded {
     pub shard: SymbolDb,
     pub idents: Vec<u32>,
     pub includes: Vec<String>,
+    pub contexts: Vec<IncludeContext>,
     pub decls: ScopeDecls,
 }
 
@@ -185,6 +188,16 @@ pub fn encode_record(p: &RecordParts, out: &mut Vec<u8>) {
     put_u32(&mut pay, p.includes.len());
     for s in p.includes {
         put_str(&mut pay, s);
+    }
+    put_u32(&mut pay, p.contexts.len());
+    for c in p.contexts {
+        put_str(&mut pay, &c.path);
+        pay.extend_from_slice(&c.hash.to_le_bytes());
+        put_u32(&mut pay, c.macros.len());
+        for (k, v) in &c.macros {
+            put_str(&mut pay, k);
+            put_str(&mut pay, v);
+        }
     }
     put_u32(&mut pay, p.decls.names.len());
     for s in &p.decls.names {
@@ -296,6 +309,20 @@ pub fn decode_record(bytes: &[u8], path: &str, flags_fp: u64) -> R<Decoded> {
     for _ in 0..n {
         includes.push(r.str()?.to_owned());
     }
+    let n = r.count(16)?;
+    let mut contexts = Vec::with_capacity(n);
+    for _ in 0..n {
+        let cpath = r.str()?.to_owned();
+        let hash = r.u64()?;
+        let nm = r.count(8)?;
+        let mut macros = Vec::with_capacity(nm);
+        for _ in 0..nm {
+            let k = r.str()?.to_owned();
+            let v = r.str()?.to_owned();
+            macros.push((k, v));
+        }
+        contexts.push(IncludeContext { path: cpath, macros, hash });
+    }
     let n = r.count(4)?;
     let mut names = Vec::with_capacity(n);
     for _ in 0..n {
@@ -311,7 +338,7 @@ pub fn decode_record(bytes: &[u8], path: &str, flags_fp: u64) -> R<Decoded> {
     if r.pos != pay.len() {
         return corrupt("trailing bytes");
     }
-    Ok(Decoded { content_hash, shard, idents, includes, decls: ScopeDecls { names, aliases } })
+    Ok(Decoded { content_hash, shard, idents, includes, contexts, decls: ScopeDecls { names, aliases } })
 }
 
 /// The dependency keys of a record as raw little-endian bytes, without
@@ -835,7 +862,7 @@ mod tests {
     }
 
     fn parts<'a>(db: &'a SymbolDb, decls: &'a ScopeDecls, deps: &'a [u64]) -> RecordParts<'a> {
-        RecordParts { path: "/a.h", flags_fp: 9, content_hash: 7, deps, idents: &[1, 2, 3], includes: &[], decls, shard: db }
+        RecordParts { path: "/a.h", flags_fp: 9, content_hash: 7, deps, idents: &[1, 2, 3], includes: &[], contexts: &[], decls, shard: db }
     }
 
     #[test]

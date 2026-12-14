@@ -7109,3 +7109,46 @@ int Foo::helper(int x) const {
     let c_out = implement_action::edit_result(&p, rep, "foo.cpp");
     assert!(c_out.contains("int v = existing();"), "{c_out}");
 }
+
+#[test]
+fn xmacro_inl_rename_refuses_macro_originated_class_over_rpc() {
+    let (_d, root) = tmp();
+    let inl = format!("{root}/tpl.h.inl");
+    let hdr = format!("{root}/my_types.h");
+    let cpp = format!("{root}/main.cpp");
+    let inl_src = "class MY_CLASS {\npublic:\n    int len() const;\n};\n";
+    let hdr_src = concat!(
+        "#pragma once\n",
+        "#define MY_CLASS Foo\n",
+        "#include \"tpl.h.inl\"\n",
+        "#undef MY_CLASS\n",
+        "#define MY_CLASS Bar\n",
+        "#include \"tpl.h.inl\"\n",
+        "#undef MY_CLASS\n",
+    );
+    let cpp_src = "#include \"my_types.h\"\nint use(Foo& a, Bar& b) { return a.len() + b.len(); }\n";
+    std::fs::write(&inl, inl_src).unwrap();
+    std::fs::write(&hdr, hdr_src).unwrap();
+    std::fs::write(&cpp, cpp_src).unwrap();
+    write_cdb_for(&root, &["main.cpp"]);
+
+    let mut c = Client::new(&root);
+    c.open(&cpp, cpp_src);
+
+    // Definition & hover on `Foo` resolve into `tpl.h.inl`.
+    let foo_pos = pos_of(cpp_src, "Foo&", 0);
+    let def = c.request("textDocument/definition", json!({"textDocument": {"uri": path_to_uri(&cpp)}, "position": foo_pos}));
+    assert!(def["result"][0]["uri"].as_str().unwrap_or("").ends_with("tpl.h.inl"), "{def}");
+    let hov = c.request("textDocument/hover", json!({"textDocument": {"uri": path_to_uri(&cpp)}, "position": foo_pos}));
+    assert!(hov["result"]["contents"]["value"].as_str().unwrap_or("").contains("tpl.h.inl:1"), "{hov}");
+
+    // prepareRename and rename on `Foo` MUST refuse so `MY_CLASS` in `tpl.h.inl` is never corrupted.
+    let prep = c.request("textDocument/prepareRename", json!({"textDocument": {"uri": path_to_uri(&cpp)}, "position": foo_pos}));
+    assert!(prep["result"].is_null(), "prepareRename must refuse macro-originated class Foo: {prep}");
+    let ren = c.request(
+        "textDocument/rename",
+        json!({"textDocument": {"uri": path_to_uri(&cpp)}, "position": foo_pos, "newName": "RenamedFoo"}),
+    );
+    assert!(ren.get("error").is_some(), "rename must refuse macro-originated class Foo: {ren}");
+    assert!(ren.get("result").is_none(), "rename must not return workspace edits: {ren}");
+}

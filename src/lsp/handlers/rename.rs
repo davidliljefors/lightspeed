@@ -3,7 +3,6 @@
 use serde_json::{Value, json};
 
 use crate::lsp::{Overlay, Server};
-use crate::lsp::position::path_to_uri;
 use crate::query::{Query, identifier_at};
 
 impl Server {
@@ -41,6 +40,9 @@ impl Server {
         if targets.iter().any(|&s| !self.inside_root(idx.db.files.path(idx.db.symbol(s).file))) {
             return None;
         }
+        if targets.iter().any(|&s| idx.db.is_macro_name(s)) {
+            return None;
+        }
         let (a, b) = identifier_at(text.as_str(), off)?;
         let range = self.now(&path)?.range(a, b)?;
         Some(json!({"range": range, "placeholder": &text.as_str()[a as usize..b as usize]}))
@@ -59,7 +61,8 @@ impl Server {
         }
         if let Some((_, uses, _)) = self.local_ranges(params, true) {
             let edits: Vec<Value> = uses.into_iter().map(|r| json!({"range": r, "newText": new_name})).collect();
-            return Ok((json!({"changes": {uri: edits}}), None));
+            let path = crate::lsp::position::uri_to_path(uri).ok_or("invalid uri")?;
+            return Ok((self.workspace_edit_from_files(vec![(path, edits)]), None));
         }
         let (path, text, off) = self.cursor(params).ok_or("cannot read document")?;
         let idx = self.index.as_ref().ok_or("not initialized")?;
@@ -73,7 +76,10 @@ impl Server {
         if let Some(&t) = refs.targets.iter().find(|&&t| !self.inside_root(idx.db.files.path(idx.db.symbol(t).file))) {
             return Err(format!("`{}` is declared outside the workspace ({}); not renaming", refs.name, idx.db.files.path(idx.db.symbol(t).file)));
         }
-        let mut changes = serde_json::Map::new();
+        if let Some(&t) = refs.targets.iter().find(|&&t| idx.db.is_macro_name(t)) {
+            return Err(format!("`{}` is declared via macro expansion ({}); not renaming", refs.name, idx.db.files.path(idx.db.symbol(t).file)));
+        }
+        let mut files: Vec<(String, Vec<Value>)> = Vec::new();
         let mut i = 0;
         while i < refs.certain.len() {
             let file = refs.certain[i].file;
@@ -87,7 +93,7 @@ impl Server {
                     .filter_map(|l| now.range(l.start, l.end).map(|range| json!({"range": range, "newText": new_name})))
                     .collect();
                 if !edits.is_empty() {
-                    changes.insert(path_to_uri(fpath), Value::Array(edits));
+                    files.push((fpath.clone(), edits));
                 }
             }
             i = j;
@@ -100,6 +106,6 @@ impl Server {
                 refs.uncertain.len()
             )
         });
-        Ok((json!({"changes": changes}), warning))
+        Ok((self.workspace_edit_from_files(files), warning))
     }
 }

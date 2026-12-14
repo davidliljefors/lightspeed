@@ -126,13 +126,25 @@ pub struct Hierarchy {
     by_base_name: FxHashMap<NameId, Vec<SymbolId>>,
     /// `hash_bytes(last_segment(qualifier)) -> (def, qualifier)` for out-of-line definitions.
     ool_by_tail: FxHashMap<u64, Vec<(SymbolId, NameId)>>,
+    /// Records that had at least one unresolved base-specifier.
+    unresolved_base_records: FxHashSet<SymbolId>,
     next_family: u32,
     pub stats: HierarchyStats,
 }
 
 impl Hierarchy {
     pub fn heap_bytes(&self) -> usize {
-        self.bases.heap_bytes() + self.derived.heap_bytes() + self.families.heap_bytes() + self.defs.heap_bytes() + self.canonical.capacity() * std::mem::size_of::<Option<SymbolId>>()
+        self.bases.heap_bytes()
+            + self.derived.heap_bytes()
+            + self.families.heap_bytes()
+            + self.defs.heap_bytes()
+            + self.canonical.capacity() * std::mem::size_of::<Option<SymbolId>>()
+            + self.unresolved_base_records.capacity() * std::mem::size_of::<SymbolId>()
+    }
+
+    /// True if `record` had at least one base-specifier that failed to resolve.
+    pub fn has_unresolved_base(&self, record: SymbolId) -> bool {
+        self.unresolved_base_records.contains(&record)
     }
 }
 
@@ -281,8 +293,12 @@ impl Hierarchy {
         for e in db.bases() {
             resolved.push(resolve_base(db, e, &mut chain));
         }
+        let mut unresolved_base_records: FxHashSet<SymbolId> = FxHashSet::default();
         for (e, r) in db.bases_mut().iter_mut().zip(&resolved) {
             e.base = *r;
+            if r.is_none() {
+                unresolved_base_records.insert(e.derived);
+            }
         }
         stats.bases_resolved = resolved.iter().flatten().count();
         stats.bases_unresolved = resolved.len() - stats.bases_resolved;
@@ -515,6 +531,7 @@ impl Hierarchy {
             families_ovr: FxHashMap::default(),
             by_base_name,
             ool_by_tail,
+            unresolved_base_records,
             next_family: nfam as u32,
             stats,
         }
@@ -682,6 +699,7 @@ impl Hierarchy {
             }
             self.bases_ovr.insert(r, Vec::new());
             self.derived_ovr.insert(r, Vec::new());
+            self.unresolved_base_records.remove(&r);
         }
 
         // Re-resolve only base specifiers that name a touched class or belong to a new class.
@@ -730,7 +748,13 @@ impl Hierarchy {
             && old_recs.len() == new_recs.len()
             && old_recs.iter().zip(new_recs).all(|(&o, &n)| db.symbol(o).name == db.symbol(n).name);
         for (d, lo, hi) in changed {
-            let list: Vec<SymbolId> = db.bases()[lo..hi].iter().filter_map(|e| e.base).collect();
+            let slice = &db.bases()[lo..hi];
+            if slice.iter().any(|e| e.base.is_none()) {
+                self.unresolved_base_records.insert(d);
+            } else {
+                self.unresolved_base_records.remove(&d);
+            }
+            let list: Vec<SymbolId> = slice.iter().filter_map(|e| e.base).collect();
             let ob = self.bases(d).to_vec();
             if !new.contains(&d.index()) && external_edges_isomorphic {
                 external_edges_isomorphic &= ob.len() == list.len() && ob.iter().zip(&list).all(|(&o, &n)| remap(o) == n);

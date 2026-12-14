@@ -16,6 +16,7 @@ use crate::workspace::index::{Index, IndexConfig, Progress};
 use crate::pp::vfs::{normalize_path, path_key};
 
 const IDLE_FLUSH: Duration = Duration::from_millis(150);
+pub(in crate::lsp) const DIAG_DEBOUNCE: Duration = Duration::from_millis(500);
 /// How long one `apply` spends re-indexing files changed on disk before serving the next message.
 const FS_SLICE: Duration = Duration::from_millis(50);
 /// How often an idle server compares every stored file with the disk, to catch changes the watcher missed.
@@ -48,12 +49,14 @@ impl Server {
         self.background = true;
         let reader_tx = tx;
         let cancel = self.cancel.clone();
+        let input_seq = self.input_seq.clone();
         std::thread::spawn(move || {
             let mut input = input;
             loop {
                 match read_frame(&mut input) {
                     Ok(Some(buf)) => match serde_json::from_slice::<Value>(&buf) {
                         Ok(v) => {
+                            input_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             if v["method"] == "$/cancelRequest" {
                                 cancel.cancel(v["params"]["id"].clone());
                             }
@@ -81,15 +84,23 @@ impl Server {
         loop {
             self.tick_progress(&mut out);
             // Leftover file changes (a branch switch) are worked off in slices between requests.
-            let wait = if (!self.fs_dirty.is_empty() || self.index.as_ref().is_some_and(|i| i.has_queued_stale())) && self.index.is_some() {
+            let now = std::time::Instant::now();
+            let diag_held = self.diag_due.is_some_and(|due| due > now);
+            let mut wait = if (!self.fs_dirty.is_empty() || self.index.as_ref().is_some_and(|i| i.has_queued_stale())) && self.index.is_some() {
                 Duration::from_millis(1)
-            } else if !self.warm_pending.is_empty() && self.index.is_some() {
+            } else if (!self.warm_pending.is_empty() || (!self.diag_pending.is_empty() && !diag_held)) && self.index.is_some() {
                 Duration::from_millis(25)
             } else if self.building.is_some() {
                 Duration::from_millis(100)
             } else {
                 IDLE_FLUSH
             };
+            if let Some(due) = self.diag_due
+                && !self.diag_pending.is_empty()
+                && self.index.is_some()
+            {
+                wait = wait.min(due.saturating_duration_since(now));
+            }
             let next = match queue.pop_front() {
                 Some(m) => Ok(m),
                 None => rx.recv_timeout(wait),
@@ -173,10 +184,14 @@ impl Server {
                         self.regions_dirty = false;
                         if applied.refresh_tokens {
                             self.refresh_tokens(&mut out);
+                            self.refresh_open_diagnostics();
                         }
                         self.publish_all_inactive_regions(&mut out);
+                        self.publish_all_diagnostics(&mut out);
                     } else if self.warm_one_pending(&mut out) {
                         // Warmed one open document while idle; return to the loop so client requests aren't delayed.
+                    } else if self.flush_pending_diagnostics(&mut out) {
+                        // Retried cancelled semantic diagnostics while idle.
                     } else if !self.partial_index
                         && let Some(idx) = self.index.as_mut()
                         && idx.maintain()
@@ -254,6 +269,7 @@ impl Server {
         self.install_index(idx, ms);
         self.partial_index = false;
         self.building = None;
+        self.diag_due = None;
         if let Ok(mut open) = self.startup_open.lock() {
             open.clear();
         }
@@ -290,6 +306,7 @@ impl Server {
                 }
             }
             self.publish_all_inactive_regions(out);
+            self.publish_all_diagnostics(out);
         }
         if std::mem::take(&mut self.cdb_reload_after_build) {
             self.reload_cdb(out);
@@ -367,6 +384,7 @@ impl Server {
                 }
             }
             self.publish_all_inactive_regions(out);
+            self.publish_all_diagnostics(out);
         }
     }
 
@@ -385,6 +403,7 @@ impl Server {
                 idx.warm(&path, &text);
             }
             self.publish_inactive_regions(&path, out);
+            self.publish_diagnostics(&path, out);
             return true;
         }
         false
@@ -784,6 +803,212 @@ impl Server {
         let paths: Vec<String> = self.docs.values().map(|d| d.path.clone()).collect();
         for p in paths {
             self.publish_inactive_regions(&p, out);
+        }
+    }
+
+    /// Re-warms open documents whose reachable headers changed so their diagnostics stay current.
+    pub(in crate::lsp) fn refresh_open_diagnostics(&mut self) {
+        if !self.diagnostics_mode().is_enabled() || self.partial_index || self.building.is_some() {
+            return;
+        }
+        let Some(idx) = self.index.as_mut() else { return };
+        let open: Vec<(String, Arc<str>)> = self.docs.values().map(|d| (d.path.clone(), d.text.clone())).collect();
+        for (p, text) in open {
+            idx.warm(&p, &text);
+        }
+    }
+
+    /// Publishes Phase 1 + Phase 2 diagnostics for one open document (when diagnostics are enabled).
+    pub(in crate::lsp) fn publish_diagnostics(&mut self, path: &str, out: &mut Vec<Value>) {
+        let mode = self.diagnostics_mode();
+        if !mode.is_enabled()
+            || self.partial_index
+            || self.building.is_some()
+            || self.cdb_reload_after_build
+        {
+            return;
+        }
+        let Some(idx) = self.index.as_ref() else { return };
+        if idx.is_dirty() {
+            return;
+        }
+        let key = path_key(path);
+        let Some(doc) = self.docs.get(&key) else { return };
+        if doc.dirty || doc.ahead() {
+            return;
+        }
+        if self.diag_due.is_some_and(|due| std::time::Instant::now() < due)
+            && self.diag_pending.contains(Path::new(&doc.path))
+        {
+            return;
+        }
+        let Some(data) = idx.diagnostics(&doc.path) else { return };
+
+        let mut combined: Vec<crate::diagnostics::Diagnostic> = if mode.includes_syntax() {
+            data.diagnostics.clone()
+        } else {
+            Vec::new()
+        };
+
+        if mode.includes_semantic() && data.is_exact_tu && !data.has_structural_errors() {
+            let has_broken_open_header = idx.file_index(&doc.path).is_some_and(|fi| {
+                let reachable = idx.reachable_files(fi);
+                self.docs.values().any(|other| {
+                    other.path != doc.path
+                        && idx.file_index(&other.path).is_some_and(|ofi| reachable.contains(&(ofi as u32)))
+                        && (other.dirty || other.ahead() || idx.diagnostics(&other.path).is_some_and(|d| d.has_structural_errors()))
+                })
+            });
+            if !has_broken_open_header {
+                let seq = self.input_seq.load(std::sync::atomic::Ordering::Relaxed);
+                let input_seq = &self.input_seq;
+                let cancel_fn = || input_seq.load(std::sync::atomic::Ordering::Relaxed) != seq;
+                let overlay = super::Overlay(&self.docs, self.index.as_ref());
+                let q = crate::query::Query::new(idx, &overlay).with_cancel(&cancel_fn);
+                let Some(sem) = crate::diagnostics::analyze_semantic(&q, &doc.path, doc.text.as_ref(), data, mode) else {
+                    // Cancelled by newer client input; schedule an idle retry so stale diagnostics are replaced.
+                    let pending_path = PathBuf::from(&doc.path);
+                    self.diag_pending.insert(pending_path);
+                    return;
+                };
+                combined.extend(sem);
+                combined.sort_by(|a, b| a.start.cmp(&b.start).then_with(|| a.end.cmp(&b.end)).then_with(|| a.code.cmp(&b.code)));
+                combined.dedup();
+            }
+        }
+
+        let doc_path = doc.path.clone();
+        let doc_version = doc.version;
+        let doc_text = Arc::clone(&doc.text);
+        self.diag_pending.remove(Path::new(&doc_path));
+
+        let digest = crate::diagnostics::FileDiagData::digest_of(&combined);
+        if self.diag_cache.get(&key) == Some(&(doc_version, digest)) {
+            return;
+        }
+        self.diag_cache.insert(key, (doc_version, digest));
+
+        let items: Vec<Value> = if combined.is_empty() {
+            Vec::new()
+        } else {
+            let text = doc_text.as_ref();
+            let li = crate::LineIndex::new(text);
+            combined
+                .iter()
+                .map(|d| {
+                    let (sl, sc) = super::position::offset_to_position(text, &li, d.start);
+                    let (el, ec) = super::position::offset_to_position(text, &li, d.end);
+                    json!({
+                        "range": {
+                            "start": {"line": sl, "character": sc},
+                            "end": {"line": el, "character": ec},
+                        },
+                        "severity": d.severity.lsp_code(),
+                        "code": d.code.as_str(),
+                        "source": "lightspeed",
+                        "message": d.message,
+                    })
+                })
+                .collect()
+        };
+        let mut params = json!({
+            "uri": super::position::path_to_uri(&doc_path),
+            "diagnostics": items,
+        });
+        if let Some(v) = doc_version {
+            params["version"] = json!(v);
+        }
+        out.push(json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/publishDiagnostics",
+            "params": params,
+        }));
+    }
+
+    /// Publishes empty diagnostics for all currently open documents (used when diagnostics are toggled off).
+    pub(in crate::lsp) fn clear_all_diagnostics(&self, out: &mut Vec<Value>) {
+        for doc in self.docs.values() {
+            let mut params = json!({
+                "uri": super::position::path_to_uri(&doc.path),
+                "diagnostics": [],
+            });
+            if let Some(v) = doc.version {
+                params["version"] = json!(v);
+            }
+            out.push(json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/publishDiagnostics",
+                "params": params,
+            }));
+        }
+    }
+
+    /// Flushes debounced or cancelled diagnostics for open documents once their hold expires.
+    pub(in crate::lsp) fn flush_pending_diagnostics(&mut self, out: &mut Vec<Value>) -> bool {
+        if self.diag_pending.is_empty() {
+            self.diag_due = None;
+            return false;
+        }
+        if !self.diagnostics_mode().is_enabled() {
+            self.diag_pending.clear();
+            self.diag_due = None;
+            return false;
+        }
+        if let Some(due) = self.diag_due {
+            if std::time::Instant::now() < due {
+                return false;
+            }
+            self.diag_due = None;
+        }
+        if self.partial_index
+            || self.building.is_some()
+            || self.cdb_reload_after_build
+            || self.index.as_ref().is_none_or(Index::is_dirty)
+        {
+            return false;
+        }
+        let pending: Vec<PathBuf> = self.diag_pending.iter().cloned().collect();
+        let mut flushed = false;
+        for p in pending {
+            let Some(s) = p.to_str() else {
+                self.diag_pending.remove(&p);
+                continue;
+            };
+            let key = path_key(s);
+            let ready = self.docs.get(&key).map(|d| !d.dirty && !d.ahead());
+            match ready {
+                None => {
+                    self.diag_pending.remove(&p);
+                }
+                Some(false) => {
+                    // Still dirty or ahead; leave in `diag_pending` for the next idle turn.
+                }
+                Some(true) => {
+                    if self.index.as_ref().is_none_or(|i| i.diagnostics(s).is_none()) {
+                        self.diag_pending.remove(&p);
+                        continue;
+                    }
+                    self.publish_diagnostics(s, out);
+                    flushed = true;
+                }
+            }
+        }
+        flushed
+    }
+
+    /// Publishes Phase 1 diagnostics for all currently open documents.
+    pub(in crate::lsp) fn publish_all_diagnostics(&mut self, out: &mut Vec<Value>) {
+        if !self.diagnostics_mode().is_enabled()
+            || self.partial_index
+            || self.building.is_some()
+            || self.cdb_reload_after_build
+            || self.index.as_ref().is_none_or(Index::is_dirty)
+        {
+            return;
+        }
+        let paths: Vec<String> = self.docs.values().map(|d| d.path.clone()).collect();
+        for p in paths {
+            self.publish_diagnostics(&p, out);
         }
     }
 }

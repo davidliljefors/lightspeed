@@ -502,6 +502,7 @@ impl Query<'_> {
                 end: inv_end,
                 text: expanded,
             }],
+            focus: None,
         })
     }
 }

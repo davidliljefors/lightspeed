@@ -43,7 +43,7 @@ use rustc_hash::{FxBuildHasher, FxHashSet};
 use crate::workspace::compile_commands::{FlagSet, ForceInclude, IncludeDir, is_absolute_path};
 use crate::base::hash::FieldHasher;
 use crate::lexer::{Keyword, Token, TokenKind, lex_into};
-use expand::{Ctx, ExpTok, F_ARENA, F_BOL, F_MACRO, F_SPACE, Texts};
+use expand::{Ctx, ExpTok, F_ARENA, F_BOL, F_MACRO, F_SPACE, F_UNTERMINATED, Texts};
 use macros::{Macro, MacroDelta, MacroKind, MacroTable, NONE};
 pub use vfs::{DiskFs, FileProvider, MemFs, normalize_path, path_key};
 
@@ -135,6 +135,8 @@ pub const TOK_BOL: u8 = F_BOL;
 pub const TOK_POOLED: u8 = F_ARENA;
 /// Produced by (or passed through) a macro expansion.
 pub const TOK_MACRO: u8 = F_MACRO;
+/// Literal hit end-of-line/file without closing.
+pub const TOK_UNTERMINATED: u8 = F_UNTERMINATED;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PpToken {
@@ -156,6 +158,9 @@ impl PpToken {
     }
     pub fn from_macro(&self) -> bool {
         self.flags & TOK_MACRO != 0
+    }
+    pub fn unterminated(&self) -> bool {
+        self.flags & TOK_UNTERMINATED != 0
     }
 }
 
@@ -182,6 +187,8 @@ pub enum DiagKind {
 pub struct PpDiag {
     pub loc: u32,
     pub kind: DiagKind,
+    /// True when a `#if`/`#elif` expression involved a `__has_*` builtin.
+    pub has_builtin: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -214,6 +221,25 @@ pub struct PpStats {
     pub header_cache_hits: u32,
 }
 
+/// Active file-local macro context captured at an unguarded `#include` site
+/// (e.g. X-macro / `.inl` headers included multiple times with different `#define`s).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IncludeContext {
+    /// Normalized resolved path of the included unguarded file.
+    pub path: String,
+    /// Active file-local `#define`s sorted by macro name: `(name, raw_def)` where
+    /// `raw_def` is the raw text after `#define ` (preserving object- vs function-like syntax).
+    pub macros: Vec<(String, String)>,
+    /// Deterministic hash of `macros`.
+    pub hash: u64,
+}
+
+impl IncludeContext {
+    pub fn heap_bytes(&self) -> usize {
+        self.path.capacity() + self.macros.iter().map(|(k, v)| k.capacity() + v.capacity() + 48).sum::<usize>()
+    }
+}
+
 /// Result of preprocessing one file. Reuse it across runs: `run` clears it but
 /// keeps the allocations.
 #[derive(Default)]
@@ -223,9 +249,18 @@ pub struct PpOutput {
     pub pool: String,
     pub includes: Vec<IncludeRecord>,
     pub defines: Vec<DefineRecord>,
+    /// Macro contexts recorded at unguarded `#include` sites in the main file.
+    pub contexts: Vec<IncludeContext>,
     /// Byte ranges of the main file removed by conditionals.
     pub skipped: Vec<(u32, u32)>,
+    /// Byte offsets of `#if`/`#ifdef`/`#ifndef`/`#else`/`#elif*` directives in the main file.
+    pub cond_locs: Vec<u32>,
+    /// Byte offsets of `#include`/`#include_next` directives in the main file.
+    pub include_locs: Vec<u32>,
     pub diagnostics: Vec<PpDiag>,
+    /// Normalized paths of every header file actually entered during this run
+    /// (excluding the main file itself), deduplicated by [`path_key`].
+    pub entered: Vec<String>,
     /// Sorted, deduplicated [`path_key`] of every path this run depended on:
     /// the main file plus every include candidate probed, whether or not it
     /// existed. A change to any of them (modify, delete, or create for a miss)
@@ -241,8 +276,13 @@ impl PpOutput {
             + self.pool.capacity()
             + self.includes.capacity() * std::mem::size_of::<IncludeRecord>()
             + self.defines.capacity() * std::mem::size_of::<DefineRecord>()
+            + self.contexts.iter().map(IncludeContext::heap_bytes).sum::<usize>()
             + self.skipped.capacity() * 8
+            + self.cond_locs.capacity() * 4
+            + self.include_locs.capacity() * 4
             + self.diagnostics.capacity() * std::mem::size_of::<PpDiag>()
+            + self.entered.capacity() * std::mem::size_of::<String>()
+            + self.entered.iter().map(String::capacity).sum::<usize>()
             + self.deps.capacity() * 8
     }
 
@@ -254,15 +294,20 @@ impl PpOutput {
             self.tokens.shrink_to(1 << 16);
             self.pool.shrink_to(1 << 20);
             self.deps.shrink_to(1 << 12);
+            self.entered.shrink_to(1 << 8);
         }
     }
     pub fn clear(&mut self) {
         self.deps.clear();
+        self.entered.clear();
         self.tokens.clear();
         self.pool.clear();
         self.includes.clear();
         self.defines.clear();
+        self.contexts.clear();
         self.skipped.clear();
+        self.cond_locs.clear();
+        self.include_locs.clear();
         self.diagnostics.clear();
         self.stats = PpStats::default();
     }
@@ -299,8 +344,12 @@ impl PpOutput {
     }
 
     pub(super) fn diag(&mut self, depth: u32, loc: u32, kind: DiagKind) {
+        self.diag_cond(depth, loc, kind, false);
+    }
+
+    pub(super) fn diag_cond(&mut self, depth: u32, loc: u32, kind: DiagKind, has_builtin: bool) {
         if depth == 0 {
-            self.diagnostics.push(PpDiag { loc, kind });
+            self.diagnostics.push(PpDiag { loc, kind, has_builtin });
         } else {
             // Locations in headers are meaningless to the main file; count only.
             self.stats.header_diags += 1;
@@ -343,6 +392,9 @@ pub(super) struct HeaderEntry {
     text: String,
     toks: Vec<Token>,
     guard: Option<String>,
+    /// Sorted unique 64-bit hashes of all `Ident` tokens in an unguarded header
+    /// (empty for `#pragma once` / include-guarded headers, costing zero memory).
+    idents: Vec<u64>,
     /// Where it was read from and the hash of the text that was read, so a
     /// disk cache can tell later whether this header changed.
     path: String,
@@ -350,8 +402,39 @@ pub(super) struct HeaderEntry {
 }
 
 impl HeaderEntry {
+    fn build(path: String, src: &str, toks: &[Token]) -> Self {
+        let guard = directives::detect_guard(src, toks).map(str::to_owned);
+        let idents = if guard.is_none() && !directives::has_top_level_pragma_once(src, toks) {
+            let mut ids: Vec<u64> = toks
+                .iter()
+                .filter(|t| t.kind == TokenKind::Ident)
+                .map(|t| crate::base::hash::hash_bytes(t.text(src).as_bytes()))
+                .collect();
+            ids.sort_unstable();
+            ids.dedup();
+            ids.shrink_to_fit();
+            ids
+        } else {
+            Vec::new()
+        };
+        let mut e = HeaderEntry {
+            text: String::new(),
+            toks: Vec::new(),
+            guard,
+            idents,
+            path,
+            hash: crate::base::hash::hash_bytes(src.as_bytes()),
+        };
+        directives::compact_directives(src, toks, &mut e.text, &mut e.toks);
+        e
+    }
+
+    pub(super) fn mentions_ident(&self, name: &str) -> bool {
+        self.idents.binary_search(&crate::base::hash::hash_bytes(name.as_bytes())).is_ok()
+    }
+
     fn size(&self) -> usize {
-        self.text.len() + self.toks.len() * std::mem::size_of::<Token>() + self.path.len() + 64
+        self.text.len() + self.toks.len() * std::mem::size_of::<Token>() + self.idents.len() * 8 + self.path.len() + 64
     }
 }
 
@@ -452,6 +535,146 @@ pub struct PrologueMetrics {
     pub base_fallback: u32,
 }
 
+struct FlagDirs {
+    /// Parallel to `FlagSet::include_dirs`: assigned global dir ID, or `NONE` if unfiltered.
+    dir_ids: Vec<u32>,
+    /// Indices into `include_dirs` whose directory could not be pre-filtered.
+    unfiltered: Vec<u32>,
+    /// True if at least one dir had a `DirFilter`.
+    has_filter: bool,
+}
+
+struct DirIndexState {
+    generation: u64,
+    next_id: AtomicU32,
+    /// `path_key(dir)` -> `Some((dir_id, is_unfiltered))`, or `None` if `FileProvider::dir_filter` is `None`.
+    dir_regs: OnceMap<Option<(u32, bool)>>,
+    /// Sharded inverted index: `entry_name_hash(child)` -> `dir_id`s containing that child.
+    by_comp: [std::sync::RwLock<HashMap<u64, Vec<u32>, FxBuildHasher>>; SHARED_SHARDS],
+    /// `dirs_hash` -> `Arc<FlagDirs>`.
+    flag_dirs: OnceMap<Arc<FlagDirs>>,
+}
+
+impl DirIndexState {
+    fn new(generation: u64) -> Self {
+        Self {
+            generation,
+            next_id: AtomicU32::new(0),
+            dir_regs: OnceMap::new(SHARED_SHARDS),
+            by_comp: std::array::from_fn(|_| std::sync::RwLock::new(HashMap::with_hasher(FxBuildHasher))),
+            flag_dirs: OnceMap::new(16),
+        }
+    }
+
+    fn register_dir<P: FileProvider>(&self, dir: &str, fs: &P) -> Option<(u32, bool)> {
+        let k = path_key(dir);
+        let (res, _) = self.dir_regs.get_or_init(k, || {
+            let filter = fs.dir_filter(dir)?;
+            let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+            let mut hashes = Vec::new();
+            let indexed = filter.for_each_entry_hash(dir, |h| hashes.push(h));
+            if !indexed {
+                return Some((id, true));
+            }
+            for h in hashes {
+                let sh = &self.by_comp[(h >> 7) as usize % SHARED_SHARDS];
+                if let Ok(mut m) = sh.write() {
+                    m.entry(h).or_default().push(id);
+                }
+            }
+            Some((id, false))
+        });
+        res
+    }
+
+    fn get_or_build_flag_dirs<P: FileProvider>(&self, dirs_key: u64, dirs: &[IncludeDir], fs: &P) -> Arc<FlagDirs> {
+        let (fd, _) = self.flag_dirs.get_or_init(dirs_key, || {
+            let mut dir_ids = Vec::with_capacity(dirs.len());
+            let mut unfiltered = Vec::new();
+            let mut has_filter = false;
+            for (i, d) in dirs.iter().enumerate() {
+                match self.register_dir(&d.path, fs) {
+                    Some((id, false)) => {
+                        has_filter = true;
+                        dir_ids.push(id);
+                    }
+                    Some((id, true)) => {
+                        has_filter = true;
+                        dir_ids.push(id);
+                        unfiltered.push(i as u32);
+                    }
+                    None => {
+                        dir_ids.push(NONE);
+                        unfiltered.push(i as u32);
+                    }
+                }
+            }
+            Arc::new(FlagDirs { dir_ids, unfiltered, has_filter })
+        });
+        fd
+    }
+
+    fn collect_candidates(&self, first_comp_hash: u64, dir_pos: &[u32], start: u32, out: &mut Vec<u32>) {
+        let sh = &self.by_comp[(first_comp_hash >> 7) as usize % SHARED_SHARDS];
+        if let Ok(m) = sh.read()
+            && let Some(ids) = m.get(&first_comp_hash)
+        {
+            for &did in ids {
+                if let Some(&pos) = dir_pos.get(did as usize)
+                    && pos != NONE
+                    && pos >= start
+                {
+                    out.push(pos);
+                }
+            }
+        }
+    }
+}
+
+struct SharedDirIndex {
+    state: std::sync::RwLock<Arc<DirIndexState>>,
+}
+
+impl Default for SharedDirIndex {
+    fn default() -> Self {
+        Self { state: std::sync::RwLock::new(Arc::new(DirIndexState::new(vfs::dir_cache_generation()))) }
+    }
+}
+
+impl SharedDirIndex {
+    fn current(&self) -> Arc<DirIndexState> {
+        let g = vfs::dir_cache_generation();
+        if let Ok(s) = self.state.read()
+            && s.generation == g
+        {
+            return Arc::clone(&s);
+        }
+        let mut w = self.state.write().unwrap();
+        if w.generation != g {
+            *w = Arc::new(DirIndexState::new(g));
+        }
+        Arc::clone(&w)
+    }
+}
+
+fn dirs_hash(dirs: &[IncludeDir]) -> u64 {
+    let mut h = FieldHasher::new();
+    h.u64(dirs.len() as u64);
+    for d in dirs {
+        h.str(&d.path);
+    }
+    h.finish()
+}
+
+fn has_dot_component(name: &str) -> bool {
+    name.split(['/', '\\']).any(|c| c.is_empty() || c == "." || c == "..")
+}
+
+fn include_base_name(name: &str) -> &str {
+    let trimmed = name.trim_end_matches(['/', '\\']);
+    trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed)
+}
+
 /// Header directive streams shared by every worker, so each header is read and
 /// lexed once per build instead of once per thread, plus the force-include
 /// prologue of each flag set. The header value is `None` when the file could
@@ -462,6 +685,7 @@ pub struct SharedHeaders {
     base_prologues: OnceMap<Arc<Prologue>>,
     /// Per-flag-set prologues (usually thin overlays over a `base_prologues` entry).
     prologues: OnceMap<Arc<Prologue>>,
+    dir_index: Arc<SharedDirIndex>,
     prologue_build_us: AtomicU64,
     prologue_wait_us: AtomicU64,
     base_reused: AtomicU32,
@@ -474,6 +698,7 @@ impl Default for SharedHeaders {
             headers: OnceMap::new(SHARED_SHARDS),
             base_prologues: OnceMap::new(16),
             prologues: OnceMap::new(16),
+            dir_index: Arc::new(SharedDirIndex::default()),
             prologue_build_us: AtomicU64::new(0),
             prologue_wait_us: AtomicU64::new(0),
             base_reused: AtomicU32::new(0),
@@ -582,16 +807,7 @@ impl SharedHeaders {
         let _ = self.headers.get_or_init(key, || {
             let mut toks = Vec::new();
             lex_into(src, &mut toks);
-            let guard = directives::detect_guard(src, &toks).map(str::to_owned);
-            let mut e = HeaderEntry {
-                text: String::new(),
-                toks: Vec::new(),
-                guard,
-                path: path.to_owned(),
-                hash: crate::base::hash::hash_bytes(src.as_bytes()),
-            };
-            directives::compact_directives(src, &toks, &mut e.text, &mut e.toks);
-            Some(Arc::new(e))
+            Some(Arc::new(HeaderEntry::build(path.to_owned(), src, &toks)))
         });
     }
 }
@@ -601,6 +817,8 @@ pub(super) struct FileInfo {
     pub key: u64,
     /// Include-dir index this file was found in ([`NONE`] if not via a dir).
     pub dir_idx: u32,
+    /// Lazily fetched `DirFilter` for the directory containing `path`.
+    pub dir_filter: Option<Option<vfs::DirFilter>>,
 }
 
 #[derive(Clone)]
@@ -616,8 +834,8 @@ pub(super) struct Resolved {
     pub dir_idx: u32,
 }
 
-/// Resolution (path offset, len, dir index, key) plus its range in `probes`.
-type ResolveEntry = (Option<(u32, u32, u32, u64)>, u32, u32);
+/// Resolution (path offset, len, dir index, key) plus optional miss dependency (`name_key`, 0 if none).
+type ResolveEntry = (Option<(u32, u32, u32, u64)>, u64);
 
 /// Preprocessor state at the first real token of a main file, i.e. after its
 /// whole include/`#define` prologue. While the prologue bytes stay the same,
@@ -634,9 +852,12 @@ struct Snapshot {
     call_line: u32,
     budget: u64,
     pushed_macros: Vec<(String, Option<u32>)>,
+    local_defines: HashMap<String, String, FxBuildHasher>,
     deps: Vec<u64>,
+    entered: Vec<String>,
     includes: Vec<IncludeRecord>,
     defines: Vec<DefineRecord>,
+    contexts: Vec<IncludeContext>,
     skipped: Vec<(u32, u32)>,
     diagnostics: Vec<PpDiag>,
     pool: String,
@@ -699,6 +920,8 @@ struct Prologue {
     /// them is later preprocessed as the main file, its own include guard must
     /// be undefined so its body is not skipped.
     entered: FxHashSet<u64>,
+    /// Normalized paths of headers entered while running the force-includes.
+    entered_paths: Vec<String>,
     counter: u32,
     deps: Vec<u64>,
     includes: Vec<IncludeRecord>,
@@ -716,6 +939,8 @@ impl Prologue {
             + self.resolutions.as_ref().map_or(0, BasePrologueCheck::heap_bytes)
             + self.once.capacity() * 8
             + self.entered.capacity() * 8
+            + self.entered_paths.capacity() * std::mem::size_of::<String>()
+            + self.entered_paths.iter().map(String::capacity).sum::<usize>()
             + self.deps.capacity() * 8
             + self.includes.capacity() * std::mem::size_of::<IncludeRecord>()
             + self.defines.capacity() * std::mem::size_of::<DefineRecord>()
@@ -765,6 +990,7 @@ impl Prologue {
         out.defines.extend_from_slice(&self.defines);
         out.skipped.extend_from_slice(&self.skipped);
         out.diagnostics.extend_from_slice(&self.diagnostics);
+        out.entered.extend(self.entered_paths.iter().cloned());
         out.stats.expansions += self.stats.expansions;
         out.stats.headers_entered += self.stats.headers_entered;
         out.stats.skipped_guard += self.stats.skipped_guard;
@@ -784,6 +1010,7 @@ impl Default for Prologue {
             resolutions: None,
             once: FxHashSet::default(),
             entered: FxHashSet::default(),
+            entered_paths: Vec::new(),
             counter: 0,
             deps: Vec::new(),
             includes: Vec::new(),
@@ -811,7 +1038,14 @@ pub struct Preprocessor<'fs, P: FileProvider> {
     prologue: Arc<Prologue>,
     prologue_stale: bool,
     base_key: Option<u64>,
+    dirs_key: u64,
     pub(super) dirs: Vec<IncludeDir>,
+    dir_index: Arc<SharedDirIndex>,
+    dir_state: Arc<DirIndexState>,
+    flag_dirs: Option<Arc<FlagDirs>>,
+    dir_pos: Vec<u32>,
+    dir_pos_dirty: bool,
+    cand_scratch: Vec<u32>,
     force_includes: Vec<ForceInclude>,
     prologue_entered: Option<FxHashSet<u64>>,
     res_recorder: Option<ResolutionRecorder>,
@@ -824,6 +1058,8 @@ pub struct Preprocessor<'fs, P: FileProvider> {
     tok_pool: Vec<Vec<Token>>,
     pub(super) pushback: Option<ExpTok>,
     pub(super) in_if: bool,
+    pub(super) saw_has_builtin: bool,
+    effective_profile: Profile,
     pub(super) budget: u64,
     pub(super) expand_depth: u32,
 
@@ -838,14 +1074,15 @@ pub struct Preprocessor<'fs, P: FileProvider> {
 
     /// File key -> include-guard macro name (span in `guard_text`), if any.
     /// Depends only on file content, so it survives across TUs.
-    guards: HashMap<u64, Option<(u32, u32)>, FxBuildHasher>,
+    pub(super) guards: HashMap<u64, Option<(u32, u32)>, FxBuildHasher>,
+    /// Active `#define`s made at depth 0 (main file) up to the current point: `name -> raw_def`.
+    pub(super) local_defines: HashMap<String, String, FxBuildHasher>,
     header_cache: HashMap<u64, Arc<HeaderEntry>, FxBuildHasher>,
     header_cache_bytes: usize,
     shared: Option<Arc<SharedHeaders>>,
     guard_text: String,
     resolve_cache: HashMap<u64, ResolveEntry, FxBuildHasher>,
     resolved_paths: String,
-    probes: Vec<u64>,
     deps: Vec<u64>,
 
     pub(super) scratch: String,
@@ -872,6 +1109,7 @@ fn cplusplus_for(std: &str) -> Option<u32> {
 
 impl<'fs, P: FileProvider> Preprocessor<'fs, P> {
     pub fn new(fs: &'fs P, cfg: PpConfig) -> Self {
+        let effective_profile = cfg.profile;
         Self {
             fs,
             cfg,
@@ -881,7 +1119,14 @@ impl<'fs, P: FileProvider> Preprocessor<'fs, P> {
             prologue: Arc::new(Prologue::default()),
             prologue_stale: false,
             base_key: None,
+            dirs_key: dirs_hash(&[]),
             dirs: Vec::new(),
+            dir_index: Arc::new(SharedDirIndex::default()),
+            dir_state: Arc::new(DirIndexState::new(vfs::dir_cache_generation())),
+            flag_dirs: None,
+            dir_pos: Vec::new(),
+            dir_pos_dirty: true,
+            cand_scratch: Vec::new(),
             force_includes: Vec::new(),
             prologue_entered: None,
             res_recorder: None,
@@ -892,6 +1137,8 @@ impl<'fs, P: FileProvider> Preprocessor<'fs, P> {
             tok_pool: Vec::new(),
             pushback: None,
             in_if: false,
+            saw_has_builtin: false,
+            effective_profile,
             budget: 0,
             expand_depth: 0,
             cond: Vec::new(),
@@ -903,13 +1150,13 @@ impl<'fs, P: FileProvider> Preprocessor<'fs, P> {
             call_line: 0,
             pushed_macros: Vec::new(),
             guards: HashMap::with_hasher(FxBuildHasher),
+            local_defines: HashMap::with_hasher(FxBuildHasher),
             header_cache: HashMap::with_hasher(FxBuildHasher),
             header_cache_bytes: 0,
             shared: None,
             guard_text: String::new(),
             resolve_cache: HashMap::with_hasher(FxBuildHasher),
             resolved_paths: String::new(),
-            probes: Vec::new(),
             deps: Vec::new(),
             scratch: String::new(),
             scratch2: String::new(),
@@ -921,6 +1168,11 @@ impl<'fs, P: FileProvider> Preprocessor<'fs, P> {
 
     /// Shares lexed header directive streams with other workers.
     pub fn set_shared(&mut self, shared: Arc<SharedHeaders>) {
+        self.dir_index = Arc::clone(&shared.dir_index);
+        self.dir_state = self.dir_index.current();
+        self.flag_dirs = None;
+        self.dir_pos.clear();
+        self.dir_pos_dirty = true;
         self.shared = Some(shared);
     }
 
@@ -933,12 +1185,23 @@ impl<'fs, P: FileProvider> Preprocessor<'fs, P> {
         }
         self.base_key = Some(key);
         self.snapshots.clear();
-        self.dirs.clone_from(&flags.include_dirs);
+        let new_dirs_key = dirs_hash(&flags.include_dirs);
+        if new_dirs_key != self.dirs_key {
+            self.dirs_key = new_dirs_key;
+            self.dirs.clone_from(&flags.include_dirs);
+            self.dir_pos_dirty = true;
+        }
         self.force_includes.clone_from(&flags.force_includes);
         // The predefined-macro table is only built if no worker has this
         // flag set's prologue yet, so switching between known flag sets is cheap.
         self.flags.clone_from(flags);
+        self.effective_profile = if self.cfg.profile == Profile::None { Profile::detect(flags.compiler.as_deref()) } else { self.cfg.profile };
         self.prologue_stale = true;
+    }
+
+    /// Effective toolchain profile for the active flags (`PpConfig::profile` or detected from compiler).
+    pub fn effective_profile(&self) -> Profile {
+        self.effective_profile
     }
 
     /// Leaves the flag set's predefined macros in `self.t`.
@@ -979,24 +1242,22 @@ impl<'fs, P: FileProvider> Preprocessor<'fs, P> {
     pub fn clear_resolve_cache(&mut self) {
         self.resolve_cache.clear();
         self.resolved_paths.clear();
-        self.probes.clear();
     }
 
     /// Frees the include-resolution memo once it grows past `RESOLVE_CACHE_ENTRIES`
-    /// (it is keyed by flag set and includer directory, so across many modules it
-    /// otherwise only grows).
+    /// (it is keyed by include-dir list and includer directory, so across many
+    /// modules it otherwise only grows).
     fn bound_resolve_cache(&mut self) {
-        if self.resolve_cache.len() > RESOLVE_CACHE_ENTRIES || self.probes.len() > RESOLVE_CACHE_ENTRIES * 8 {
+        if self.resolve_cache.len() > RESOLVE_CACHE_ENTRIES {
             self.clear_resolve_cache();
             self.resolve_cache.shrink_to(1 << 12);
             self.resolved_paths.shrink_to(1 << 16);
-            self.probes.shrink_to(1 << 14);
         }
     }
 
     /// Approximate retained heap bytes: `(resolve cache, macro tables, header/guard caches)`.
     pub fn heap_breakdown(&self) -> (usize, usize, usize) {
-        let resolve = self.resolve_cache.capacity() * (8 + std::mem::size_of::<ResolveEntry>() + 1) + self.resolved_paths.capacity() + self.probes.capacity() * 8;
+        let resolve = self.resolve_cache.capacity() * (8 + std::mem::size_of::<ResolveEntry>() + 1) + self.resolved_paths.capacity() + self.dir_pos.capacity() * 4;
         let macros = self.t.heap_bytes() + self.prologue.base.heap_bytes() + self.snapshots.values().map(|s| s.t.heap_bytes() + s.pool.capacity()).sum::<usize>();
         let caches = self.header_cache.capacity() * 17 + self.guards.capacity() * 21 + self.guard_text.capacity() + self.tok_pool.iter().map(|v| v.capacity() * std::mem::size_of::<Token>()).sum::<usize>();
         (resolve, macros, caches)
@@ -1015,6 +1276,14 @@ impl<'fs, P: FileProvider> Preprocessor<'fs, P> {
 
     /// Preprocesses `src` (the text of `path`) into `out`.
     pub fn run(&mut self, path: &str, src: &str, out: &mut PpOutput) {
+        self.run_with_defines(path, src, &[], out);
+    }
+
+    /// Preprocesses `src` (the text of `path`) into `out`, applying `extra_defines`
+    /// (`(name, raw_def)` pairs as recorded in [`IncludeContext::macros`]) on top of
+    /// the flag set's prologue before scanning the main file.
+    pub fn run_with_defines(&mut self, path: &str, src: &str, extra_defines: &[(String, String)], out: &mut PpOutput) {
+        self.refresh_dir_state();
         self.bound_resolve_cache();
         if self.prologue_stale {
             self.build_prologue();
@@ -1038,7 +1307,8 @@ impl<'fs, P: FileProvider> Preprocessor<'fs, P> {
         let mut toks = self.tok_pool.pop().unwrap_or_default();
         lex_into(src, &mut toks);
         let mut inp = Input::new(src, &toks, 0);
-        let mut first = !self.restore_snapshot(key, src, &mut inp, out);
+        let use_snap = extra_defines.is_empty();
+        let mut first = !use_snap || !self.restore_snapshot(key, src, &mut inp, out);
         if first {
             self.deps.clear();
             self.deps.push(key);
@@ -1049,13 +1319,16 @@ impl<'fs, P: FileProvider> Preprocessor<'fs, P> {
                     self.t.undef(guard);
                 }
             }
+            for (_, def) in extra_defines {
+                self.define_line(def);
+            }
             self.counter = self.prologue.counter;
         }
 
         while let Some(t) = self.expand_next(&mut inp, out, 0, true) {
             if first {
                 first = false;
-                if self.snapshotting {
+                if use_snap && self.snapshotting {
                     self.take_snapshot(key, &t, inp.toks, src, out);
                 }
             }
@@ -1070,13 +1343,16 @@ impl<'fs, P: FileProvider> Preprocessor<'fs, P> {
             self.emit(&t, src, out);
         }
         for c in &self.cond {
-            out.diagnostics.push(PpDiag { loc: c.loc, kind: DiagKind::UnterminatedIf });
+            out.diagnostics.push(PpDiag { loc: c.loc, kind: DiagKind::UnterminatedIf, has_builtin: false });
         }
         self.cond.clear();
         self.tok_pool.push(toks);
         self.deps.sort_unstable();
         self.deps.dedup();
         out.deps.extend_from_slice(&self.deps);
+        let mut seen_entered = FxHashSet::default();
+        seen_entered.insert(key);
+        out.entered.retain(|p| seen_entered.insert(path_key(p)));
     }
 
     fn reset_tu_state(&mut self) {
@@ -1091,6 +1367,7 @@ impl<'fs, P: FileProvider> Preprocessor<'fs, P> {
         self.counter = 0;
         self.call_line = 0;
         self.pushed_macros.clear();
+        self.local_defines.clear();
         self.file_depth = 0;
     }
 
@@ -1100,6 +1377,7 @@ impl<'fs, P: FileProvider> Preprocessor<'fs, P> {
     pub fn prebuild_base_prologue(&mut self, flags: &FlagSet) {
         let Some(bkey) = base_prologue_key(flags, &self.cfg) else { return };
         let Some(shared) = self.shared.clone() else { return };
+        self.refresh_dir_state();
         self.set_flags(flags);
         let _ = shared.get_or_build_base_prologue(bkey, || self.compute_base_prologue());
     }
@@ -1147,6 +1425,7 @@ impl<'fs, P: FileProvider> Preprocessor<'fs, P> {
             if let Some(r) = self.resolve(&name, quote, false) {
                 self.enter_file(r.key, r.dir_idx, out);
             } else {
+                out.stats.unresolved += 1;
                 log_unresolved_force_include(&name, &base);
             }
         }
@@ -1171,7 +1450,7 @@ impl<'fs, P: FileProvider> Preprocessor<'fs, P> {
         let rec = self.res_recorder.take().unwrap_or_default();
         p.entered = self.prologue_entered.take().unwrap_or_default();
         for c in &self.cond {
-            out.diagnostics.push(PpDiag { loc: c.loc, kind: DiagKind::UnterminatedIf });
+            out.diagnostics.push(PpDiag { loc: c.loc, kind: DiagKind::UnterminatedIf, has_builtin: false });
         }
         self.cond.clear();
         self.deps.sort_unstable();
@@ -1180,6 +1459,10 @@ impl<'fs, P: FileProvider> Preprocessor<'fs, P> {
         p.once = std::mem::take(&mut self.once);
         p.counter = self.counter;
         p.deps = std::mem::take(&mut self.deps);
+        out.entered.sort_unstable();
+        out.entered.dedup();
+        out.entered.shrink_to_fit();
+        p.entered_paths = out.entered;
         p.includes = out.includes;
         p.defines = out.defines;
         p.skipped = out.skipped;
@@ -1209,7 +1492,7 @@ impl<'fs, P: FileProvider> Preprocessor<'fs, P> {
         self.run_force_include_slice(1, self.force_includes.len(), &mut out);
         let entered = self.prologue_entered.take().unwrap_or_default();
         for c in &self.cond {
-            out.diagnostics.push(PpDiag { loc: c.loc, kind: DiagKind::UnterminatedIf });
+            out.diagnostics.push(PpDiag { loc: c.loc, kind: DiagKind::UnterminatedIf, has_builtin: false });
         }
         self.cond.clear();
         let delta = self.t.capture_delta(&parent.base);
@@ -1222,6 +1505,9 @@ impl<'fs, P: FileProvider> Preprocessor<'fs, P> {
         out.includes.shrink_to_fit();
         out.defines.shrink_to_fit();
         out.pool.shrink_to_fit();
+        out.entered.sort_unstable();
+        out.entered.dedup();
+        out.entered.shrink_to_fit();
         Prologue {
             parent: Some(parent),
             base: MacroTable::new(),
@@ -1229,6 +1515,7 @@ impl<'fs, P: FileProvider> Preprocessor<'fs, P> {
             resolutions: None,
             once: once_extra,
             entered,
+            entered_paths: out.entered,
             counter: self.counter,
             deps,
             includes: out.includes,
@@ -1403,7 +1690,7 @@ impl<'fs, P: FileProvider> Preprocessor<'fs, P> {
         self.run_force_include_slice(0, self.force_includes.len(), &mut out);
         p.entered = self.prologue_entered.take().unwrap_or_default();
         for c in &self.cond {
-            out.diagnostics.push(PpDiag { loc: c.loc, kind: DiagKind::UnterminatedIf });
+            out.diagnostics.push(PpDiag { loc: c.loc, kind: DiagKind::UnterminatedIf, has_builtin: false });
         }
         self.cond.clear();
         self.deps.sort_unstable();
@@ -1411,6 +1698,9 @@ impl<'fs, P: FileProvider> Preprocessor<'fs, P> {
         p.once = std::mem::take(&mut self.once);
         p.counter = self.counter;
         p.deps = std::mem::take(&mut self.deps);
+        out.entered.sort_unstable();
+        out.entered.dedup();
+        p.entered_paths = out.entered;
         p.includes = out.includes;
         p.defines = out.defines;
         p.skipped = out.skipped;
@@ -1457,9 +1747,12 @@ impl<'fs, P: FileProvider> Preprocessor<'fs, P> {
             call_line: self.call_line,
             budget: self.budget,
             pushed_macros: self.pushed_macros.clone(),
+            local_defines: self.local_defines.clone(),
             deps: self.deps.clone(),
+            entered: out.entered.clone(),
             includes: out.includes.clone(),
             defines: out.defines.clone(),
+            contexts: out.contexts.clone(),
             skipped: out.skipped.clone(),
             diagnostics: out.diagnostics.clone(),
             pool: out.pool.clone(),
@@ -1488,9 +1781,12 @@ impl<'fs, P: FileProvider> Preprocessor<'fs, P> {
         self.call_line = s.call_line;
         self.budget = s.budget;
         self.pushed_macros.clone_from(&s.pushed_macros);
+        self.local_defines.clone_from(&s.local_defines);
         self.deps.clone_from(&s.deps);
+        out.entered.extend_from_slice(&s.entered);
         out.includes.extend_from_slice(&s.includes);
         out.defines.extend_from_slice(&s.defines);
+        out.contexts.extend_from_slice(&s.contexts);
         out.skipped.extend_from_slice(&s.skipped);
         out.diagnostics.extend_from_slice(&s.diagnostics);
         out.pool.push_str(&s.pool);
@@ -1545,13 +1841,13 @@ impl<'fs, P: FileProvider> Preprocessor<'fs, P> {
             loc: t.loc,
             kind: t.kind,
             keyword: t.keyword,
-            flags: (t.flags & (F_SPACE | F_BOL | F_MACRO)) | pooled,
+            flags: (t.flags & (F_SPACE | F_BOL | F_MACRO | F_UNTERMINATED)) | pooled,
         });
     }
 
     pub(super) fn set_file(&mut self, depth: usize, path: &str, key: u64, dir_idx: u32) {
         if self.files.len() <= depth {
-            self.files.resize_with(depth + 1, || FileInfo { path: String::new(), key: 0, dir_idx: NONE });
+            self.files.resize_with(depth + 1, || FileInfo { path: String::new(), key: 0, dir_idx: NONE, dir_filter: None });
         }
         let f = &mut self.files[depth];
         self.call_line = 0;
@@ -1559,6 +1855,7 @@ impl<'fs, P: FileProvider> Preprocessor<'fs, P> {
         f.path.push_str(path);
         f.key = key;
         f.dir_idx = dir_idx;
+        f.dir_filter = None;
     }
 
     /// Reads and lexes the header whose normalized path is in `path_buf`,
@@ -1568,28 +1865,27 @@ impl<'fs, P: FileProvider> Preprocessor<'fs, P> {
         let src = sf.text();
         let mut toks = self.tok_pool.pop().unwrap_or_default();
         lex_into(src, &mut toks);
-        let guard = directives::detect_guard(src, &toks).map(str::to_owned);
-        let mut e = HeaderEntry { text: String::new(), toks: Vec::new(), guard, path: self.path_buf.clone(), hash: crate::base::hash::hash_bytes(src.as_bytes()) };
-        directives::compact_directives(src, &toks, &mut e.text, &mut e.toks);
+        let e = HeaderEntry::build(self.path_buf.clone(), src, &toks);
         self.tok_pool.push(toks);
         Some(Arc::new(e))
     }
 
     /// Loads the file whose normalized path is in `path_buf` and scans it for
-    /// directives (tokens are not emitted).
-    pub(super) fn enter_file(&mut self, key: u64, dir_idx: u32, out: &mut PpOutput) {
+    /// directives (tokens are not emitted). Returns the entered [`HeaderEntry`]
+    /// when the file was actually entered (not skipped by guard/`#pragma once`).
+    pub(super) fn enter_file(&mut self, key: u64, dir_idx: u32, out: &mut PpOutput) -> Option<Arc<HeaderEntry>> {
         if self.once.contains(&key) {
             out.stats.skipped_once += 1;
-            return;
+            return None;
         }
         if let Some(&Some((o, l))) = self.guards.get(&key)
             && self.t.lookup(&self.guard_text[o as usize..(o + l) as usize]).is_some() {
                 out.stats.skipped_guard += 1;
-                return;
+                return None;
             }
         let depth = self.file_depth + 1;
         if depth as u32 > self.cfg.max_include_depth {
-            return;
+            return None;
         }
         let entry = match self.header_cache.remove(&key) {
             Some(e) => {
@@ -1609,7 +1905,7 @@ impl<'fs, P: FileProvider> Preprocessor<'fs, P> {
                     }
                     None => self.load_header(),
                 };
-                let Some(e) = loaded else { return };
+                let e = loaded?;
                 if !self.guards.contains_key(&key) {
                     let g = e.guard.as_deref().map(|name| {
                         let o = self.guard_text.len() as u32;
@@ -1622,12 +1918,13 @@ impl<'fs, P: FileProvider> Preprocessor<'fs, P> {
                     && self.t.lookup(name).is_some()
                 {
                     out.stats.skipped_guard += 1;
-                    return;
+                    return None;
                 }
                 e
             }
         };
         out.stats.headers_entered += 1;
+        out.entered.push(self.path_buf.clone());
         if let Some(entered) = self.prologue_entered.as_mut() {
             entered.insert(key);
         }
@@ -1644,10 +1941,12 @@ impl<'fs, P: FileProvider> Preprocessor<'fs, P> {
         self.cond.truncate(self.cond_base);
         self.cond_base = saved_base;
         self.file_depth = depth - 1;
+        let ret = entry.clone();
         if self.header_cache_bytes + entry.size() <= self.cfg.header_cache_bytes {
             self.header_cache_bytes += entry.size();
             self.header_cache.insert(key, entry);
         }
+        Some(ret)
     }
 
     /// [`Self::invalidate_file`] for a path, also dropping state that only
@@ -1700,17 +1999,119 @@ impl<'fs, P: FileProvider> Preprocessor<'fs, P> {
         self.clear_resolve_cache();
     }
 
-    /// Include search. On success the normalized path is left in `path_buf`.
-    /// Every candidate probed is recorded as a dependency.
-    fn probe(&mut self) -> bool {
-        let key = path_key(&self.path_buf);
-        let hit = self.fs.exists_keyed(&self.path_buf, key);
-        // A hit depends on that exact file; a miss only on a file of that name appearing.
-        self.probes.push(if hit { key } else { vfs::name_key(&self.path_buf) });
-        hit
+    fn refresh_dir_state(&mut self) {
+        if self.dir_state.generation != vfs::dir_cache_generation() {
+            self.dir_state = self.dir_index.current();
+            self.flag_dirs = None;
+            self.dir_pos.clear();
+            self.dir_pos_dirty = true;
+            for f in &mut self.files {
+                f.dir_filter = None;
+            }
+            self.clear_resolve_cache();
+        }
     }
+
+    fn ensure_dir_index(&mut self) {
+        if !self.dir_pos_dirty {
+            return;
+        }
+        if let Some(old) = self.flag_dirs.take() {
+            for &did in &old.dir_ids {
+                if did != NONE && (did as usize) < self.dir_pos.len() {
+                    self.dir_pos[did as usize] = NONE;
+                }
+            }
+        }
+        let fd = self.dir_state.get_or_build_flag_dirs(self.dirs_key, &self.dirs, self.fs);
+        if fd.has_filter {
+            let max_id = fd.dir_ids.iter().copied().filter(|&id| id != NONE).max();
+            if let Some(m) = max_id {
+                let need = m as usize + 1;
+                if self.dir_pos.len() < need {
+                    self.dir_pos.resize(need, NONE);
+                }
+                for (i, &did) in fd.dir_ids.iter().enumerate() {
+                    if did != NONE && self.dir_pos[did as usize] == NONE {
+                        self.dir_pos[did as usize] = i as u32;
+                    }
+                }
+            }
+        }
+        self.flag_dirs = Some(fd);
+        self.dir_pos_dirty = false;
+    }
+
+    /// Checks whether the normalized path currently in `path_buf` exists.
+    fn probe_exists(&mut self) -> Option<u64> {
+        let key = path_key(&self.path_buf);
+        self.fs.exists_keyed(&self.path_buf, key).then_some(key)
+    }
+
     pub(super) fn resolve(&mut self, name: &str, quote: bool, next: bool) -> Option<Resolved> {
         let d = self.file_depth;
+        let b = name.as_bytes();
+        let absolute = b.first().is_some_and(|&c| c == b'/' || c == b'\\') || b.get(1) == Some(&b':');
+        if absolute {
+            self.path_buf.clear();
+            self.path_buf.push_str(name);
+            normalize_path(&mut self.path_buf);
+            let res = if let Some(key) = self.probe_exists() {
+                self.deps.push(key);
+                Some(Resolved { key, dir_idx: NONE })
+            } else {
+                self.deps.push(vfs::name_key(&self.path_buf));
+                None
+            };
+            self.record_resolution(name, next, res);
+            return res;
+        }
+
+        let (first_comp, first_comp_hash, has_subdir) = if !has_dot_component(name) {
+            match name.split_once(['/', '\\']) {
+                Some((first, _)) => (first, vfs::entry_name_hash(first), true),
+                None => (name, vfs::entry_name_hash(name), false),
+            }
+        } else {
+            ("", 0, false)
+        };
+
+        let mut quote_missed = false;
+        let mut quote_miss_dep = 0u64;
+        if quote && !next {
+            let f = &mut self.files[d];
+            let dir_end = f.path.rfind('/').map_or(0, |s| if s == 0 { 1 } else { s });
+            let dir = &f.path[..dir_end];
+            let might_exist = if first_comp_hash != 0 {
+                let filter = f.dir_filter.get_or_insert_with(|| self.fs.dir_filter(dir));
+                match filter {
+                    Some(df) => df.might_contain(dir, first_comp_hash),
+                    None => true,
+                }
+            } else {
+                true
+            };
+            if might_exist {
+                self.path_buf.clear();
+                if dir_end > 0 {
+                    self.path_buf.push_str(dir);
+                    if !dir.ends_with('/') {
+                        self.path_buf.push('/');
+                    }
+                }
+                self.path_buf.push_str(name);
+                normalize_path(&mut self.path_buf);
+                if let Some(key) = self.probe_exists() {
+                    self.deps.push(key);
+                    let res = Some(Resolved { key, dir_idx: NONE });
+                    self.record_resolution(name, next, res);
+                    return res;
+                }
+                quote_miss_dep = vfs::name_key(&self.path_buf);
+            }
+            quote_missed = true;
+        }
+
         let start = if next {
             match self.files[d].dir_idx {
                 NONE => 0,
@@ -1719,16 +2120,26 @@ impl<'fs, P: FileProvider> Preprocessor<'fs, P> {
         } else {
             0
         };
-        let includer = self.files[d].path.as_str();
-        let includer_dir = if quote && !next { includer.rfind('/').map_or("", |s| if s == 0 { "/" } else { &includer[..s] }) } else { "" };
+
         let mut h = FieldHasher::new();
-        h.u64(self.base_key.unwrap_or(0)).str(includer_dir).str(name).u64(quote as u64 | (start as u64) << 1);
+        h.u64(self.dirs_key).str(name).u64(start as u64);
         let ck = h.finish();
 
-        if let Some(&(found, po, pl)) = self.resolve_cache.get(&ck) {
-            self.deps.extend_from_slice(&self.probes[po as usize..(po + pl) as usize]);
+        if let Some(&(found, miss_dep)) = self.resolve_cache.get(&ck) {
+            if miss_dep != 0 {
+                self.deps.push(miss_dep);
+                if has_subdir {
+                    self.deps.push(vfs::subdir_name_key(first_comp));
+                }
+            } else if quote_missed {
+                self.deps.push(if quote_miss_dep != 0 { quote_miss_dep } else { vfs::name_key(include_base_name(name)) });
+                if has_subdir {
+                    self.deps.push(vfs::subdir_name_key(first_comp));
+                }
+            }
             let res = match found {
                 Some((o, l, dir, key)) => {
+                    self.deps.push(key);
                     self.path_buf.clear();
                     self.path_buf.push_str(&self.resolved_paths[o as usize..(o + l) as usize]);
                     Some(Resolved { key, dir_idx: dir })
@@ -1739,58 +2150,89 @@ impl<'fs, P: FileProvider> Preprocessor<'fs, P> {
             return res;
         }
 
-        let probe_start = self.probes.len();
-        let mut found: Option<u32> = None;
-        let b = name.as_bytes();
-        let absolute = b.first().is_some_and(|&c| c == b'/' || c == b'\\') || b.get(1) == Some(&b':');
-        if absolute {
-            self.path_buf.clear();
-            self.path_buf.push_str(name);
-            normalize_path(&mut self.path_buf);
-            if self.probe() {
-                found = Some(NONE);
-            }
-        } else {
-            if quote && !next {
-                self.path_buf.clear();
-                if !includer_dir.is_empty() {
-                    self.path_buf.push_str(includer_dir);
-                    if !includer_dir.ends_with('/') {
-                        self.path_buf.push('/');
+        let mut found: Option<(u32, u64)> = None;
+        let mut dirs_had_miss = false;
+        let mut dirs_miss_dep = 0u64;
+        if start < self.dirs.len() {
+            self.ensure_dir_index();
+            let has_filter = self.flag_dirs.as_ref().is_some_and(|fd| fd.has_filter);
+            if !next && has_filter && first_comp_hash != 0 {
+                let mut cands = std::mem::take(&mut self.cand_scratch);
+                cands.clear();
+                self.dir_state.collect_candidates(first_comp_hash, &self.dir_pos, start as u32, &mut cands);
+                if let Some(fd) = &self.flag_dirs {
+                    for &pos in &fd.unfiltered {
+                        if pos >= start as u32 {
+                            cands.push(pos);
+                        }
                     }
                 }
-                self.path_buf.push_str(name);
-                normalize_path(&mut self.path_buf);
-                if self.probe() {
-                    found = Some(NONE);
+                if cands.len() > 1 {
+                    cands.sort_unstable();
+                    cands.dedup();
                 }
-            }
-            if found.is_none() {
+                if cands.is_empty() {
+                    dirs_had_miss = true;
+                } else {
+                    for &pos in &cands {
+                        if pos as usize > start {
+                            dirs_had_miss = true;
+                        }
+                        self.path_buf.clear();
+                        self.path_buf.push_str(&self.dirs[pos as usize].path);
+                        self.path_buf.push('/');
+                        self.path_buf.push_str(name);
+                        normalize_path(&mut self.path_buf);
+                        if let Some(key) = self.probe_exists() {
+                            found = Some((pos, key));
+                            break;
+                        }
+                        dirs_had_miss = true;
+                    }
+                }
+                self.cand_scratch = cands;
+            } else {
                 for i in start..self.dirs.len() {
                     self.path_buf.clear();
                     self.path_buf.push_str(&self.dirs[i].path);
                     self.path_buf.push('/');
                     self.path_buf.push_str(name);
                     normalize_path(&mut self.path_buf);
-                    if self.probe() {
-                        found = Some(i as u32);
+                    if let Some(key) = self.probe_exists() {
+                        found = Some((i as u32, key));
                         break;
+                    }
+                    dirs_had_miss = true;
+                    if dirs_miss_dep == 0 {
+                        dirs_miss_dep = vfs::name_key(&self.path_buf);
                     }
                 }
             }
         }
-        let (po, pl) = (probe_start as u32, (self.probes.len() - probe_start) as u32);
-        self.deps.extend_from_slice(&self.probes[probe_start..]);
+        if dirs_had_miss && dirs_miss_dep == 0 {
+            dirs_miss_dep = vfs::name_key(include_base_name(name));
+        }
+        if dirs_miss_dep != 0 {
+            self.deps.push(dirs_miss_dep);
+            if has_subdir {
+                self.deps.push(vfs::subdir_name_key(first_comp));
+            }
+        } else if quote_missed {
+            self.deps.push(if quote_miss_dep != 0 { quote_miss_dep } else { vfs::name_key(include_base_name(name)) });
+            if has_subdir {
+                self.deps.push(vfs::subdir_name_key(first_comp));
+            }
+        }
         let res = match found {
-            Some(dir_idx) => {
-                let key = path_key(&self.path_buf);
+            Some((dir_idx, key)) => {
+                self.deps.push(key);
                 let o = self.resolved_paths.len() as u32;
                 self.resolved_paths.push_str(&self.path_buf);
-                self.resolve_cache.insert(ck, (Some((o, self.path_buf.len() as u32, dir_idx, key)), po, pl));
+                self.resolve_cache.insert(ck, (Some((o, self.path_buf.len() as u32, dir_idx, key)), dirs_miss_dep));
                 Some(Resolved { key, dir_idx })
             }
             None => {
-                self.resolve_cache.insert(ck, (None, po, pl));
+                self.resolve_cache.insert(ck, (None, dirs_miss_dep));
                 None
             }
         };
@@ -1962,5 +2404,158 @@ mod prologue_tests {
 
         let out2 = run_tu(&fs, &shared, &["/modA", "/inc"], &["pch.h", "/modA/defs.h"], "/modA/a.cpp", tu);
         assert!(out2.contains("77 + 10"), "updated output after base header edit: {out2}");
+    }
+
+    #[test]
+    fn dir_index_many_dirs_semantics_cache_and_invalidation() {
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("pp_resolve_index_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let _cleanup = Cleanup(root.clone());
+
+        let norm = |p: &std::path::Path| {
+            let mut s = p.to_string_lossy().into_owned();
+            normalize_path(&mut s);
+            s
+        };
+
+        let mut include_dirs = Vec::with_capacity(600);
+        for i in 0..600 {
+            let d = root.join(format!("inc_{i:03}"));
+            std::fs::create_dir_all(&d).unwrap();
+            include_dirs.push(IncludeDir { path: norm(&d), kind: IncludeKind::Normal });
+        }
+
+        let tu_dir = root.join("src");
+        std::fs::create_dir_all(&tu_dir).unwrap();
+        std::fs::write(tu_dir.join("local.h"), "#define LOCAL_VAL 1\n").unwrap();
+        std::fs::write(root.join("inc_005").join("local.h"), "#define LOCAL_VAL 999\n").unwrap();
+
+        std::fs::create_dir_all(root.join("inc_550").join("sub")).unwrap();
+        std::fs::write(root.join("inc_550").join("sub").join("nested.h"), "#define NESTED_VAL 2\n").unwrap();
+        std::fs::write(root.join("inc_550").join("sibling.h"), "#define SIBLING_VAL 3\n").unwrap();
+
+        std::fs::write(
+            root.join("inc_100").join("shadow.h"),
+            "#define SHADOW_FIRST 10\n#include_next <shadow.h>\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("inc_400").join("shadow.h"), "#define SHADOW_NEXT 40\n").unwrap();
+
+        let mut tu = String::from(
+            "#include \"local.h\"\n\
+             #include <sub/nested.h>\n\
+             #include \"sub/../sibling.h\"\n\
+             #include <shadow.h>\n",
+        );
+        for i in 0..1000 {
+            tu.push_str(&format!("#include <missing_{i}.h>\n"));
+        }
+        tu.push_str("int r = LOCAL_VAL + NESTED_VAL + SIBLING_VAL + SHADOW_FIRST + SHADOW_NEXT;\n");
+
+        let flags = FlagSet { include_dirs, ..FlagSet::default() };
+        let shared = Arc::new(SharedHeaders::default());
+        let mut pp = Preprocessor::new(&DiskFs, PpConfig::default());
+        pp.set_shared(shared);
+        pp.set_flags(&flags);
+
+        let tu_path = norm(&tu_dir.join("main.cpp"));
+        let mut out = PpOutput::default();
+        pp.run(&tu_path, &tu, &mut out);
+
+        assert_eq!(pp_text(&out, &tu), "int r = 1 + 2 + 3 + 10 + 40 ;");
+        assert_eq!(out.stats.unresolved, 1000);
+        // 1000 misses across 600 dirs must not thrash/clear the resolve cache or blow up deps.
+        assert!(
+            pp.resolve_cache.len() >= 1000,
+            "resolve_cache should retain all entries without thrashing: {}",
+            pp.resolve_cache.len()
+        );
+        assert!(
+            out.deps.len() < 1100,
+            "deps should be compact (~1 per miss + hits), got {}",
+            out.deps.len()
+        );
+
+        // Creating a shadowing file in an earlier include dir and invalidating it must take effect.
+        let new_shadow = root.join("inc_010").join("shadow.h");
+        std::fs::write(&new_shadow, "#include_next <shadow.h>\n#define SHADOW_FIRST 77\n").unwrap();
+        vfs::invalidate_dir_of(&norm(&new_shadow));
+
+        let mut out2 = PpOutput::default();
+        pp.run(&tu_path, &tu, &mut out2);
+        assert_eq!(pp_text(&out2, &tu), "int r = 1 + 2 + 3 + 77 + 40 ;");
+    }
+
+    #[test]
+    fn dir_index_invalidate_new_subdir_in_cached_parent() {
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let norm = |p: &std::path::Path| p.to_string_lossy().replace('\\', "/");
+
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("pp_new_subdir_inval_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let _cleanup = Cleanup(root.clone());
+
+        let tu_dir = root.join("tu");
+        let inc_dir = root.join("inc_010");
+        std::fs::create_dir_all(&tu_dir).unwrap();
+        std::fs::create_dir_all(&inc_dir).unwrap();
+
+        let tu = "\
+            #include \"new_sub/foo.h\"\n\
+            #include <new_sub/bar.h>\n\
+            #include <deep_sub/nested/baz.h>\n\
+            int r = FOO_VAL + BAR_VAL + BAZ_VAL;\n";
+
+        let flags = FlagSet {
+            include_dirs: vec![IncludeDir { path: norm(&inc_dir), kind: IncludeKind::Normal }],
+            ..FlagSet::default()
+        };
+        let shared = Arc::new(SharedHeaders::default());
+        let mut pp = Preprocessor::new(&DiskFs, PpConfig::default());
+        pp.set_shared(shared);
+        pp.set_flags(&flags);
+
+        let tu_path = norm(&tu_dir.join("main.cpp"));
+        let mut out1 = PpOutput::default();
+        pp.run(&tu_path, tu, &mut out1);
+        assert_eq!(out1.stats.unresolved, 3);
+        assert_eq!(pp_text(&out1, tu), "int r = FOO_VAL + BAR_VAL + BAZ_VAL ;");
+
+        // Create headers inside brand-new subdirectories of already-cached dirs.
+        let foo = tu_dir.join("new_sub").join("foo.h");
+        let bar = inc_dir.join("new_sub").join("bar.h");
+        let baz = inc_dir.join("deep_sub").join("nested").join("baz.h");
+        std::fs::create_dir_all(foo.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(bar.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(baz.parent().unwrap()).unwrap();
+        std::fs::write(&foo, "#define FOO_VAL 10\n").unwrap();
+        std::fs::write(&bar, "#define BAR_VAL 20\n").unwrap();
+        std::fs::write(&baz, "#define BAZ_VAL 30\n").unwrap();
+
+        vfs::invalidate_dir_of(&norm(&foo));
+        vfs::invalidate_dir_of(&norm(&bar));
+        vfs::invalidate_dir_of(&norm(&baz));
+
+        let mut out2 = PpOutput::default();
+        pp.run(&tu_path, tu, &mut out2);
+        assert_eq!(out2.stats.unresolved, 0);
+        assert_eq!(pp_text(&out2, tu), "int r = 10 + 20 + 30 ;");
     }
 }

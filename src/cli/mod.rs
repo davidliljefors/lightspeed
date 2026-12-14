@@ -2,9 +2,11 @@
 //! itself is `lsp`; everything else here exists for measuring and debugging.
 
 mod analyze;
+mod check;
 mod corpus;
 mod index;
 
+use lightspeed::diagnostics::DiagnosticsMode;
 use lightspeed::workspace::compile_commands::CompileDb;
 
 /// Rayon pool with big stacks (deeply nested C++ recurses in the parser).
@@ -44,6 +46,7 @@ pub fn run(mut args: Vec<String>) -> i32 {
         Some((cmd, rest)) if cmd == "index" => index::index_cmd(threads, rest),
         Some((cmd, rest)) if cmd == "def" => index::def_cmd(threads, rest),
         Some((cmd, rest)) if cmd == "refs" => index::refs_cmd(threads, rest),
+        Some((cmd, rest)) if cmd == "check" => check::check_cmd(threads, rest),
         Some((cmd, rest)) if cmd == "lsp" => {
             let path_arg = |flag: &str| rest.iter().position(|a| a == flag).and_then(|i| rest.get(i + 1)).map(std::path::PathBuf::from);
             let (cdb, ninja) = (path_arg("--cdb"), path_arg("--ninja"));
@@ -51,13 +54,43 @@ pub fn run(mut args: Vec<String>) -> i32 {
                 eprintln!("lightspeed: pass either --cdb or --ninja, not both");
                 return 2;
             }
+            let mut diagnostics: Option<DiagnosticsMode> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                let a = &rest[i];
+                if let Some(v) = a.strip_prefix("--diagnostics=") {
+                    match DiagnosticsMode::parse(v) {
+                        Some(m) => diagnostics = Some(m),
+                        None => {
+                            eprintln!("lightspeed: invalid --diagnostics mode '{v}' (expected off|syntax|semantic|all)");
+                            return 2;
+                        }
+                    }
+                } else if a == "--diagnostics" {
+                    if let Some(next) = rest.get(i + 1).filter(|s| !s.starts_with('-')) {
+                        match DiagnosticsMode::parse(next) {
+                            Some(m) => {
+                                diagnostics = Some(m);
+                                i += 1;
+                            }
+                            None => {
+                                eprintln!("lightspeed: invalid --diagnostics mode '{next}' (expected off|syntax|semantic|all)");
+                                return 2;
+                            }
+                        }
+                    } else {
+                        diagnostics = Some(DiagnosticsMode::All);
+                    }
+                }
+                i += 1;
+            }
             if rayon::ThreadPoolBuilder::new().num_threads(threads).stack_size(16 << 20).build_global().is_err() {
                 eprintln!("lightspeed: thread pool already initialised");
             }
-            lightspeed::lsp::serve_stdio(cdb, ninja)
+            lightspeed::lsp::serve_stdio(cdb, ninja, diagnostics)
         }
         _ => {
-            eprintln!("usage: lightspeed lex [-j threads] <file|dir>... | gen <dir> <files> <bytes> | cdb <compile_commands.json> | pp|parse|index [-j threads] <compile_commands.json> | lsp [--cdb compile_commands.json | --ninja file.ninja]");
+            eprintln!("usage: lightspeed lex [-j threads] <file|dir>... | gen <dir> <files> <bytes> | cdb <compile_commands.json> | pp|parse|index|check [-j threads] <compile_commands.json> | lsp [--cdb compile_commands.json | --ninja file.ninja] [--diagnostics[=off|syntax|semantic|all]]");
             2
         }
     }

@@ -87,9 +87,22 @@ pub struct FlagSet {
     pub std: Option<String>,
     /// `args[0]`, used to discover the compiler's built-in include paths.
     pub compiler: Option<String>,
+    /// True when system include discovery found built-in system include directories
+    /// for this flag set.
+    pub has_discovered_sysinc: bool,
+    /// True when the command line uses `--sysroot`, `-isysroot`, `-iframework`, or `-F`
+    /// (which built-in system include discovery does not model).
+    pub has_sysroot_or_framework: bool,
 }
 
 impl FlagSet {
+    /// True when angled `<...>` system include resolution is reliable enough to
+    /// report missing angled headers without false positives.
+    #[inline]
+    pub fn has_reliable_system_includes(&self) -> bool {
+        self.has_discovered_sysinc && !self.has_sysroot_or_framework
+    }
+
     /// Stable XXH3 over all fields; order-sensitive (flag order is semantic).
     pub fn hash(&self) -> u64 {
         let mut h = FieldHasher::new();
@@ -117,6 +130,7 @@ impl FlagSet {
             Some(s) => h.u64(1).str(s),
             None => h.u64(0),
         };
+        h.u64(self.has_sysroot_or_framework as u64);
         h.finish()
     }
 }
@@ -280,6 +294,17 @@ fn parse_arg_slice(
                 }
             } else if msvc && let Some((v, n)) = flag_value(body, "FI", next) {
                 out.force_includes.push(force_include(directory, v));
+                consumed = n;
+            } else if a == "--sysroot" {
+                out.has_sysroot_or_framework = true;
+                consumed = if next.is_some() { 2 } else { 1 };
+            } else if a.starts_with("--sysroot=") {
+                out.has_sysroot_or_framework = true;
+            } else if !slash && let Some((_, n)) = flag_value(body, "isysroot", next).or_else(|| flag_value(body, "iframework", next)) {
+                out.has_sysroot_or_framework = true;
+                consumed = n;
+            } else if !slash && !msvc && let Some((_, n)) = flag_value(body, "F", next) {
+                out.has_sysroot_or_framework = true;
                 consumed = n;
             } else if let Some(v) = a.strip_prefix("-std=").or_else(|| a.strip_prefix("/std:")) {
                 out.std = Some(v.to_owned());
@@ -748,6 +773,9 @@ impl CompileDb {
         for f in self.flag_sets.iter_mut() {
             let Some(c) = &f.compiler else { continue };
             let Ok(i) = keys.binary_search(&(c.clone(), f.std.clone())) else { continue };
+            if !found[i].is_empty() {
+                f.has_discovered_sysinc = true;
+            }
             for d in &found[i] {
                 if !f.include_dirs.iter().any(|x| &x.path == d) {
                     f.include_dirs.push(IncludeDir { path: d.clone(), kind: IncludeKind::System });

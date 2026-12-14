@@ -47,12 +47,15 @@ pub struct ParseOutput {
     pub opaque: Vec<OpaqueTokenBlock>,
     /// Times the parser had to skip input it could not make sense of.
     pub recoveries: u32,
+    /// Token indices of closing `}` of `class`/`struct`/`union`/`enum` definitions.
+    pub type_def_closes: Vec<u32>,
 }
 
 impl ParseOutput {
     pub fn clear(&mut self) {
         self.opaque.clear();
         self.recoveries = 0;
+        self.type_def_closes.clear();
     }
 }
 
@@ -121,6 +124,10 @@ struct Parser<'a> {
 
 fn is_all_caps(s: &str) -> bool {
     s.len() >= 2 && s.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_') && s.bytes().any(|b| b.is_ascii_uppercase())
+}
+
+fn is_record_attr(s: &str) -> bool {
+    matches!(s, "__declspec" | "__attribute__" | "alignas" | "_Alignas" | "__pragma")
 }
 
 impl<'a> Parser<'a> {
@@ -259,6 +266,11 @@ impl<'a> Parser<'a> {
             .with_flags(flags)
             .with_extent(a, b);
         let id = self.db.add_symbol(sym);
+        let macro_name = self.t[name_tok].from_macro()
+            || (kind == SymbolKind::Destructor && self.t.get(name_tok + 1).is_some_and(|t| t.from_macro()));
+        if macro_name {
+            self.db.mark_macro_name(id);
+        }
         for idx in self.pending.drain(..) {
             self.res.opaque[idx as usize].owner = Some(id);
         }
@@ -295,19 +307,24 @@ impl<'a> Parser<'a> {
     }
 
     /// Runs `scope_body` for a `{`-delimited body at `self.i` (the `{`).
-    fn braced_scope(&mut self, depth: u32, scope: Scope) {
+    fn braced_scope(&mut self, depth: u32, scope: Scope) -> Option<usize> {
         if depth >= MAX_DEPTH {
             let end = self.skip_balanced(self.i);
             self.opaque(OpaqueKind::Skipped, self.i, end, None);
+            let close = (end > self.i && self.k(end - 1) == Some(K::RBrace)).then_some(end - 1);
             self.i = end;
-            return;
+            return close;
         }
         self.i += 1;
         self.scopes.push(scope);
         self.scope_body(depth + 1, false);
         self.scopes.pop();
         if self.k(self.i) == Some(K::RBrace) {
+            let close = self.i;
             self.i += 1;
+            Some(close)
+        } else {
+            None
         }
     }
 
@@ -371,6 +388,37 @@ impl<'a> Parser<'a> {
             Some(K::Ident) if self.txt(i) == "static_assert" => {
                 let end = if self.k(i + 1) == Some(K::LParen) { self.skip_balanced(i + 1) } else { i + 1 };
                 self.i = if self.k(end) == Some(K::Semi) { end + 1 } else { end };
+            }
+            Some(K::LBracket | K::Ident) if !(self.k(i) == Some(K::Ident) && self.k(i + 1) == Some(K::LParen) && is_all_caps(self.txt(i))) => {
+                let mut j = i;
+                loop {
+                    match self.k(j) {
+                        Some(K::LBracket) => j = self.skip_balanced(j),
+                        Some(K::Ident) if self.k(j + 1) == Some(K::LParen) => j = self.skip_balanced(j + 1),
+                        Some(K::Ident) => j += 1,
+                        _ => break,
+                    }
+                }
+                if j > i {
+                    match self.kw(j) {
+                        Kw::Class | Kw::Struct | Kw::Union => {
+                            self.i = j;
+                            if self.record(depth, false) {
+                                return;
+                            }
+                            self.i = i;
+                        }
+                        Kw::Enum => {
+                            self.i = j;
+                            if self.enum_decl(false) {
+                                return;
+                            }
+                            self.i = i;
+                        }
+                        _ => {}
+                    }
+                }
+                self.generic(depth);
             }
             Some(K::Hash | K::HashHash) => self.i += 1,
             _ => self.generic(depth),
@@ -487,28 +535,35 @@ impl<'a> Parser<'a> {
         }
         self.i = start;
         let mut name = None;
+        let mut found_paren_decl = false;
         let mut j = start + 1;
         while j < self.t.len() {
             match self.t[j].kind {
                 K::Semi | K::RBrace => break,
                 K::LParen => {
-                    if matches!(self.k(j + 1), Some(K::Star | K::Amp)) {
-                        let close = self.skip_balanced(j);
-                        if let Some(n) = (j + 1..close).rev().find(|&x| self.t[x].kind == K::Ident) {
+                    let close = self.skip_balanced(j);
+                    if matches!(self.k(close), Some(K::LParen | K::LBracket))
+                        && let Some(star) = (j + 1..close).rposition(|x| matches!(self.t[x].kind, K::Star | K::Amp))
+                    {
+                        let star_i = j + 1 + star;
+                        if let Some(n) = (star_i + 1..close).find(|&x| self.t[x].kind == K::Ident) {
                             name = Some(n);
+                            found_paren_decl = true;
                         }
                         j = close;
                         if self.k(j) == Some(K::LParen) {
                             j = self.skip_balanced(j);
                         }
                     } else {
-                        j = self.skip_balanced(j);
+                        j = close;
                     }
                 }
                 K::LBrace | K::LBracket => j = self.skip_balanced(j),
                 K::Lt => j = self.skip_angles(j).max(j + 1),
                 K::Ident => {
-                    name = Some(j);
+                    if !found_paren_decl {
+                        name = Some(j);
+                    }
                     j += 1;
                 }
                 _ => j += 1,
@@ -537,11 +592,24 @@ impl<'a> Parser<'a> {
         let mut j = kw_i + 1;
         let mut cand: Option<usize> = None;
         let mut spec = SymbolFlags::EMPTY;
+        let mut ambiguous_pair = false;
+        let mut saw_final = false;
         loop {
             match self.k(j) {
                 Some(K::LBracket) => j = self.skip_balanced(j),
-                Some(K::Ident) if self.k(j + 1) == Some(K::LParen) => j = self.skip_balanced(j + 1),
+                Some(K::Ident) if self.k(j + 1) == Some(K::LParen) => {
+                    if cand.is_some() && !is_record_attr(self.txt(j)) && !is_all_caps(self.txt(j)) {
+                        return false;
+                    }
+                    j = self.skip_balanced(j + 1);
+                }
                 Some(K::Ident) => {
+                    if let Some(prev) = cand
+                        && self.k(j - 1) != Some(K::ColonColon)
+                        && !is_all_caps(self.txt(prev))
+                    {
+                        ambiguous_pair = true;
+                    }
                     cand = Some(j);
                     j += 1;
                 }
@@ -550,13 +618,19 @@ impl<'a> Parser<'a> {
                     spec = SymbolFlags::SPECIALIZATION;
                     j = self.skip_angles(j).max(j + 1)
                 }
-                Some(K::Keyword) if self.kw(j) == Kw::Final && cand.is_some() => j += 1,
+                Some(K::Keyword) if self.kw(j) == Kw::Final && cand.is_some() => {
+                    saw_final = true;
+                    j += 1;
+                }
                 _ => break,
             }
         }
         let default_access = if kind == SymbolKind::Class { Access::Private } else { Access::Public };
         match self.k(j) {
             Some(K::Semi) => {
+                if ambiguous_pair && !saw_final {
+                    return false;
+                }
                 let Some(c) = cand else { return false };
                 let name = self.db.intern(self.txt(c));
                 self.add(kind, name, c, kw_i, j + 1, spec);
@@ -589,26 +663,87 @@ impl<'a> Parser<'a> {
                     }
                 }
                 if self.k(j) != Some(K::LBrace) {
+                    if let Some((id, _)) = sym {
+                        self.db.mark_incomplete_record(id);
+                    }
                     self.i = self.recover(j);
                     return true;
                 }
+                let body_open = j;
+                let opaque_before = self.res.opaque.len();
+                let recoveries_before = self.res.recoveries;
                 self.i = j;
                 let scope = match sym {
                     Some((id, name)) => Scope { sym: Some(id), record: true, access: default_access, name: Some(name) },
                     None => Scope { sym: self.cur_sym(), record: true, access: Access::Public, name: None },
                 };
-                self.braced_scope(depth, scope);
-                let close = self.i.saturating_sub(1);
-                if let Some((id, _)) = sym
-                    && self.k(close) == Some(K::RBrace)
-                {
-                    self.set_extent_end(id, close);
+                if let Some(close) = self.braced_scope(depth, scope) {
+                    if let Some((id, _)) = sym {
+                        self.set_extent_end(id, close);
+                        if self.record_is_incomplete(id, body_open, close, opaque_before, recoveries_before) {
+                            self.db.mark_incomplete_record(id);
+                        }
+                    }
+                    self.res.type_def_closes.push(close as u32);
+                } else if let Some((id, _)) = sym {
+                    self.db.mark_incomplete_record(id);
                 }
                 self.declarators_after_body(typedef, kw_i, anon);
                 true
             }
             _ => false,
         }
+    }
+
+    fn record_is_incomplete(&self, id: SymbolId, body_open: usize, body_close: usize, opaque_before: usize, recoveries_before: u32) -> bool {
+        let s = self.db.symbol(id);
+        if s.flags.intersects(SymbolFlags::TEMPLATE | SymbolFlags::SPECIALIZATION) {
+            return true;
+        }
+        if self.res.recoveries > recoveries_before {
+            return true;
+        }
+        if self.res.opaque[opaque_before..].iter().any(|b| matches!(b.kind, OpaqueKind::Skipped | OpaqueKind::Macro)) {
+            return true;
+        }
+        let ext_start = s.extent_start;
+        let ext_end = s.extent_end;
+        let cond_idx = self.out.cond_locs.partition_point(|&loc| loc < ext_start);
+        if self.out.cond_locs.get(cond_idx).is_some_and(|&loc| loc < ext_end) {
+            return true;
+        }
+        let inc_idx = self.out.include_locs.partition_point(|&loc| loc < ext_start);
+        if self.out.include_locs.get(inc_idx).is_some_and(|&loc| loc < ext_end) {
+            return true;
+        }
+        // Check for `__declspec(property...)` or `decltype(...)` inside the record body.
+        let end = body_close.min(self.t.len());
+        let mut k = body_open;
+        while k < end {
+            if self.t[k].kind == K::Ident {
+                let txt = self.txt(k);
+                if txt == "decltype" && k + 1 < end && self.t[k + 1].kind == K::LParen {
+                    return true;
+                }
+                if txt == "__declspec"
+                    && k + 2 < end
+                    && self.t[k + 1].kind == K::LParen
+                    && self.t[k + 2].kind == K::Ident
+                    && self.txt(k + 2) == "property"
+                {
+                    return true;
+                }
+                if txt.ends_with("GENERATED_BODY")
+                    || txt.ends_with("GENERATED_USTRUCT_BODY")
+                    || txt.ends_with("GENERATED_UCLASS_BODY")
+                    || txt.ends_with("GENERATED_IINTERFACE_BODY")
+                {
+                    return true;
+                }
+            }
+            k += 1;
+        }
+        false
     }
 
     /// The declarator name after the `}` that closes the body opening at `open`, if the
@@ -728,11 +863,23 @@ impl<'a> Parser<'a> {
             j += 1;
         }
         let mut cand = None;
+        let mut ambiguous_pair = false;
         loop {
             match self.k(j) {
                 Some(K::LBracket) => j = self.skip_balanced(j),
-                Some(K::Ident) if self.k(j + 1) == Some(K::LParen) => j = self.skip_balanced(j + 1),
+                Some(K::Ident) if self.k(j + 1) == Some(K::LParen) => {
+                    if cand.is_some() && !is_record_attr(self.txt(j)) && !is_all_caps(self.txt(j)) {
+                        return false;
+                    }
+                    j = self.skip_balanced(j + 1);
+                }
                 Some(K::Ident) => {
+                    if let Some(prev) = cand
+                        && self.k(j - 1) != Some(K::ColonColon)
+                        && !is_all_caps(self.txt(prev))
+                    {
+                        ambiguous_pair = true;
+                    }
                     cand = Some(j);
                     j += 1;
                 }
@@ -741,14 +888,18 @@ impl<'a> Parser<'a> {
             }
         }
         // Underlying type: `: uint8_t`
+        let has_colon = self.k(j) == Some(K::Colon);
         let mut k = j;
-        if self.k(k) == Some(K::Colon) {
+        if has_colon {
             while !matches!(self.k(k), None | Some(K::LBrace | K::Semi | K::RBrace)) {
                 k += 1;
             }
         }
         match self.k(k) {
             Some(K::Semi) => {
+                if ambiguous_pair && !has_colon {
+                    return false;
+                }
                 let Some(c) = cand else { return false };
                 let name = self.db.intern(self.txt(c));
                 self.add(SymbolKind::Enum, name, c, start, k + 1, SymbolFlags::EMPTY);
@@ -762,10 +913,11 @@ impl<'a> Parser<'a> {
                     self.add(SymbolKind::Enum, name, c, start, k, flags)
                 });
                 let close = self.enum_body(k, sym);
-                if let Some(id) = sym
-                    && self.k(close) == Some(K::RBrace)
-                {
-                    self.set_extent_end(id, close);
+                if self.k(close) == Some(K::RBrace) {
+                    if let Some(id) = sym {
+                        self.set_extent_end(id, close);
+                    }
+                    self.res.type_def_closes.push(close as u32);
                 }
                 self.i = if self.k(close) == Some(K::RBrace) { close + 1 } else { close };
                 self.declarators_after_body(typedef, start, None);
@@ -792,6 +944,9 @@ impl<'a> Parser<'a> {
                         .with_flags(if self.anon > 0 { SymbolFlags::INTERNAL } else { SymbolFlags::EMPTY })
                         .with_extent(a, b);
                     let id = self.db.add_symbol(sym);
+                    if self.t[j].from_macro() {
+                        self.db.mark_macro_name(id);
+                    }
                     j += 1;
                     // `= expr`, `UMETA(...)`: skip to the separator.
                     let ann_start = j;
@@ -909,7 +1064,11 @@ impl<'a> Parser<'a> {
                     if matches!(prev_text, "decltype" | "__declspec" | "alignas" | "__attribute__" | "typeof" | "__typeof__" | "sizeof" | "alignof" | "_Alignas" | "__pragma") {
                         if name == prev {
                             name = None;
-                            n_idents = n_idents.saturating_sub(1);
+                            // `decltype(...)` / `typeof(...)` act as type specifiers, so keep `n_idents`
+                            // so a following declarator name (`decltype(&fn) member = nullptr;`) is emitted.
+                            if !matches!(prev_text, "decltype" | "typeof" | "__typeof__") {
+                                n_idents = n_idents.saturating_sub(1);
+                            }
                         }
                         j = close;
                         continue;
@@ -1240,5 +1399,162 @@ impl<'a> Parser<'a> {
             self.opaque(OpaqueKind::Body, a, b, Some(id));
         }
         self.i = end;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pp::vfs::MemFs;
+    use crate::pp::{PpConfig, Preprocessor};
+    use crate::workspace::compile_commands::FlagSet;
+
+    fn parse_src(src: &str) -> SymbolDb {
+        let fs = MemFs::new();
+        let mut pp = Preprocessor::new(&fs, PpConfig::default());
+        pp.set_flags(&FlagSet::default());
+        let mut out = PpOutput::default();
+        pp.run("/t/main.cpp", src, &mut out);
+        let mut db = SymbolDb::new();
+        let file = db.files.intern("/t/main.cpp");
+        let mut res = ParseOutput::default();
+        parse(&out, src, &mut db, file, &mut res);
+        db
+    }
+
+    fn dump(db: &SymbolDb) -> Vec<String> {
+        db.symbols()
+            .iter()
+            .enumerate()
+            .map(|(i, s)| format!("{:?} {}", s.kind, db.qualified_name(SymbolId::from_usize(i))))
+            .collect()
+    }
+
+    #[test]
+    fn leading_macro_prefixes_before_records_and_enums() {
+        let db = parse_src(
+            "PROLOG_MACRO class Foo : public Bar { int x; void f(); };\n\
+             MyLib_API struct S { int a; };\n\
+             PROLOG_MACRO union U { int i; float f; };\n\
+             PROLOG_MACRO enum Color { Red, Blue };\n\
+             MyLib_API enum class Kind : int { One, Two };",
+        );
+        assert_eq!(
+            dump(&db),
+            [
+                "Class Foo",
+                "Field Foo::x",
+                "Method Foo::f",
+                "Struct S",
+                "Field S::a",
+                "Union U",
+                "Field U::i",
+                "Field U::f",
+                "Enum Color",
+                "EnumConstant Color::Red",
+                "EnumConstant Color::Blue",
+                "Enum Kind",
+                "EnumConstant Kind::One",
+                "EnumConstant Kind::Two",
+            ]
+        );
+        assert_eq!(db.bases().len(), 1);
+        assert_eq!(db.name(db.bases()[0].derived), "Foo");
+        assert_eq!(db.names.get(db.bases()[0].base_name), "Bar");
+    }
+
+    #[test]
+    fn leading_attributes_and_alignment_before_records_and_enums() {
+        let db = parse_src(
+            "[[nodiscard]] class A { int v; };\n\
+             [[deprecated(\"old\")]] struct B { int v; };\n\
+             alignas(16) struct C { int v; };\n\
+             __declspec(align(16)) class D { int v; };\n\
+             __attribute__((aligned(16))) enum E { X };",
+        );
+        assert_eq!(
+            dump(&db),
+            [
+                "Class A",
+                "Field A::v",
+                "Struct B",
+                "Field B::v",
+                "Struct C",
+                "Field C::v",
+                "Class D",
+                "Field D::v",
+                "Enum E",
+                "EnumConstant E::X",
+            ]
+        );
+    }
+
+    #[test]
+    fn combined_leading_prefixes_and_inner_export_macro() {
+        let db = parse_src("MY_PROLOG [[nodiscard]] alignas(16) class MY_API Foo : public Bar { void m(); };");
+        assert_eq!(dump(&db), ["Class Foo", "Method Foo::m"]);
+        assert_eq!(db.bases().len(), 1);
+        assert_eq!(db.names.get(db.bases()[0].base_name), "Bar");
+    }
+
+    #[test]
+    fn macro_expanded_prolog_before_class() {
+        let db = parse_src(
+            "#define ANNOT(...) EXPAND_PROLOG\n\
+             ANNOT(A, B) class Foo : public Bar { void m(); };",
+        );
+        assert_eq!(dump(&db), ["Class Foo", "Method Foo::m", "Macro ANNOT"]);
+        assert_eq!(db.bases().len(), 1);
+        assert_eq!(db.names.get(db.bases()[0].base_name), "Bar");
+    }
+
+    #[test]
+    fn mixed_case_inner_export_macro_in_record_and_enum() {
+        let db = parse_src(
+            "class MyLib_API Foo : public Bar { void f(); };\n\
+             class _ExportTag Baz { int x; };\n\
+             enum class MyLib_API MyEnum : int { A };",
+        );
+        assert_eq!(
+            dump(&db),
+            [
+                "Class Foo",
+                "Method Foo::f",
+                "Class Baz",
+                "Field Baz::x",
+                "Enum MyEnum",
+                "EnumConstant MyEnum::A",
+            ]
+        );
+        assert_eq!(db.bases().len(), 1);
+        assert_eq!(db.name(db.bases()[0].derived), "Foo");
+        assert_eq!(db.names.get(db.bases()[0].base_name), "Bar");
+    }
+
+    #[test]
+    fn elaborated_type_decls_are_not_misparsed_as_records_or_enums() {
+        let db = parse_src(
+            "struct Foo make();\n\
+             struct Foo make_def() {}\n\
+             struct Foo var;\n\
+             MY_API struct Foo api_make();\n\
+             [[nodiscard]] class Bar get();\n\
+             MY_MACRO enum E e;\n\
+             enum E enum_fn();\n\
+             MY_MACRO static int x;",
+        );
+        assert_eq!(
+            dump(&db),
+            [
+                "Function make",
+                "Function make_def",
+                "Variable var",
+                "Function api_make",
+                "Function get",
+                "Variable e",
+                "Function enum_fn",
+                "Variable x",
+            ]
+        );
     }
 }

@@ -28,6 +28,8 @@ pub(super) const F_MACRO: u8 = 8;
 pub(super) const F_NOEXP: u8 = 16;
 /// Empty-argument placeholder used while pasting.
 pub(super) const F_PLACE: u8 = 32;
+/// Unterminated string or character literal (propagated from [`TokenFlags::UNTERMINATED`]).
+pub(super) const F_UNTERMINATED: u8 = 64;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ExpTok {
@@ -48,6 +50,9 @@ impl ExpTok {
         }
         if t.flags.contains(TokenFlags::BOL) {
             flags |= F_BOL;
+        }
+        if t.flags.contains(TokenFlags::UNTERMINATED) {
+            flags |= F_UNTERMINATED;
         }
         Self { off: t.start, len: t.len, loc: t.start, kind: t.kind, keyword: t.keyword, flags }
     }
@@ -89,6 +94,23 @@ enum Special {
     Defined,
     HasInclude,
     HasOther,
+}
+
+/// Clang/GCC/C++ preprocessor feature-query builtins that take a `( ... )` argument list
+/// in `#if` expressions and are not normal macros.
+pub(super) fn is_pp_feature_builtin(name: &str) -> bool {
+    name.starts_with("__has_")
+        || name == "__building_module"
+        || matches!(
+            name,
+            "__is_identifier"
+                | "__is_target_arch"
+                | "__is_target_vendor"
+                | "__is_target_os"
+                | "__is_target_environment"
+                | "__is_target_variant_os"
+                | "__is_target_variant_environment"
+        )
 }
 
 impl<P: FileProvider> Preprocessor<'_, P> {
@@ -167,7 +189,7 @@ impl<P: FileProvider> Preprocessor<'_, P> {
                     match name {
                         "defined" => Special::Defined,
                         "__has_include" | "__has_include_next" => Special::HasInclude,
-                        n if n.starts_with("__has_") => Special::HasOther,
+                        n if is_pp_feature_builtin(n) => Special::HasOther,
                         _ => Special::None,
                     }
                 } else {
@@ -177,8 +199,12 @@ impl<P: FileProvider> Preprocessor<'_, P> {
             };
             match special {
                 Special::Defined => return Some(self.do_defined(&t, inp, out, barrier)),
-                Special::HasInclude => return Some(self.do_has_include(&t, inp, out, barrier)),
+                Special::HasInclude => {
+                    self.saw_has_builtin = true;
+                    return Some(self.do_has_include(&t, inp, out, barrier));
+                }
                 Special::HasOther => {
+                    self.saw_has_builtin = true;
                     self.skip_call(inp, out, barrier);
                     return Some(ExpTok::digit(false, t.loc));
                 }

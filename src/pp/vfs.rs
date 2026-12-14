@@ -40,6 +40,19 @@ impl DirFilter {
         }
         dir_cache::might_contain(&self.0, dir, hash)
     }
+
+    /// Invokes `f` with the [`entry_name_hash`] of every direct child entry of
+    /// `dir`. Returns `false` if this directory has no entry-name index (e.g.
+    /// seeded from a file-key snapshot) and therefore cannot be pre-filtered.
+    pub fn for_each_entry_hash(&self, dir: &str, f: impl FnMut(u64)) -> bool {
+        dir_cache::for_each_entry_hash(&self.0, dir, f)
+    }
+}
+
+/// Monotonic generation bumped whenever cached directory listings are
+/// invalidated, cleared, or seeded.
+pub fn dir_cache_generation() -> u64 {
+    dir_cache::generation()
 }
 
 /// Hash of a single path component (file or directory name), matching the
@@ -108,10 +121,25 @@ pub fn name_key(path: &str) -> u64 {
     path_key(path.rsplit('/').next().unwrap_or(path)) ^ 0x6e61_6d65_6b65_7931
 }
 
-/// Lists `dir` from disk now: `(path_key, name_key)` of its files, sorted by `path_key`.
+/// What a missed multi-component `#include "dir/file.h"` skipped by a directory
+/// pre-filter records as its dependency on the first subdirectory component.
+pub fn subdir_name_key(path: &str) -> u64 {
+    path_key(path.rsplit('/').next().unwrap_or(path)) ^ 0x7375_6264_6972_6b31
+}
+
+const SUBDIR_KEY_SALT: u64 = 0x6469_7265_6e74_7279;
+
+/// Lists `dir` from disk now: `(entry_key, dep_name_key)` of its files and
+/// direct subdirectories, sorted by `entry_key`.
 pub fn list_dir_entries(dir: &str) -> Vec<(u64, u64)> {
     let mut v = Vec::new();
-    dir_cache::each_file(dir, |full| v.push((path_key(full), name_key(full))));
+    dir_cache::each_entry(dir, |full, is_dir| {
+        if is_dir {
+            v.push((path_key(full) ^ SUBDIR_KEY_SALT, subdir_name_key(full)));
+        } else {
+            v.push((path_key(full), name_key(full)));
+        }
+    });
     v.sort_unstable();
     v
 }
@@ -123,12 +151,13 @@ pub fn seed_dir(dir: &str, keys: &[u64]) {
 
 mod dir_cache {
     use std::path::Path;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, OnceLock, RwLock};
 
     use hashbrown::{HashMap, HashSet};
     use rustc_hash::FxBuildHasher;
 
-    use super::path_key;
+    use super::{SUBDIR_KEY_SALT, path_key};
     use crate::base::hash::hash_bytes;
 
     /// The files of one directory, as [`path_key`]s of their full paths, plus
@@ -151,6 +180,11 @@ mod dir_cache {
     type Shard = RwLock<HashMap<u64, Arc<OnceLock<Dir>>, FxBuildHasher>>;
 
     const SHARDS: usize = 64;
+    static GEN: AtomicU64 = AtomicU64::new(0);
+
+    pub fn generation() -> u64 {
+        GEN.load(Ordering::Acquire)
+    }
 
     fn shards() -> &'static [Shard; SHARDS] {
         static S: OnceLock<[Shard; SHARDS]> = OnceLock::new();
@@ -181,8 +215,8 @@ mod dir_cache {
         }
     }
 
-    /// Calls `f` with the full path of every file in `dir`.
-    pub fn each_file(dir: &str, mut f: impl FnMut(&str)) {
+    /// Calls `f` with the full path and `is_dir` for every file and direct subdirectory in `dir`.
+    pub fn each_entry(dir: &str, mut f: impl FnMut(&str, bool)) {
         let p = match dir {
             "" => "/".to_owned(),
             d if d.ends_with(':') => format!("{d}/"),
@@ -192,13 +226,22 @@ mod dir_cache {
         let mut full = String::with_capacity(dir.len() + 64);
         for e in rd.flatten() {
             let Ok(ft) = e.file_type() else { continue };
-            let is_file = ft.is_file() || (ft.is_symlink() && Path::new(&e.path()).is_file());
-            if is_file && let Some(n) = e.file_name().to_str() {
+            let (is_file, is_dir) = if ft.is_file() {
+                (true, false)
+            } else if ft.is_dir() {
+                (false, true)
+            } else if ft.is_symlink() {
+                let p = e.path();
+                (Path::new(&p).is_file(), Path::new(&p).is_dir())
+            } else {
+                (false, false)
+            };
+            if (is_file || is_dir) && let Some(n) = e.file_name().to_str() {
                 full.clear();
                 full.push_str(dir);
                 full.push('/');
                 full.push_str(n);
-                f(&full);
+                f(&full, is_dir);
             }
         }
     }
@@ -223,15 +266,26 @@ mod dir_cache {
         let mut full = String::with_capacity(dir.len() + 64);
         for e in rd.flatten() {
             let Some(n) = e.file_name().to_str().map(str::to_owned) else { continue };
-            entries.insert(ci_hash(&n));
+            let eh = ci_hash(&n);
+            entries.insert(if eh == 0 { 1 } else { eh });
             let Ok(ft) = e.file_type() else { continue };
-            let is_file = ft.is_file() || (ft.is_symlink() && Path::new(&e.path()).is_file());
-            if is_file {
+            let (is_file, is_dir) = if ft.is_file() {
+                (true, false)
+            } else if ft.is_dir() {
+                (false, true)
+            } else if ft.is_symlink() {
+                let p = e.path();
+                (Path::new(&p).is_file(), Path::new(&p).is_dir())
+            } else {
+                (false, false)
+            };
+            if is_file || is_dir {
                 full.clear();
                 full.push_str(dir);
                 full.push('/');
                 full.push_str(&n);
-                out.keys.insert(path_key(&full));
+                let k = path_key(&full);
+                out.keys.insert(if is_dir { k ^ SUBDIR_KEY_SALT } else { k });
             }
         }
         out
@@ -250,6 +304,15 @@ mod dir_cache {
         d.entries.as_ref().is_none_or(|e| e.contains(&hash))
     }
 
+    pub fn for_each_entry_hash(cell: &OnceLock<Dir>, dir: &str, mut f: impl FnMut(u64)) -> bool {
+        let d = cell.get_or_init(|| list(dir));
+        let Some(entries) = &d.entries else { return false };
+        for &h in entries {
+            f(h);
+        }
+        true
+    }
+
     pub fn is_file(path: &str, key: u64) -> bool {
         let (dir, name) = split(path);
         if name.is_empty() {
@@ -260,8 +323,32 @@ mod dir_cache {
     }
 
     pub fn invalidate(path: &str) {
-        let key = ci_hash(split(path).0);
+        let mut cur = split(path).0;
+        let key = ci_hash(cur);
         shards()[key as usize % SHARDS].write().unwrap().remove(&key);
+        while let Some(i) = cur.rfind('/') {
+            let (parent, child) = (&cur[..i], &cur[i + 1..]);
+            if child.is_empty() {
+                cur = parent;
+                continue;
+            }
+            let ch = ci_hash(child);
+            let child_hash = if ch == 0 { 1 } else { ch };
+            let pkey = ci_hash(parent);
+            let mut shard = shards()[pkey as usize % SHARDS].write().unwrap();
+            if let Some(cell) = shard.get(&pkey) {
+                if cell
+                    .get()
+                    .and_then(|d| d.entries.as_ref())
+                    .is_some_and(|e| e.contains(&child_hash))
+                {
+                    break;
+                }
+                shard.remove(&pkey);
+            }
+            cur = parent;
+        }
+        GEN.fetch_add(1, Ordering::Release);
     }
 
     pub fn seed(dir: &str, keys: &[u64]) {
@@ -273,12 +360,14 @@ mod dir_cache {
             entries: None,
         });
         shards()[key as usize % SHARDS].write().unwrap().insert(key, cell);
+        GEN.fetch_add(1, Ordering::Release);
     }
 
     pub fn clear() {
         for sh in shards() {
             sh.write().unwrap().clear();
         }
+        GEN.fetch_add(1, Ordering::Release);
     }
 
     pub fn snapshot() -> Vec<(String, Vec<u64>)> {

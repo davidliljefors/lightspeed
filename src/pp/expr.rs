@@ -165,6 +165,15 @@ impl Parser<'_> {
             K::Pipe => (Op::Or, 1),
             K::AmpAmp => (Op::LAnd, 1),
             K::PipePipe => (Op::LOr, 1),
+            K::Ident | K::Keyword => match self.x.get(t) {
+                "and" => (Op::LAnd, 1),
+                "or" => (Op::LOr, 1),
+                "bitand" => (Op::And, 1),
+                "bitor" => (Op::Or, 1),
+                "xor" => (Op::Xor, 1),
+                "not_eq" => (Op::Ne, 1),
+                _ => return None,
+            },
             _ => return None,
         })
     }
@@ -270,7 +279,18 @@ impl Parser<'_> {
                 None => self.fail(EvalError::Syntax),
             },
             K::Char => parse_char(self.x.get(&t)),
-            K::Ident | K::Keyword => V::int((self.x.get(&t) == "true") as i64),
+            K::Ident | K::Keyword => match self.x.get(&t) {
+                "not" => {
+                    let v = self.unary(skip);
+                    V::int(!v.truthy() as i64)
+                }
+                "compl" => {
+                    let v = self.unary(skip);
+                    V { v: !v.v, u: v.u }
+                }
+                "true" => V::int(1),
+                _ => V::ZERO,
+            },
             _ => self.fail(EvalError::Syntax),
         }
     }
@@ -380,5 +400,32 @@ fn parse_char(s: &str) -> V {
             }
             V::int(v as i32 as i64)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lexer::lex_into;
+
+    fn eval_str(src: &str) -> Result<bool, EvalError> {
+        let mut raw = Vec::new();
+        lex_into(src, &mut raw);
+        let toks: Vec<ExpTok> = raw.into_iter().map(ExpTok::from_src).collect();
+        eval(&toks, Texts { arena: "", src })
+    }
+
+    #[test]
+    fn alternative_operators_evaluate() {
+        assert_eq!(eval_str("1 and not 0"), Ok(true));
+        assert_eq!(eval_str("1 and not 1"), Ok(false));
+        assert_eq!(eval_str("1 or 0"), Ok(true));
+        assert_eq!(eval_str("0 or 0"), Ok(false));
+        assert_eq!(eval_str("(3 bitand 1) == 1"), Ok(true));
+        assert_eq!(eval_str("(1 bitor 2) == 3"), Ok(true));
+        assert_eq!(eval_str("(3 xor 1) == 2"), Ok(true));
+        assert_eq!(eval_str("compl 0 == -1"), Ok(true));
+        assert_eq!(eval_str("1 not_eq 2"), Ok(true));
+        assert_eq!(eval_str("2 not_eq 2"), Ok(false));
     }
 }

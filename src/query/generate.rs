@@ -310,6 +310,7 @@ impl Query<'_> {
             title,
             inserts: vec![Insertion { file: fi, offset: insert_off as u32, text: ins_text }],
             replaces: Vec::new(),
+            focus: None,
         })
     }
 
@@ -403,6 +404,7 @@ impl Query<'_> {
             title: format!("Generate constructor for '{class_name}'"),
             inserts: vec![Insertion { file: fi, offset: ins_off as u32, text: block }],
             replaces: Vec::new(),
+            focus: None,
         })
     }
 
@@ -482,6 +484,7 @@ impl Query<'_> {
             title: format!("Generate getter and setter for '{fname}'"),
             inserts: vec![Insertion { file: fi, offset: ins_off as u32, text: block }],
             replaces: Vec::new(),
+            focus: None,
         })
     }
 
@@ -589,10 +592,16 @@ impl Query<'_> {
         let (ins_off, brace_indent, member_indent, public, own_line) = class_public_insertion(htext.as_str(), cs.extent_start)?;
         let block = format_class_public_block(&[decl], &brace_indent, &member_indent, public, own_line);
         let hname = self.idx.files[hfile].path.rsplit('/').next().unwrap_or("");
+        let focus = Some(super::implement::EditFocus {
+            file: hfile,
+            edit_index: 0,
+            utf8_offset: super::implement::first_non_ws(&block),
+        });
         Some(Implementation {
             title: format!("Declare '{}::{}' in {hname}", db.name(class), db.name(id)),
             inserts: vec![Insertion { file: hfile, offset: ins_off as u32, text: block }],
             replaces: Vec::new(),
+            focus,
         })
     }
 
@@ -656,6 +665,7 @@ impl Query<'_> {
             title: format!("Replace 'auto' with '{rep}'"),
             inserts: Vec::new(),
             replaces: vec![Replacement { file: fi, start, end, text: rep }],
+            focus: None,
         })
     }
 }

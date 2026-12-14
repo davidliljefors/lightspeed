@@ -14,6 +14,7 @@
 //! * [`testgen`] — synthetic C++ for tests and benchmarks
 
 pub mod base;
+pub mod diagnostics;
 pub mod hierarchy;
 pub mod lexer;
 pub mod lsp;

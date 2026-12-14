@@ -1245,4 +1245,224 @@ fn definition_toggles_between_def_and_decl() {
     assert!(def_at(&mut s, &cpp, 6, 13).is_empty());
 }
 
+#[test]
+fn cancelled_semantic_diagnostics_retried_on_idle_clears_stale() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_str().unwrap().replace('\\', "/");
+    let a = format!("{root}/a.cpp");
+    let bad = "struct S { int x; };\nint f(S s) { return s.missing; }\n";
+    let fixed = "struct S { int x; };\nint f(S s) { return s.x; }\n";
+    std::fs::write(&a, bad).unwrap();
+    std::fs::write(
+        format!("{root}/compile_commands.json"),
+        serde_json::to_string(&json!([{"directory": root, "file": "a.cpp", "arguments": ["clang++", "-c", "a.cpp"]}])).unwrap(),
+    )
+    .unwrap();
+
+    let mut s = Server::new(None);
+    s.set_diagnostics(Some(crate::diagnostics::DiagnosticsMode::Semantic));
+    let mut out = Vec::new();
+    s.handle(
+        json!({"id": 1, "method": "initialize", "params": {"rootUri": path_to_uri(&root), "capabilities": {}}}),
+        &mut out,
+    );
+    out.clear();
+
+    // Open with an unknown-member error -> publishes 1 diagnostic.
+    s.handle(
+        json!({"method": "textDocument/didOpen", "params": {"textDocument": {"uri": path_to_uri(&a), "version": 1, "text": bad}}}),
+        &mut out,
+    );
+    let notif1 = out
+        .iter()
+        .find(|m| m["method"] == "textDocument/publishDiagnostics")
+        .expect("expected initial publishDiagnostics");
+    assert_eq!(notif1["params"]["diagnostics"].as_array().unwrap().len(), 1);
+    assert!(s.diag_pending.is_empty());
+
+    // Edit to fix the error and apply to the index, then simulate a cancelled semantic pass
+    // by queueing the document in `diag_pending` (as `publish_diagnostics` does on cancellation).
+    out.clear();
+    s.handle(
+        json!({"method": "textDocument/didChange", "params": {"textDocument": {"uri": path_to_uri(&a), "version": 2}, "contentChanges": [{"text": fixed}]}}),
+        &mut out,
+    );
+    assert!(s.apply_pending());
+    s.diag_pending.insert(std::path::PathBuf::from(&a));
+
+    // Idle flush retries the cancelled diagnostic pass, clears `diag_pending`,
+    // and publishes an empty diagnostic list replacing the stale error.
+    assert!(s.flush_pending_diagnostics(&mut out));
+    assert!(s.diag_pending.is_empty());
+    let notif2 = out
+        .iter()
+        .find(|m| m["method"] == "textDocument/publishDiagnostics")
+        .expect("expected retry publishDiagnostics");
+    assert_eq!(notif2["params"]["version"], 2);
+    assert!(notif2["params"]["diagnostics"].as_array().unwrap().is_empty(), "stale diagnostic must be cleared: {notif2}");
+
+    // Closing a document removes any pending retry entry.
+    s.diag_pending.insert(std::path::PathBuf::from(&a));
+    s.handle(
+        json!({"method": "textDocument/didClose", "params": {"textDocument": {"uri": path_to_uri(&a)}}}),
+        &mut out,
+    );
+    assert!(s.diag_pending.is_empty());
+}
+
+#[test]
+fn did_change_diagnostics_debounced_across_completion_and_flushed_on_deadline_or_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_str().unwrap().replace('\\', "/");
+    let a = format!("{root}/a.cpp");
+    let clean = "struct S { int x; };\nint f(S s) {\n    int last = s.x;\n    return last;\n}\n";
+    let mid_typing = "struct S { int x; };\nint f(S s) {\n    int last = s.x;\n    las\n    return last;\n}\n";
+    std::fs::write(&a, clean).unwrap();
+    std::fs::write(
+        format!("{root}/compile_commands.json"),
+        serde_json::to_string(&json!([{"directory": root, "file": "a.cpp", "arguments": ["clang++", "-c", "a.cpp"]}])).unwrap(),
+    )
+    .unwrap();
+    let mut s = Server::new(None);
+    let mut out = Vec::new();
+    s.handle(
+        json!({"id": 1, "method": "initialize", "params": {"rootUri": path_to_uri(&root), "initializationOptions": {"diagnostics": "all"}}}),
+        &mut out,
+    );
+    s.handle(
+        json!({"method": "textDocument/didOpen", "params": {"textDocument": {"uri": path_to_uri(&a), "version": 1, "text": clean}}}),
+        &mut out,
+    );
+    out.clear();
+
+    // Simulate live background server mode so didChange arms the 500 ms diagnostic debounce.
+    s.background = true;
+    s.handle(
+        json!({"method": "textDocument/didChange", "params": {"textDocument": {"uri": path_to_uri(&a), "version": 2}, "contentChanges": [{"text": mid_typing}]}}),
+        &mut out,
+    );
+    assert!(s.diag_due.is_some());
+    assert!(s.diag_pending.contains(std::path::Path::new(&a)));
+
+    // An immediate completion request re-indexes the buffer, but must NOT publish diagnostics
+    // while the 500 ms debounce hold is active.
+    s.handle(
+        json!({"id": 2, "method": "textDocument/completion", "params": {"textDocument": {"uri": path_to_uri(&a)}, "position": {"line": 3, "character": 7}}}),
+        &mut out,
+    );
+    assert!(
+        !out.iter().any(|m| m["method"] == "textDocument/publishDiagnostics"),
+        "completion during debounce window must not publish diagnostics: {out:?}"
+    );
+    assert!(!s.flush_pending_diagnostics(&mut out), "flush before deadline must stay held");
+
+    // Once the deadline expires, flush_pending_diagnostics publishes the diagnostics.
+    s.diag_due = Some(std::time::Instant::now() - std::time::Duration::from_millis(1));
+    assert!(s.flush_pending_diagnostics(&mut out));
+    let notif = out
+        .iter()
+        .find(|m| m["method"] == "textDocument/publishDiagnostics")
+        .expect("expected publishDiagnostics after debounce deadline");
+    assert_eq!(notif["params"]["version"], 2);
+    assert!(!notif["params"]["diagnostics"].as_array().unwrap().is_empty());
+
+    // A subsequent edit followed by didSave flushes immediately without waiting for the deadline.
+    out.clear();
+    s.handle(
+        json!({"method": "textDocument/didChange", "params": {"textDocument": {"uri": path_to_uri(&a), "version": 3}, "contentChanges": [{"text": clean}]}}),
+        &mut out,
+    );
+    // Apply via completion first so didSave sees applied.changed == false (Opus N1).
+    s.handle(
+        json!({"id": 3, "method": "textDocument/completion", "params": {"textDocument": {"uri": path_to_uri(&a)}, "position": {"line": 3, "character": 11}}}),
+        &mut out,
+    );
+    assert!(!out.iter().any(|m| m["method"] == "textDocument/publishDiagnostics"));
+    s.handle(
+        json!({"method": "textDocument/didSave", "params": {"textDocument": {"uri": path_to_uri(&a)}}}),
+        &mut out,
+    );
+    let save_notif = out
+        .iter()
+        .find(|m| m["method"] == "textDocument/publishDiagnostics")
+        .expect("didSave must flush held diagnostics immediately");
+    assert_eq!(save_notif["params"]["version"], 3);
+    assert!(save_notif["params"]["diagnostics"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn move_definition_emits_focus_and_versioned_document_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = dir.path().join("foo.h");
+    let cpp = dir.path().join("foo.cpp");
+    let h_src = "struct Foo {\n    int bar() { return 1; }\n};\n";
+    let cpp_src = "#include \"foo.h\"\n";
+    std::fs::write(&h, h_src).unwrap();
+    std::fs::write(&cpp, cpp_src).unwrap();
+    let dir_str = dir.path().to_str().unwrap().replace('\\', "/");
+    let h_path = h.to_str().unwrap().replace('\\', "/");
+    let cpp_path = cpp.to_str().unwrap().replace('\\', "/");
+    std::fs::write(
+        dir.path().join("compile_commands.json"),
+        serde_json::to_string(&json!([{"directory": dir_str, "file": cpp_path, "command": format!("clang++ -c {cpp_path}")}])).unwrap(),
+    )
+    .unwrap();
+
+    let mut s = Server::new(None);
+    let mut out = Vec::new();
+    s.handle(
+        json!({
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "rootUri": path_to_uri(&dir.path().to_str().unwrap().replace('\\', "/")),
+                "capabilities": {
+                    "textDocument": {
+                        "codeAction": {
+                            "dataSupport": true,
+                            "resolveSupport": {"properties": ["edit"]}
+                        }
+                    },
+                    "workspace": {
+                        "workspaceEdit": {"documentChanges": true}
+                    }
+                }
+            }
+        }),
+        &mut out,
+    );
+    s.handle(
+        json!({"method": "textDocument/didOpen", "params": {"textDocument": {"uri": path_to_uri(&h_path), "version": 5, "text": h_src}}}),
+        &mut out,
+    );
+    out.clear();
+    s.handle(
+        json!({
+            "id": 2,
+            "method": "textDocument/codeAction",
+            "params": {
+                "textDocument": {"uri": path_to_uri(&h_path)},
+                "range": {"start": {"line": 1, "character": 8}, "end": {"line": 1, "character": 11}},
+                "context": {"diagnostics": []}
+            }
+        }),
+        &mut out,
+    );
+    let actions = out[0]["result"].as_array().unwrap();
+    let mv = actions.iter().find(|a| a["title"].as_str().unwrap_or("").contains("Move")).expect("move action");
+    let mv_clone = mv.clone();
+    out.clear();
+    s.handle(json!({"id": 3, "method": "codeAction/resolve", "params": mv_clone}), &mut out);
+    let resolved = &out[0]["result"];
+    let doc_changes = resolved["edit"]["documentChanges"].as_array().expect("documentChanges");
+    assert_eq!(doc_changes.len(), 2);
+    let h_dc = doc_changes.iter().find(|dc| dc["textDocument"]["uri"] == path_to_uri(&h_path)).expect("header edit");
+    assert_eq!(h_dc["textDocument"]["version"], 5);
+    let cpp_dc = doc_changes.iter().find(|dc| dc["textDocument"]["uri"] == path_to_uri(&cpp_path)).expect("cpp edit");
+    assert!(cpp_dc["textDocument"]["version"].is_null());
+    assert_eq!(resolved["focus"]["uri"], path_to_uri(&cpp_path));
+    assert_eq!(resolved["focus"]["editIndex"], 0);
+}
+
+
 

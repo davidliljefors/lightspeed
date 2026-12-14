@@ -6,8 +6,9 @@
 //! (`name(`, `.name`, `name::`) narrow the candidates. Parameters and locals
 //! come first, from one binding pass per function (see `Query::local_kinds`).
 
+use super::types::matching_fwd;
 use super::{LocalKind, Query, sig_tokens};
-use crate::lexer::{Keyword, TokenKind as K};
+use crate::lexer::{Keyword, Token, TokenKind as K};
 use crate::symbols::{FileId, SymbolFlags, SymbolId, SymbolKind};
 
 pub const TOKEN_TYPES: [&str; 14] = ["namespace", "class", "struct", "enum", "enumMember", "function", "method", "property", "macro", "type", "variable", "parameter", "typeParameter", "string"];
@@ -105,6 +106,45 @@ impl Query<'_> {
         best.map(|(_, c)| c)
     }
 
+    /// Sorted token indices of top-level member/base initializer identifiers in constructor
+    /// initializer lists overlapping `[lo, hi)` (e.g. `m_log` in `: m_log(log), m_x{x}`).
+    fn ctor_init_tokens(&self, toks: &[Token], fi: usize, lo: u32, hi: u32) -> Vec<usize> {
+        let db = &self.idx.db;
+        let mut out = Vec::new();
+        for id in self.idx.file_symbols(fi) {
+            let s = db.symbol(id);
+            if s.kind != SymbolKind::Constructor || s.extent_start >= hi || s.extent_end < lo {
+                continue;
+            }
+            let Ok(name_tok) = toks.binary_search_by_key(&s.name_offset, |t| t.start) else { continue };
+            let Some(lparen) = (name_tok..toks.len()).find(|&i| toks[i].kind == K::LParen) else { continue };
+            let Some(rparen) = matching_fwd(toks, lparen) else { continue };
+            let (mut j, mut in_init) = (rparen + 1, false);
+            while let Some(t) = toks.get(j) {
+                match t.kind {
+                    K::Semi => break,
+                    K::Colon if !in_init => in_init = true,
+                    K::LParen | K::LBracket => j = matching_fwd(toks, j).unwrap_or(j),
+                    K::Lt if in_init => j = matching_fwd(toks, j).unwrap_or(j),
+                    K::LBrace if in_init && j > 0 && matches!(toks[j - 1].kind, K::Ident | K::Gt) => {
+                        j = matching_fwd(toks, j).unwrap_or(j);
+                    }
+                    K::LBrace => break,
+                    K::Ident if in_init && j > 0 && matches!(toks[j - 1].kind, K::Colon | K::Comma) => {
+                        if toks.get(j + 1).is_some_and(|n| matches!(n.kind, K::LParen | K::LBrace)) {
+                            out.push(j);
+                        }
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
     /// Classified identifiers of `text` that start inside `range` (all if `None`), in source order.
     pub fn semantic_tokens(&self, path: &str, text: &str, range: Option<(u32, u32)>) -> Vec<SemTok> {
         if self.cancelled() {
@@ -123,6 +163,7 @@ impl Query<'_> {
         // Name offsets of the symbols this file declares, sorted.
         let mut declared: Vec<u32> = fi.map(|f| self.idx.file_symbols(f).map(|id| db.name_range(id).0).collect()).unwrap_or_default();
         declared.sort_unstable();
+        let ctor_inits = fi.map(|f| self.ctor_init_tokens(&toks, f, lo, hi)).unwrap_or_default();
         let first = toks.partition_point(|t| t.end() <= lo);
         let mut out = Vec::new();
         // A header name is one string, not a run of identifiers.
@@ -166,6 +207,7 @@ impl Query<'_> {
             let call = next == Some(K::LParen);
             let scope = next == Some(K::ColonColon);
             let is_decl = declared.binary_search(&t.start).is_ok();
+            let ctor_init = ctor_inits.binary_search(&i).is_ok();
             // `class X;` / `struct X` name a type, whatever else shares the name.
             let elaborated = i > 0 && matches!(toks[i - 1].keyword, Keyword::Class | Keyword::Struct | Keyword::Union | Keyword::Enum);
             let fits = |k: SymbolKind| {
@@ -175,6 +217,8 @@ impl Query<'_> {
                     matches!(k, SymbolKind::Field | SymbolKind::Method | SymbolKind::Variable)
                 } else if scope {
                     k.is_scope() || k == SymbolKind::TypeAlias
+                } else if ctor_init {
+                    k == SymbolKind::Field || k.is_type()
                 } else if call {
                     (k.is_callable() && (is_decl || !matches!(k, SymbolKind::Constructor | SymbolKind::Destructor))) || k.is_type() || k == SymbolKind::Macro
                 } else {

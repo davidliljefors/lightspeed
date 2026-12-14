@@ -357,6 +357,10 @@ pub struct SymbolDb {
     out_of_line: Vec<(SymbolId, NameId)>,
     /// Sorted by symbol (callables only).
     sigs: Vec<Signature>,
+    /// Sorted list of symbols whose identifier came from macro expansion.
+    macro_names: Vec<SymbolId>,
+    /// Sorted list of `Class`/`Struct`/`Union` definitions whose member list may be incomplete.
+    incomplete_records: Vec<SymbolId>,
     by_name: Csr<NameId, SymbolId>,
     children: Csr<SymbolId, SymbolId>,
     /// Lists that replace the CSR bucket of a name / parent touched by
@@ -389,7 +393,7 @@ impl SymbolDb {
             ("names", self.names.heap_bytes()),
             ("file paths", self.files.paths.heap_bytes() + self.files.hashes.heap_bytes()),
             ("symbols", self.symbols.heap_bytes()),
-            ("bases/out-of-line/sigs", cap(self.bases.capacity(), std::mem::size_of::<BaseEdge>()) + cap(self.out_of_line.capacity(), 8) + cap(self.sigs.capacity(), std::mem::size_of::<Signature>())),
+            ("bases/out-of-line/sigs", cap(self.bases.capacity(), std::mem::size_of::<BaseEdge>()) + cap(self.out_of_line.capacity(), 8) + cap(self.sigs.capacity(), std::mem::size_of::<Signature>()) + cap(self.macro_names.capacity(), 4) + cap(self.incomplete_records.capacity(), 4)),
             ("by_name+children", self.by_name.heap_bytes() + self.children.heap_bytes()),
         ]
     }
@@ -427,6 +431,42 @@ impl SymbolDb {
 
     pub fn signatures(&self) -> &[Signature] {
         &self.sigs
+    }
+
+    /// Marks `symbol` as having a macro-originated identifier (added in increasing symbol order).
+    pub fn mark_macro_name(&mut self, symbol: SymbolId) {
+        debug_assert!(self.macro_names.last().is_none_or(|&l| l < symbol));
+        self.macro_names.push(symbol);
+    }
+
+    pub fn is_macro_name(&self, symbol: SymbolId) -> bool {
+        self.macro_names.binary_search(&symbol).is_ok()
+    }
+
+    pub fn macro_names(&self) -> &[SymbolId] {
+        &self.macro_names
+    }
+
+    /// Marks `symbol` as a record whose member list may be incomplete (maintains sorted deduplicated order).
+    pub fn mark_incomplete_record(&mut self, symbol: SymbolId) {
+        match self.incomplete_records.last() {
+            None => self.incomplete_records.push(symbol),
+            Some(&last) if last < symbol => self.incomplete_records.push(symbol),
+            Some(&last) if last == symbol => {}
+            _ => {
+                if let Err(pos) = self.incomplete_records.binary_search(&symbol) {
+                    self.incomplete_records.insert(pos, symbol);
+                }
+            }
+        }
+    }
+
+    pub fn is_incomplete_record(&self, symbol: SymbolId) -> bool {
+        self.incomplete_records.binary_search(&symbol).is_ok()
+    }
+
+    pub fn incomplete_records(&self) -> &[SymbolId] {
+        &self.incomplete_records
     }
 
     pub fn signature(&self, id: SymbolId) -> Option<Signature> {
@@ -533,7 +573,80 @@ impl SymbolDb {
         }));
         self.out_of_line.extend(shard.out_of_line.iter().map(|&(s, q)| (shift(s), name_map[q.index()])));
         self.sigs.extend(shard.sigs.iter().map(|s| Signature { symbol: shift(s.symbol), ..*s }));
+        self.macro_names.extend(shard.macro_names.iter().map(|&s| shift(s)));
+        self.incomplete_records.extend(shard.incomplete_records.iter().map(|&s| shift(s)));
         base
+    }
+
+    /// Merges `shard` into `self`, deduplicating symbols that share the same
+    /// `(parent, name, kind, name_offset)` (used when merging multiple macro
+    /// context runs of the same unguarded `.inl` file into one shard).
+    pub fn merge_dedup(&mut self, shard: &SymbolDb) {
+        let name_map: Vec<NameId> = shard.names.iter().map(|(_, s)| self.names.intern(s)).collect();
+        let file_map: Vec<FileId> = shard
+            .files
+            .ids()
+            .map(|f| {
+                let id = self.files.intern(shard.files.path(f));
+                self.files.set_content_hash(id, shard.files.content_hash(f));
+                id
+            })
+            .collect();
+        let mut existing: FxHashMap<(Option<SymbolId>, NameId, SymbolKind, u32), SymbolId> = FxHashMap::default();
+        for (id, s) in self.symbols.iter_enumerated() {
+            existing.entry((s.parent, s.name, s.kind, s.name_offset)).or_insert(id);
+        }
+        let mut id_map: Vec<SymbolId> = Vec::with_capacity(shard.symbols.len());
+        let mut is_new: Vec<bool> = Vec::with_capacity(shard.symbols.len());
+        for s in shard.symbols.iter() {
+            let name = name_map[s.name.index()];
+            let parent = s.parent.map(|p| id_map[p.index()]);
+            let key = (parent, name, s.kind, s.name_offset);
+            if let Some(&eid) = existing.get(&key) {
+                id_map.push(eid);
+                is_new.push(false);
+            } else {
+                let new_id = self.symbols.push(Symbol {
+                    name,
+                    parent,
+                    family: None,
+                    file: file_map[s.file.index()],
+                    ..*s
+                });
+                existing.insert(key, new_id);
+                id_map.push(new_id);
+                is_new.push(true);
+            }
+        }
+        for e in &shard.bases {
+            if is_new[e.derived.index()] {
+                self.bases.push(BaseEdge {
+                    derived: id_map[e.derived.index()],
+                    base_name: name_map[e.base_name.index()],
+                    qual: e.qual.map(|q| name_map[q.index()]),
+                    base: e.base.map(|b| id_map[b.index()]),
+                    ..*e
+                });
+            }
+        }
+        for &(s, q) in &shard.out_of_line {
+            if is_new[s.index()] {
+                self.out_of_line.push((id_map[s.index()], name_map[q.index()]));
+            }
+        }
+        for s in &shard.sigs {
+            if is_new[s.symbol.index()] {
+                self.sigs.push(Signature { symbol: id_map[s.symbol.index()], ..*s });
+            }
+        }
+        for &s in &shard.macro_names {
+            if is_new[s.index()] {
+                self.macro_names.push(id_map[s.index()]);
+            }
+        }
+        for &s in &shard.incomplete_records {
+            self.mark_incomplete_record(id_map[s.index()]);
+        }
     }
 
     /// Fast path for edits that only move things: when `shard` declares exactly
@@ -593,6 +706,24 @@ impl SymbolDb {
         if !same_ool {
             return false;
         }
+        let same_macro_names = {
+            let lo = self.macro_names.partition_point(|s| s.index() < start);
+            let hi = self.macro_names.partition_point(|s| s.index() < end);
+            self.macro_names[lo..hi].len() == shard.macro_names.len()
+                && self.macro_names[lo..hi].iter().zip(&shard.macro_names).all(|(&os, &ns)| rel(os) == Some(ns.index()))
+        };
+        if !same_macro_names {
+            return false;
+        }
+        let same_incomplete = {
+            let lo = self.incomplete_records.partition_point(|s| s.index() < start);
+            let hi = self.incomplete_records.partition_point(|s| s.index() < end);
+            self.incomplete_records[lo..hi].len() == shard.incomplete_records.len()
+                && self.incomplete_records[lo..hi].iter().zip(&shard.incomplete_records).all(|(&os, &ns)| rel(os) == Some(ns.index()))
+        };
+        if !same_incomplete {
+            return false;
+        }
         for (i, new) in shard.symbols.iter().enumerate() {
             let s = &mut self.symbols[SymbolId::from_usize(start + i)];
             s.name_offset = new.name_offset;
@@ -614,6 +745,12 @@ impl SymbolDb {
         let lo = self.out_of_line.partition_point(|&(s, _)| s.index() < start);
         let hi = self.out_of_line[lo..].partition_point(|&(s, _)| s.index() < end) + lo;
         self.out_of_line.drain(lo..hi);
+        let lo = self.macro_names.partition_point(|s| s.index() < start);
+        let hi = self.macro_names[lo..].partition_point(|s| s.index() < end) + lo;
+        self.macro_names.drain(lo..hi);
+        let lo = self.incomplete_records.partition_point(|s| s.index() < start);
+        let hi = self.incomplete_records[lo..].partition_point(|s| s.index() < end) + lo;
+        self.incomplete_records.drain(lo..hi);
         self.indexed_symbols = usize::MAX;
     }
 
@@ -645,6 +782,8 @@ impl SymbolDb {
             out.push(Symbol { parent: s.parent.map(map), family: None, ..*s });
         }
         self.sigs.retain(|s| live(&self.symbols[s.symbol]));
+        self.macro_names.retain(|&s| live(&self.symbols[s]));
+        self.incomplete_records.retain(|&s| live(&self.symbols[s]));
         self.symbols = out;
         for e in &mut self.bases {
             e.derived = map(e.derived);
@@ -655,6 +794,12 @@ impl SymbolDb {
         }
         for s in &mut self.sigs {
             s.symbol = map(s.symbol);
+        }
+        for s in &mut self.macro_names {
+            *s = map(*s);
+        }
+        for s in &mut self.incomplete_records {
+            *s = map(*s);
         }
         self.indexed_symbols = usize::MAX;
         prefix

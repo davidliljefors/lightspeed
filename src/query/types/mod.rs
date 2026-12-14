@@ -32,16 +32,36 @@ mod nav;
 
 thread_local! {
     static GUESSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static UNCERTAIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Marks the current lookup as having used a heuristic or ambiguous resolution.
+fn note_uncertain() {
+    UNCERTAIN.set(true);
 }
 
 /// Marks the current lookup as having picked among same-named strangers.
 fn note_guess() {
     GUESSED.set(true);
+    UNCERTAIN.set(true);
 }
 
 /// Whether a type lookup since the last call had to guess; clears the mark.
 pub(super) fn take_guess() -> bool {
     GUESSED.replace(false)
+}
+
+/// Clears proof-mode certainty flags before starting a new resolution.
+pub(crate) fn clear_certainty() {
+    GUESSED.set(false);
+    UNCERTAIN.set(false);
+}
+
+/// Whether any step since [`clear_certainty`] used a heuristic, guess, or ambiguous choice.
+pub(crate) fn take_uncertain() -> bool {
+    let g = GUESSED.replace(false);
+    let u = UNCERTAIN.replace(false);
+    g || u
 }
 
 const MAX_DEPTH: u8 = 4;
@@ -119,7 +139,13 @@ impl Ty {
 
     /// The type reached through `->` or `*` on a smart pointer.
     fn smart_inner(&self) -> Option<Self> {
-        if SMART_PTRS.contains(&self.head.as_str()) { self.args.first().and_then(|a| parse_ty(a)) } else { None }
+        if SMART_PTRS.contains(&self.head.as_str()) {
+            let inner = self.args.first().and_then(|a| parse_ty(a))?;
+            note_uncertain();
+            Some(inner)
+        } else {
+            None
+        }
     }
 }
 
@@ -128,7 +154,7 @@ impl Ty {
 fn container_alias(name: &str, recv: &Ty) -> Option<Ty> {
     let arg = |i: usize| recv.args.get(i).and_then(|a| parse_ty(a));
     let is_map = recv.head.contains("map");
-    match name {
+    let res = match name {
         "key_type" => arg(0),
         "mapped_type" => arg(1),
         "value_type" | "reference" | "const_reference" | "pointer" | "const_pointer" | "iterator" | "const_iterator" | "reverse_iterator"
@@ -140,7 +166,11 @@ fn container_alias(name: &str, recv: &Ty) -> Option<Ty> {
         "value_type" | "reference" | "const_reference" | "pointer" | "const_pointer" | "iterator" | "const_iterator" | "reverse_iterator"
         | "const_reverse_iterator" | "local_iterator" | "const_local_iterator" => arg(0),
         _ => None,
+    };
+    if res.is_some() {
+        note_uncertain();
     }
+    res
 }
 
 struct Cx<'a> {
@@ -176,6 +206,9 @@ impl Query<'_> {
         let db = &self.idx.db;
         let all = db.lookup(&ty.head);
         if all.len() <= 1 || all.len() > MAX_SCAN {
+            if all.len() > MAX_SCAN {
+                note_uncertain();
+            }
             return all.to_vec();
         }
         let mut hits: Vec<SymbolId> = all.to_vec();
@@ -193,6 +226,8 @@ impl Query<'_> {
                 .collect();
             if !scoped.is_empty() {
                 hits = scoped;
+            } else {
+                note_uncertain();
             }
         }
         // Drop forward declarations when a full definition with the same qualified name exists,
@@ -205,6 +240,9 @@ impl Query<'_> {
             if !visible.is_empty() {
                 hits = visible;
             }
+        }
+        if hits.len() > 1 {
+            note_uncertain();
         }
         hits
     }
@@ -264,6 +302,9 @@ impl Query<'_> {
 
     /// [`Self::qualify`] for a type written at the use site described by `cx`.
     fn qualify_at(&self, cx: &Cx, ty: Ty) -> Ty {
+        if ty.qual.is_empty() && self.is_enclosing_tparam(cx, &ty.head) {
+            note_uncertain();
+        }
         self.qualify(ty, &|| cx.scopes.iter().map(|&s| self.idx.db.qualified_name(s)).max_by_key(String::len).unwrap_or_default(), self.idx.file_index(cx.path))
     }
 
@@ -313,6 +354,9 @@ impl Query<'_> {
         }
         out.sort_unstable();
         out.dedup();
+        if out.len() > 1 || expansions >= MAX_ALIAS_EXPANSIONS {
+            note_uncertain();
+        }
         out
     }
 
@@ -453,6 +497,7 @@ impl Query<'_> {
             return None;
         }
         if let Some(q) = top_level(expr, K::Question) {
+            note_uncertain();
             let (yes, no) = match top_level(&expr[q + 1..], K::Colon) {
                 Some(c) => (&expr[q + 1..q + 1 + c], &expr[q + 2 + c..]),
                 None => (&expr[q + 1..], &expr[..0]),
@@ -495,7 +540,10 @@ impl Query<'_> {
                     } else {
                         match self.operator_ty(cx, &ty, "operator[]").filter(|t| self.resolves(t)) {
                             Some(t) => t,
-                            None => ty.args.first().and_then(|a| parse_ty(a)).unwrap_or(ty),
+                            None => {
+                                note_uncertain();
+                                ty.args.first().and_then(|a| parse_ty(a)).unwrap_or(ty)
+                            }
                         }
                     };
                 }
@@ -573,6 +621,7 @@ impl Query<'_> {
         let ty = if is_new {
             self.qualify_at(cx, Ty { head: name.to_owned(), args: targs, qual: path.last().map(|q| q.to_string()).unwrap_or_default(), ptr: 1, vis: 0 })
         } else if called && PASS_THROUGH.contains(&name) {
+            note_uncertain();
             let args = &expr[open + 1..i - 1];
             let first = &args[..top_level(args, K::Comma).unwrap_or(args.len())];
             self.expr_ty(cx, prefix, first, depth + 1)?
@@ -639,7 +688,10 @@ impl Query<'_> {
         // `operator->` returns a pointer to the object.
         match self.operator_ty(cx, &ty, "operator->").filter(|t| self.resolves(t)) {
             Some(t) => Ty { ptr: t.ptr.saturating_sub(1), ..t },
-            None => ty,
+            None => {
+                note_uncertain();
+                ty
+            }
         }
     }
 
@@ -652,11 +704,18 @@ impl Query<'_> {
         if let Some(t) = ty.smart_inner() {
             return t;
         }
-        self.operator_ty(cx, &ty, "operator*").filter(|t| self.resolves(t)).unwrap_or(ty)
+        match self.operator_ty(cx, &ty, "operator*").filter(|t| self.resolves(t)) {
+            Some(t) => t,
+            None => {
+                note_uncertain();
+                ty
+            }
+        }
     }
 
     /// Element type when iterating over a value of type `ty` in a range-for.
     fn element_ty(&self, cx: &Cx, ty: Ty) -> Option<Ty> {
+        note_uncertain();
         let ty = self.expand_alias(cx, ty);
         if ty.head.contains("map") && ty.args.len() >= 2 {
             return container_alias("value_type", &ty);
@@ -743,7 +802,7 @@ impl Query<'_> {
         let db = &self.idx.db;
         if name == "this" {
             let c = cx.scopes.iter().copied().find(|&c| db.symbol(c).kind.is_record())?;
-            return Some(self.ty_of(c));
+            return Some(Ty { ptr: 1, ..self.ty_of(c) });
         }
         let local_prefix = match cx.scopes.iter().copied().find(|&sc| db.symbol(sc).kind.is_callable()) {
             Some(fn_id) => {
@@ -766,11 +825,16 @@ impl Query<'_> {
             }
         }
         if depth <= MAX_DEPTH {
+            let mut global_var_hits = 0usize;
+            let mut global_var_ty: Option<Ty> = None;
             for &id in db.lookup(name) {
                 let s = db.symbol(id);
                 if s.kind == SymbolKind::Variable && s.parent.is_none() {
                     if let Some(ty) = self.decl_ty(cx, id) {
-                        return Some(ty);
+                        global_var_hits += 1;
+                        if global_var_ty.is_none() {
+                            global_var_ty = Some(ty);
+                        }
                     }
                 } else if s.kind == SymbolKind::Macro {
                     let mty = self.source_of(cx, s, |src| {
@@ -786,9 +850,16 @@ impl Query<'_> {
                         self.expr_ty(cx, &[], &mtoks[1..], depth + 1)
                     });
                     if mty.is_some() {
+                        note_uncertain();
                         return mty;
                     }
                 }
+            }
+            if global_var_hits > 1 {
+                note_uncertain();
+            }
+            if global_var_ty.is_some() {
+                return global_var_ty;
             }
         }
         None
@@ -803,6 +874,7 @@ impl Query<'_> {
             return targs.first().and_then(|a| parse_ty(a));
         }
         if MAKE_SMART.contains(&name) {
+            note_uncertain();
             return targs.first().map(|a| Ty { head: "unique_ptr".to_owned(), args: vec![a.clone()], ..Ty::default() });
         }
         let db = &self.idx.db;
@@ -820,6 +892,9 @@ impl Query<'_> {
         cands.extend(global.iter().copied().filter(free));
         if cands.is_empty() {
             cands = global;
+        }
+        if cands.len() > 1 {
+            note_uncertain();
         }
         let Some(args) = args.filter(|_| cands.len() > 1) else {
             return cands.into_iter().find_map(|c| self.decl_ty(cx, c));
@@ -840,6 +915,9 @@ impl Query<'_> {
     /// Of equally ranked overloads of the call at `toks[i]`, those whose
     /// parameter types fit the arguments best. Unchanged when no argument type is known.
     pub(super) fn best_overloads(&self, path: &str, text: &str, toks: &[Token], i: usize, cands: Vec<SymbolId>) -> Vec<SymbolId> {
+        if cands.len() > 1 {
+            note_uncertain();
+        }
         let open = i + 1;
         let Some(close) = matching_fwd(toks, open) else { return cands };
         let scopes = self.scopes_at(self.idx.file_index(path), toks[i].start);
@@ -1066,6 +1144,9 @@ impl Query<'_> {
     /// [`Self::member_ty`] for a call with `arity` arguments: among overloads
     /// the one that accepts that many arguments and returns a value wins.
     fn member_ty_n(&self, cx: &Cx, owners: &[SymbolId], name: &str, recv: Option<&Ty>, arity: Option<usize>) -> Option<Ty> {
+        if owners.len() > 1 {
+            note_uncertain();
+        }
         let db = &self.idx.db;
         // Each class to search with the type its template parameters are bound by
         // (bases get theirs from the arguments written in the derived class's base list).
@@ -1083,8 +1164,10 @@ impl Query<'_> {
         }
         chain.iter().find_map(|(o, r)| {
             let mut best: Option<((bool, bool), Ty)> = None;
+            let mut matched = 0usize;
             for m in db.children(*o).iter().copied().filter(|&m| db.name(m) == name && matches!(db.symbol(m).kind, SymbolKind::Field | SymbolKind::Variable | SymbolKind::Function | SymbolKind::Method)) {
                 let Some(ty) = self.decl_ty(cx, m) else { continue };
+                matched += 1;
                 let ty = match r {
                     Some(r) => self.instantiate(cx, ty, *o, r),
                     None => ty,
@@ -1098,6 +1181,9 @@ impl Query<'_> {
                 if best.as_ref().is_none_or(|(k, _)| key > *k) {
                     best = Some((key, ty));
                 }
+            }
+            if matched > 1 {
+                note_uncertain();
             }
             best.map(|(_, t)| t)
         })
@@ -1147,10 +1233,17 @@ impl Query<'_> {
 
     fn subst(&self, cx: &Cx, ty: Ty, owner: SymbolId, params: &[String], recv: &Ty, depth: u8) -> Ty {
         if depth > 6 {
+            note_uncertain();
             return ty;
         }
         if let Some(i) = params.iter().position(|p| *p == ty.head) {
-            return recv.args.get(i).and_then(|a| parse_ty(a)).map(|t| Ty { ptr: t.ptr + ty.ptr, ..t }).unwrap_or(ty);
+            return match recv.args.get(i).and_then(|a| parse_ty(a)) {
+                Some(t) => Ty { ptr: t.ptr + ty.ptr, ..t },
+                None => {
+                    note_uncertain();
+                    ty
+                }
+            };
         }
         if ty.args.is_empty() {
             let own = self.idx.db.children(owner).iter().copied().find(|&m| self.idx.db.name(m) == ty.head && self.idx.db.symbol(m).kind == SymbolKind::TypeAlias);
@@ -1218,6 +1311,16 @@ impl Query<'_> {
         self.source_of(cx, s, |src| {
             let slice = src.get(s.extent_start.min(s.name_offset) as usize..s.name_offset as usize)?;
             let toks = sig_tokens(slice);
+            // `Foo arr[10];` decays to `Foo*` in expressions; mark uncertain so proof-mode
+            // doesn't treat an array as a non-pointer value.
+            if matches!(s.kind, SymbolKind::Field | SymbolKind::Variable) {
+                let after_start = (s.name_offset as usize + self.idx.db.name(id).len()).min(src.len());
+                if let Some(after) = src.get(after_start..(s.extent_end as usize).min(src.len()))
+                    && after.trim_start().starts_with('[')
+                {
+                    note_uncertain();
+                }
+            }
             // `struct [Name] { ... } name;`: the type is the written name, or for an unnamed
             // one the name the parser gave it after the member.
             if toks.last().is_some_and(|t| t.kind == K::RBrace) {
@@ -1238,6 +1341,211 @@ impl Query<'_> {
         let scope = q.rfind("::").map_or("", |i| &q[..i]);
         Ty { head: db.name(id).to_owned(), args: Vec::new(), qual: format!("::{scope}"), ptr: 0, vis: 0 }
     }
+
+    /// Resolves the receiver of `.` or `->` at `toks[op_idx]` in proof mode.
+    /// Returns `Some` only when every resolution step was completely certain
+    /// (no heuristics, no guesses, no ambiguous overloads or aliases).
+    pub(crate) fn resolve_certain_receiver(&self, path: &str, text: &str, toks: &[Token], op_idx: usize, scopes: &[SymbolId]) -> Option<CertainReceiver> {
+        clear_certainty();
+        let cur_fi = self.idx.file_index(path)?;
+        // Template parameters can shadow real class names (e.g. `template <class Node>`)
+        // and dependent expressions inside templates cannot be proven without instantiation.
+        if self.in_template_scope(Some(cur_fi), toks[op_idx].start)
+            || scopes.iter().any(|&sc| self.idx.db.symbol(sc).flags.contains(crate::symbols::SymbolFlags::TEMPLATE))
+        {
+            return None;
+        }
+        let recv_start = expr_start(&toks[..op_idx]);
+        if recv_start >= op_idx {
+            return None;
+        }
+        let cx = Cx { path, text, scopes };
+        let ty = self.expr_ty(&cx, &toks[..recv_start], &toks[recv_start..op_idx], 0)?;
+        if take_uncertain() {
+            return None;
+        }
+        let expanded = self.expand_alias(&cx, ty);
+        if take_uncertain() || !expanded.args.is_empty() {
+            return None;
+        }
+        let fn_prefix = self.enclosing_callable(Some(cur_fi), toks[op_idx].start).map(|fn_id| {
+            let fn_start = self.idx.db.symbol(fn_id).extent_start;
+            &toks[toks.partition_point(|t| t.start < fn_start)..op_idx]
+        });
+        if fn_prefix.is_some_and(|fp| has_local_record_def(fp, text, &expanded.head)) {
+            return None;
+        }
+        let recs = self.resolve_records(self.lookup_ty(&expanded));
+        if take_uncertain() || recs.len() != 1 {
+            return None;
+        }
+        let record = recs[0];
+        if fn_prefix.is_some_and(|fp| {
+            let rname = self.idx.db.name(record);
+            rname != expanded.head && has_local_record_def(fp, text, rname)
+        }) {
+            return None;
+        }
+        let reachable = self.idx.reachable_files(cur_fi);
+        let is_reachable = |sym: SymbolId| -> bool {
+            let file_path = self.idx.db.files.path(self.idx.db.symbol(sym).file);
+            self.idx.file_index(file_path).is_some_and(|f| f == cur_fi || reachable.contains(&(f as u32)))
+        };
+        if !is_reachable(record) {
+            return None;
+        }
+        let raw_ptr_depth = expanded.ptr;
+        if toks[op_idx].kind == K::Arrow && raw_ptr_depth == 0 {
+            let db = &self.idx.db;
+            let mut chain = vec![record];
+            self.idx.hier.all_bases(record, &mut chain);
+            let has_arrow_op = chain.iter().any(|&o| db.children(o).iter().any(|&m| db.name(m) == "operator->"));
+            if !has_arrow_op {
+                return Some(CertainReceiver { record, raw_ptr_depth: 0, arrow_target: None, has_arrow_op: false });
+            }
+            clear_certainty();
+            let arrow_target = self.member_ty_n(&cx, &[record], "operator->", None, Some(0)).and_then(|ret| {
+                if take_uncertain() {
+                    return None;
+                }
+                let ret = self.expand_alias(&cx, ret);
+                if take_uncertain() || ret.ptr != 1 || !ret.args.is_empty() {
+                    return None;
+                }
+                if fn_prefix.is_some_and(|fp| has_local_record_def(fp, text, &ret.head)) {
+                    return None;
+                }
+                let targets = self.resolve_records(self.lookup_ty(&ret));
+                if take_uncertain() || targets.len() != 1 {
+                    return None;
+                }
+                let target = targets[0];
+                if !is_reachable(target) {
+                    return None;
+                }
+                if fn_prefix.is_some_and(|fp| {
+                    let tname = self.idx.db.name(target);
+                    tname != ret.head && has_local_record_def(fp, text, tname)
+                }) {
+                    return None;
+                }
+                Some(target)
+            });
+            return Some(CertainReceiver { record, raw_ptr_depth: 0, arrow_target, has_arrow_op: true });
+        }
+        Some(CertainReceiver { record, raw_ptr_depth, arrow_target: None, has_arrow_op: false })
+    }
+
+    /// True if `name` is declared as a local variable, parameter, class field, or in-scope variable.
+    /// Used by Tier 3 call diagnostics to skip callable variables (lambdas, `std::function`, functors).
+    pub(crate) fn has_value_decl_in_scope(&self, text: &str, prefix: &[Token], name: &str, scopes: &[SymbolId]) -> bool {
+        let db = &self.idx.db;
+        let local_prefix = match scopes.iter().copied().find(|&sc| db.symbol(sc).kind.is_callable()) {
+            Some(fn_id) => {
+                let fn_start = db.symbol(fn_id).extent_start;
+                &prefix[prefix.partition_point(|t| t.start < fn_start)..]
+            }
+            None => prefix,
+        };
+        if declared_before(local_prefix, text, name, self.query_id).is_some() {
+            return true;
+        }
+        let (in_scope, in_bases) = self.scope_set(scopes);
+        in_scope.into_iter().chain(in_bases).any(|owner| {
+            db.children(owner)
+                .iter()
+                .any(|&m| db.name(m) == name && matches!(db.symbol(m).kind, SymbolKind::Field | SymbolKind::Variable))
+        })
+    }
+
+    /// True if `arg` is certainly a built-in scalar/string/nullptr literal or has a certain
+    /// primitive type (no class/enum type that could trigger ADL on an unqualified free call).
+    pub(crate) fn is_certain_primitive_arg(&self, path: &str, text: &str, prefix: &[Token], arg: &[Token], scopes: &[SymbolId]) -> bool {
+        if arg.is_empty() {
+            return false;
+        }
+        let inner = if arg.len() == 2 && matches!(arg[0].kind, K::Minus | K::Plus | K::Bang | K::Tilde) {
+            &arg[1..]
+        } else {
+            arg
+        };
+        if inner.len() == 1 {
+            let t = inner[0];
+            if matches!(t.kind, K::Number | K::String | K::Char) {
+                return true;
+            }
+            if t.kind == K::Ident && matches!(t.text(text), "true" | "false" | "nullptr" | "NULL") {
+                return true;
+            }
+        }
+        clear_certainty();
+        let cx = Cx { path, text, scopes };
+        let Some(ty) = self.expr_ty(&cx, prefix, arg, 0) else {
+            return false;
+        };
+        if take_uncertain() || !ty.args.is_empty() {
+            return false;
+        }
+        PRIMS.contains(&ty.head.as_str()) && (ty.ptr == 0 || matches!(ty.head.as_str(), "char" | "void"))
+    }
+
+    /// Parses the parameter arity of callable symbol `id` for proof-mode Tier 3 diagnostics.
+    /// Returns `Some((min_req, max_args, is_variadic_or_pack))` or `None` if unparseable or
+    /// containing preprocessor conditionals (`#if`) inside the parameter list.
+    pub(crate) fn parse_callable_arity(&self, path: &str, text: &str, id: SymbolId) -> Option<(usize, usize, bool)> {
+        let s = self.idx.db.symbol(id);
+        let cx = Cx { path, text, scopes: &[] };
+        // Bail out if the parameter list contains any `#` (conditional compilation inside params)
+        // or if the closing `)` wasn't found within the header window.
+        let safe_header = self.source_of(&cx, s, |src| {
+            let head = src.get(s.name_offset as usize..(s.name_offset as usize + 600).min(s.extent_end as usize).min(src.len()))?;
+            let open_byte = head.find('(')?;
+            let mut depth = 0i32;
+            let mut close_byte = None;
+            for (idx, b) in head.bytes().enumerate().skip(open_byte) {
+                match b {
+                    b'(' => depth += 1,
+                    b')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            close_byte = Some(idx);
+                            break;
+                        }
+                    }
+                    b'#' => return None,
+                    _ => {}
+                }
+            }
+            close_byte?;
+            // Also skip `extern "C"` with empty `()` in headers that may be C-style unspecified args.
+            let pre = src.get(s.extent_start.min(s.name_offset) as usize..s.name_offset as usize).unwrap_or("");
+            let is_extern_c = pre.contains("extern \"C\"") || pre.contains("extern\"C\"");
+            Some((is_extern_c, open_byte, close_byte.unwrap()))
+        })?;
+        let parsed = self.param_tys(&cx, id)?;
+        let (params, variadic, has_pack) = (&parsed.0, parsed.1, parsed.2);
+        if variadic || has_pack {
+            let min_req = params.iter().filter(|p| !p.1).count();
+            return Some((min_req, usize::MAX, true));
+        }
+        if safe_header.0 && params.is_empty() {
+            // `extern "C" void foo();` — conservative skip.
+            return None;
+        }
+        if params.iter().any(|(ty, _)| ty.is_none()) {
+            return None;
+        }
+        let min_req = params.iter().filter(|p| !p.1).count();
+        Some((min_req, params.len(), false))
+    }
+}
+
+/// Proof-mode receiver resolution result for `.` / `->`.
+pub(crate) struct CertainReceiver {
+    pub record: SymbolId,
+    pub raw_ptr_depth: u8,
+    pub arrow_target: Option<SymbolId>,
+    pub has_arrow_op: bool,
 }
 
 /// Whether the token at `at` sits outside any bracket pair within `toks`.
@@ -1284,14 +1592,112 @@ fn operand_start(toks: &[Token], end: usize) -> Option<usize> {
     }
 }
 
-/// `toks` split on commas outside any brackets (angle brackets included).
-fn split_call_args(toks: &[Token]) -> Vec<&[Token]> {
-    let (mut out, mut depth, mut start) = (Vec::new(), 0i32, 0);
+/// True if `toks` (a function-body prefix before a use site) defines a local
+/// `struct`/`class`/`union`/`enum` `<name>`, `using <name> = ...`, or `typedef ... <name>;`
+/// that would hide an outer/global record of the same name.
+pub(crate) fn has_local_record_def(toks: &[Token], text: &str, name: &str) -> bool {
+    let mut i = 0;
+    while i + 2 < toks.len() {
+        let kw = toks[i].keyword;
+        if matches!(kw, Keyword::Struct | Keyword::Class | Keyword::Union | Keyword::Enum) {
+            let mut j = i + 1;
+            if kw == Keyword::Enum && j < toks.len() && matches!(toks[j].keyword, Keyword::Class | Keyword::Struct) {
+                j += 1;
+            }
+            while j < toks.len() {
+                if toks[j].kind == K::LBracket {
+                    if let Some(close) = matching_fwd(toks, j) {
+                        j = close + 1;
+                        continue;
+                    }
+                    break;
+                }
+                if toks[j].kind == K::Ident
+                    && matches!(toks[j].text(text), "alignas" | "__declspec" | "__attribute__")
+                    && toks.get(j + 1).is_some_and(|t| t.kind == K::LParen)
+                {
+                    if let Some(close) = matching_fwd(toks, j + 1) {
+                        j = close + 1;
+                        continue;
+                    }
+                    break;
+                }
+                break;
+            }
+            if j < toks.len() && toks[j].kind == K::Ident && toks[j].text(text) == name {
+                let mut k = j + 1;
+                if kw != Keyword::Enum && k < toks.len() && toks[k].keyword == Keyword::Final {
+                    k += 1;
+                }
+                if k < toks.len()
+                    && (matches!(toks[k].kind, K::LBrace | K::Colon) || (kw == Keyword::Enum && toks[k].kind == K::Semi))
+                {
+                    return true;
+                }
+            }
+        } else if kw == Keyword::Using {
+            if toks.get(i + 1).is_some_and(|t| t.kind == K::Ident && t.text(text) == name)
+                && toks.get(i + 2).is_some_and(|t| t.kind == K::Eq)
+            {
+                return true;
+            }
+        } else if kw == Keyword::Typedef {
+            let mut j = i + 1;
+            let (mut p, mut b, mut br) = (0i32, 0i32, 0i32);
+            while j < toks.len() {
+                let top = p == 0 && b == 0 && br == 0;
+                if top && matches!(toks[j].kind, K::Semi | K::Comma) {
+                    if j > i + 1 && toks[j - 1].kind == K::Ident && toks[j - 1].text(text) == name {
+                        return true;
+                    }
+                    if toks[j].kind == K::Semi {
+                        break;
+                    }
+                }
+                match toks[j].kind {
+                    K::LParen => p += 1,
+                    K::RParen => p = (p - 1).max(0),
+                    K::LBracket => b += 1,
+                    K::RBracket => b = (b - 1).max(0),
+                    K::LBrace => br += 1,
+                    K::RBrace => br = (br - 1).max(0),
+                    _ => {}
+                }
+                j += 1;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// `toks` split on commas outside any brackets (top-level angle brackets included).
+pub(crate) fn split_call_args(toks: &[Token]) -> Vec<&[Token]> {
+    let mut out = Vec::new();
+    let (mut paren, mut bracket, mut brace, mut angle, mut start) = (0i32, 0i32, 0i32, 0i32, 0);
     for (i, t) in toks.iter().enumerate() {
+        let top = paren == 0 && bracket == 0 && brace == 0;
         match t.kind {
-            K::LParen | K::LBracket | K::LBrace | K::Lt => depth += 1,
-            K::RParen | K::RBracket | K::RBrace | K::Gt => depth = (depth - 1).max(0),
-            K::Comma if depth == 0 => {
+            K::LParen => paren += 1,
+            K::RParen => paren = (paren - 1).max(0),
+            K::LBracket => bracket += 1,
+            K::RBracket => bracket = (bracket - 1).max(0),
+            K::LBrace => {
+                if top {
+                    angle = 0;
+                }
+                brace += 1;
+            }
+            K::RBrace => {
+                brace = (brace - 1).max(0);
+                if paren == 0 && bracket == 0 && brace == 0 {
+                    angle = 0;
+                }
+            }
+            K::Semi if top => angle = 0,
+            K::Lt if top => angle += 1,
+            K::Gt if top => angle = (angle - 1).max(0),
+            K::Comma if top && angle == 0 => {
                 out.push(&toks[start..i]);
                 start = i + 1;
             }
@@ -1339,7 +1745,7 @@ fn open_of(k: K) -> Option<K> {
 }
 
 /// Index of the token closing the group opened at `toks[i]`.
-pub(super) fn matching_fwd(toks: &[Token], i: usize) -> Option<usize> {
+pub(crate) fn matching_fwd(toks: &[Token], i: usize) -> Option<usize> {
     let open = toks[i].kind;
     let close = close_of(open)?;
     let mut depth = 0i32;
@@ -1357,7 +1763,7 @@ pub(super) fn matching_fwd(toks: &[Token], i: usize) -> Option<usize> {
 }
 
 /// Index of the token opening the group closed at `toks[i]`.
-fn matching_back(toks: &[Token], i: usize) -> Option<usize> {
+pub(crate) fn matching_back(toks: &[Token], i: usize) -> Option<usize> {
     let close = toks[i].kind;
     let open = open_of(close)?;
     let mut depth = 0i32;
@@ -1426,7 +1832,9 @@ fn trait_result(ty: &Ty) -> Option<Ty> {
         | "add_rvalue_reference" | "type_identity" | "identity" => 0,
         _ => return None,
     };
-    parse_ty(ty.args.get(pick)?)
+    let res = parse_ty(ty.args.get(pick)?)?;
+    note_uncertain();
+    Some(res)
 }
 
 /// The type written in `s`, e.g. `vector<Foo>`.
@@ -1521,7 +1929,12 @@ struct DeclScanCache {
     key: (u64, usize, usize, u32),
     scanned_up_to: usize,
     last_checked_start: u32,
-    by_name: std::collections::HashMap<String, Vec<usize>>,
+    block_stack: Vec<u32>,
+    block_end: Vec<usize>,
+    paren_depth: i32,
+    saw_semi_before_body: bool,
+    /// `(token_idx, enclosing_block_id, in_paren)` per identifier name.
+    by_name: std::collections::HashMap<String, Vec<(usize, u32, bool)>>,
 }
 
 std::thread_local! {
@@ -1559,6 +1972,9 @@ fn decl_at_index(toks: &[Token], text: &str, i: usize) -> Option<Decl> {
         return None;
     }
     if ty.head != "auto" {
+        if toks.get(i + 1).is_some_and(|n| n.kind == K::LBracket) {
+            note_uncertain();
+        }
         return Some(Decl::Ty(ty));
     }
     match toks.get(i + 1).map(|n| n.kind) {
@@ -1566,6 +1982,74 @@ fn decl_at_index(toks: &[Token], text: &str, i: usize) -> Option<Decl> {
         Some(K::Eq) => Some(Decl::Auto { decl: i, start: i + 2, end: init_end(toks, i + 2) }),
         _ => None,
     }
+}
+
+/// True if a declaration at `decl_idx` in `toks` is still in scope at the end of `toks`.
+/// Rejects declarations inside an already-closed `{ ... }` block, a finished lambda parameter
+/// list `[...](...){...}`, or a finished `if`/`for`/`while`/`switch`/`catch` header.
+fn decl_in_scope_at(toks: &[Token], text: &str, decl_idx: usize) -> bool {
+    let mut brace_depth = 0i32;
+    let mut paren_depth = 0i32;
+    let mut exited_paren = false;
+    let mut after_paren_depth = 0i32;
+    let mut entered_body = false;
+    let mut in_ctor_init = false;
+
+    for (offset, t) in toks[decl_idx + 1..].iter().enumerate() {
+        let j = decl_idx + 1 + offset;
+        match t.kind {
+            K::LBrace => {
+                if exited_paren && !in_ctor_init && brace_depth == 0 && after_paren_depth == 0 {
+                    entered_body = true;
+                }
+                brace_depth += 1;
+            }
+            K::RBrace => {
+                brace_depth -= 1;
+                if brace_depth < 0 {
+                    return false;
+                }
+                if exited_paren && entered_body && brace_depth == 0 && after_paren_depth == 0 {
+                    if toks.get(j + 1).is_some_and(|n| n.text(text) == "else") {
+                        entered_body = false;
+                    } else {
+                        return false;
+                    }
+                }
+            }
+            K::LParen => {
+                if exited_paren {
+                    after_paren_depth += 1;
+                } else {
+                    paren_depth += 1;
+                }
+            }
+            K::RParen => {
+                if exited_paren {
+                    if after_paren_depth > 0 {
+                        after_paren_depth -= 1;
+                    }
+                } else {
+                    paren_depth -= 1;
+                    if paren_depth < 0 {
+                        exited_paren = true;
+                    }
+                }
+            }
+            K::Colon if exited_paren && !entered_body && brace_depth == 0 && after_paren_depth == 0 => {
+                // Constructor member initializer list `S(T v) : m{1} { ... }`:
+                // `v` stays in scope for the entire constructor body.
+                in_ctor_init = true;
+            }
+            K::Semi if exited_paren && !in_ctor_init && brace_depth == 0 && after_paren_depth == 0 => {
+                if !toks.get(j + 1).is_some_and(|n| n.text(text) == "else") {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    true
 }
 
 /// Finds the nearest earlier declaration `Type [*&] name` of `name` in `toks`
@@ -1586,26 +2070,72 @@ fn declared_before(toks: &[Token], text: &str, name: &str, query_id: u64) -> Opt
         return DECL_SCAN_CACHE.with(|cell| {
             let mut st = cell.borrow_mut();
             let same_stream = st.key == key
-                && (st.scanned_up_to <= 1
+                && (st.scanned_up_to == 0
                     || toks.get(st.scanned_up_to - 1).map(|t| t.start) == Some(st.last_checked_start));
             if !same_stream {
                 st.key = key;
-                st.scanned_up_to = 1;
+                st.scanned_up_to = 0;
                 st.last_checked_start = 0;
+                st.block_stack.clear();
+                st.block_stack.push(0);
+                st.block_end.clear();
+                st.block_end.push(usize::MAX);
+                st.paren_depth = 0;
+                st.saw_semi_before_body = false;
                 st.by_name.clear();
             }
             if last > st.scanned_up_to {
                 for idx in st.scanned_up_to..last {
-                    if toks[idx].kind == K::Ident && is_decl_follower(toks[idx + 1].kind) {
-                        st.by_name.entry(toks[idx].text(text).to_owned()).or_default().push(idx);
+                    let t = &toks[idx];
+                    match t.kind {
+                        K::LBrace => {
+                            let id = st.block_end.len() as u32;
+                            st.block_end.push(usize::MAX);
+                            st.block_stack.push(id);
+                        }
+                        K::RBrace => {
+                            if st.block_stack.len() > 1 {
+                                let id = st.block_stack.pop().unwrap();
+                                st.block_end[id as usize] = idx;
+                            }
+                        }
+                        K::LParen => st.paren_depth += 1,
+                        K::RParen => st.paren_depth = (st.paren_depth - 1).max(0),
+                        K::Semi if st.block_end.len() == 1 && st.paren_depth == 0 => {
+                            st.saw_semi_before_body = true;
+                        }
+                        K::Ident if idx >= 1 && is_decl_follower(toks[idx + 1].kind) => {
+                            let block_id = *st.block_stack.last().unwrap_or(&0);
+                            let in_paren = st.paren_depth > 0;
+                            st.by_name.entry(t.text(text).to_owned()).or_default().push((idx, block_id, in_paren));
+                        }
+                        _ => {}
                     }
                 }
                 st.scanned_up_to = last;
                 st.last_checked_start = toks[last - 1].start;
             }
             let positions = st.by_name.get(name)?;
-            let cut = positions.partition_point(|&p| p < last);
-            for &idx in positions[..cut].iter().rev() {
+            let cut = positions.partition_point(|&(p, _, _)| p < last);
+            let last_closes_block = (last == st.scanned_up_to && toks[last].kind == K::RBrace && st.block_stack.len() > 1)
+                .then(|| *st.block_stack.last().unwrap());
+            for &(idx, block_id, in_paren) in positions[..cut].iter().rev() {
+                // O(1) check: if the enclosing `{ ... }` block closed before `toks.len()`, out of scope.
+                if st.block_end[block_id as usize] < toks.len() || last_closes_block == Some(block_id) {
+                    continue;
+                }
+                // For declarations inside `(...)`, verify the header scope hasn't ended.
+                // Fast O(1) path for the enclosing function's own parameter list (block 0 before body block 1).
+                if in_paren {
+                    let is_open_fn_param = block_id == 0
+                        && !st.saw_semi_before_body
+                        && st.block_end.len() > 1
+                        && st.block_end[1] >= toks.len()
+                        && last_closes_block != Some(1);
+                    if !is_open_fn_param && !decl_in_scope_at(toks, text, idx) {
+                        continue;
+                    }
+                }
                 if let Some(d) = decl_at_index(toks, text, idx) {
                     return Some(d);
                 }
@@ -1620,6 +2150,9 @@ fn declared_before(toks: &[Token], text: &str, name: &str, query_id: u64) -> Opt
         }
         let follows = toks.get(i + 1).is_none_or(|n| is_decl_follower(n.kind));
         if !follows {
+            continue;
+        }
+        if !decl_in_scope_at(toks, text, i) {
             continue;
         }
         if let Some(d) = decl_at_index(toks, text, i) {

@@ -11,24 +11,83 @@ fn kind_matches(kind: &str, filter: &str) -> bool {
     kind == filter || (!filter.is_empty() && kind.strip_prefix(filter).is_some_and(|r| r.starts_with('.')))
 }
 
+fn action_with_edit(title: &str, kind: &str, edit: Value, focus: Option<Value>) -> Value {
+    let mut obj = Map::new();
+    obj.insert("title".to_string(), json!(title));
+    obj.insert("kind".to_string(), json!(kind));
+    obj.insert("edit".to_string(), edit);
+    if let Some(f) = focus {
+        obj.insert("focus".to_string(), f);
+    }
+    Value::Object(obj)
+}
+
 impl Server {
-    /// A `WorkspaceEdit` that inserts each of `inserts`; `None` when an edit in flight covers an insertion point.
-    fn insertion_edit(&self, inserts: &[Insertion]) -> Option<Value> {
-        self.implementation_edit(&Implementation { title: String::new(), inserts: inserts.iter().map(|i| Insertion { file: i.file, offset: i.offset, text: i.text.clone() }).collect(), replaces: Vec::new() })
+    /// Builds a `WorkspaceEdit` from per-file `(path, edits)` entries, emitting versioned
+    /// `documentChanges` when the client advertises `workspace.workspaceEdit.documentChanges`.
+    pub(in crate::lsp) fn workspace_edit_from_files(&self, files: Vec<(String, Vec<Value>)>) -> Value {
+        if self.caps.workspace_edit_document_changes {
+            let doc_changes: Vec<Value> = files
+                .into_iter()
+                .map(|(path, edits)| {
+                    let version = self.docs.get(&crate::lsp::path_key(&path)).and_then(|d| d.version);
+                    json!({
+                        "textDocument": {"uri": path_to_uri(&path), "version": version},
+                        "edits": edits,
+                    })
+                })
+                .collect();
+            json!({"documentChanges": doc_changes})
+        } else {
+            let mut changes: Map<String, Value> = Map::new();
+            for (path, edits) in files {
+                changes.insert(path_to_uri(&path), Value::Array(edits));
+            }
+            json!({"changes": changes})
+        }
     }
 
-    /// A `WorkspaceEdit` for every insertion and replacement of `imp`; `None` when an edit in flight covers one.
-    fn implementation_edit(&self, imp: &Implementation) -> Option<Value> {
+    /// A `WorkspaceEdit` that inserts each of `inserts`; `None` when an edit in flight covers an insertion point.
+    fn insertion_edit(&self, inserts: &[Insertion]) -> Option<(Value, Option<Value>)> {
+        self.implementation_edit(&Implementation {
+            title: String::new(),
+            inserts: inserts.iter().map(|i| Insertion { file: i.file, offset: i.offset, text: i.text.clone() }).collect(),
+            replaces: Vec::new(),
+            focus: None,
+        })
+    }
+
+    /// A `WorkspaceEdit` and optional `focus` object for every insertion and replacement of `imp`.
+    fn implementation_edit(&self, imp: &Implementation) -> Option<(Value, Option<Value>)> {
         let idx = self.index.as_ref()?;
-        let mut changes: Map<String, Value> = Map::new();
-        let edits = imp.inserts.iter().map(|i| (i.file, i.offset, i.offset, &i.text)).chain(imp.replaces.iter().map(|r| (r.file, r.start, r.end, &r.text)));
+        let mut by_file: Vec<(usize, String, Vec<Value>)> = Vec::new();
+        let edits = imp
+            .inserts
+            .iter()
+            .map(|i| (i.file, i.offset, i.offset, &i.text))
+            .chain(imp.replaces.iter().map(|r| (r.file, r.start, r.end, &r.text)));
         for (file, start, end, text) in edits {
             let path = &idx.files[file].path;
             let range = self.now(path)?.range(start, end)?;
-            let list = changes.entry(path_to_uri(path)).or_insert_with(|| json!([]));
-            list.as_array_mut()?.push(json!({"range": range, "newText": text}));
+            let edit_json = json!({"range": range, "newText": text});
+            if let Some(entry) = by_file.iter_mut().find(|(f, _, _)| *f == file) {
+                entry.2.push(edit_json);
+            } else {
+                by_file.push((file, path.clone(), vec![edit_json]));
+            }
         }
-        Some(json!({"changes": changes}))
+        let focus = imp.focus.and_then(|f| {
+            let entry = by_file.iter().find(|(file, _, _)| *file == f.file)?;
+            (f.edit_index < entry.2.len()).then(|| {
+                json!({
+                    "uri": path_to_uri(&entry.1),
+                    "editIndex": f.edit_index,
+                    "utf8Offset": f.utf8_offset,
+                })
+            })
+        });
+        let files: Vec<(String, Vec<Value>)> = by_file.into_iter().map(|(_, p, e)| (p, e)).collect();
+        Some((self.workspace_edit_from_files(files), focus))
     }
 
     pub(in crate::lsp) fn code_actions(&self, params: &Value) -> Option<Value> {
@@ -152,72 +211,72 @@ impl Server {
         } else {
             if wants("refactor.rewrite") {
                 if let Some(imp) = q.implementation_at(&path, off)
-                    && let Some(edit) = self.insertion_edit(&imp.inserts)
+                    && let Some((edit, focus)) = self.implementation_edit(&imp)
                 {
-                    actions.push(json!({"title": imp.title, "kind": "refactor.rewrite", "edit": edit}));
+                    actions.push(action_with_edit(&imp.title, "refactor.rewrite", edit, focus));
                 }
                 if let Some(imp) = q.override_pure_at(&path, off)
-                    && let Some(edit) = self.insertion_edit(&imp.inserts)
+                    && let Some((edit, focus)) = self.implementation_edit(&imp)
                 {
-                    actions.push(json!({"title": imp.title, "kind": "refactor.rewrite", "edit": edit}));
+                    actions.push(action_with_edit(&imp.title, "refactor.rewrite", edit, focus));
                 }
                 if let Some(imp) = q.override_pure_inline_at(&path, off)
-                    && let Some(edit) = self.insertion_edit(&imp.inserts)
+                    && let Some((edit, focus)) = self.implementation_edit(&imp)
                 {
-                    actions.push(json!({"title": imp.title, "kind": "refactor.rewrite", "edit": edit}));
+                    actions.push(action_with_edit(&imp.title, "refactor.rewrite", edit, focus));
                 }
                 if let Some(imp) = q.override_pure_out_of_line_at(&path, off)
-                    && let Some(edit) = self.insertion_edit(&imp.inserts)
+                    && let Some((edit, focus)) = self.implementation_edit(&imp)
                 {
-                    actions.push(json!({"title": imp.title, "kind": "refactor.rewrite", "edit": edit}));
+                    actions.push(action_with_edit(&imp.title, "refactor.rewrite", edit, focus));
                 }
                 for imp in q.override_virtuals_at(&path, off) {
-                    if let Some(edit) = self.insertion_edit(&imp.inserts) {
-                        actions.push(json!({"title": imp.title, "kind": "refactor.rewrite", "edit": edit}));
+                    if let Some((edit, focus)) = self.implementation_edit(&imp) {
+                        actions.push(action_with_edit(&imp.title, "refactor.rewrite", edit, focus));
                     }
                 }
                 if let Some(imp) = q.move_definition_at(&path, off)
-                    && let Some(edit) = self.implementation_edit(&imp)
+                    && let Some((edit, focus)) = self.implementation_edit(&imp)
                 {
-                    actions.push(json!({"title": imp.title, "kind": "refactor.rewrite", "edit": edit}));
+                    actions.push(action_with_edit(&imp.title, "refactor.rewrite", edit, focus));
                 }
                 if let Some(imp) = q.expand_macro_at(&path, text.as_str(), off)
-                    && let Some(edit) = self.implementation_edit(&imp)
+                    && let Some((edit, focus)) = self.implementation_edit(&imp)
                 {
-                    actions.push(json!({"title": imp.title, "kind": "refactor.rewrite", "edit": edit}));
+                    actions.push(action_with_edit(&imp.title, "refactor.rewrite", edit, focus));
                 }
                 if let Some(imp) = q.fill_switch_cases_at(&path, text.as_str(), off)
-                    && let Some(edit) = self.implementation_edit(&imp)
+                    && let Some((edit, focus)) = self.implementation_edit(&imp)
                 {
-                    actions.push(json!({"title": imp.title, "kind": "refactor.rewrite", "edit": edit}));
+                    actions.push(action_with_edit(&imp.title, "refactor.rewrite", edit, focus));
                 }
                 if let Some(imp) = q.generate_ctor_at(&path, off)
-                    && let Some(edit) = self.implementation_edit(&imp)
+                    && let Some((edit, focus)) = self.implementation_edit(&imp)
                 {
-                    actions.push(json!({"title": imp.title, "kind": "refactor.rewrite", "edit": edit}));
+                    actions.push(action_with_edit(&imp.title, "refactor.rewrite", edit, focus));
                 }
                 if let Some(imp) = q.generate_accessors_at(&path, off)
-                    && let Some(edit) = self.implementation_edit(&imp)
+                    && let Some((edit, focus)) = self.implementation_edit(&imp)
                 {
-                    actions.push(json!({"title": imp.title, "kind": "refactor.rewrite", "edit": edit}));
+                    actions.push(action_with_edit(&imp.title, "refactor.rewrite", edit, focus));
                 }
                 if let Some(imp) = q.declare_in_header_at(&path, off)
-                    && let Some(edit) = self.implementation_edit(&imp)
+                    && let Some((edit, focus)) = self.implementation_edit(&imp)
                 {
-                    actions.push(json!({"title": imp.title, "kind": "refactor.rewrite", "edit": edit}));
+                    actions.push(action_with_edit(&imp.title, "refactor.rewrite", edit, focus));
                 }
                 if let Some(imp) = q.replace_auto_at(&path, text.as_str(), off)
-                    && let Some(edit) = self.implementation_edit(&imp)
+                    && let Some((edit, focus)) = self.implementation_edit(&imp)
                 {
-                    actions.push(json!({"title": imp.title, "kind": "refactor.rewrite", "edit": edit}));
+                    actions.push(action_with_edit(&imp.title, "refactor.rewrite", edit, focus));
                 }
             }
             if wants("quickfix") {
                 for fix in q.include_fixes_at(&path, text.as_str(), off) {
                     let ins = [Insertion { file: fix.file, offset: fix.offset, text: fix.text }];
-                    if let Some(edit) = self.insertion_edit(&ins) {
+                    if let Some((edit, focus)) = self.insertion_edit(&ins) {
                         let (open, close) = if fix.angle { ('<', '>') } else { ('"', '"') };
-                        actions.push(json!({"title": format!("Add #include {open}{}{close}", fix.spelling), "kind": "quickfix", "edit": edit}));
+                        actions.push(action_with_edit(&format!("Add #include {open}{}{close}", fix.spelling), "quickfix", edit, focus));
                     }
                 }
             }
@@ -225,7 +284,7 @@ impl Server {
         Some(Value::Array(actions))
     }
 
-    fn resolve_code_action_edit(&self, data: &Value, expected_title: Option<&str>) -> Option<Value> {
+    fn resolve_code_action_edit(&self, data: &Value, expected_title: Option<&str>) -> Option<(Value, Option<Value>)> {
         let idx = self.index.as_ref()?;
         let action = data["action"].as_str()?;
         let overlay = Overlay(&self.docs, self.index.as_ref());
@@ -236,25 +295,25 @@ impl Server {
                 let at = json!({"textDocument": {"uri": data["uri"]}, "position": data["position"]});
                 let (path, _, off) = self.cursor(&at)?;
                 let imp = q.implementation_at(&path, off)?;
-                title_ok(&imp.title).then(|| self.insertion_edit(&imp.inserts))?
+                title_ok(&imp.title).then(|| self.implementation_edit(&imp))?
             }
             "overridePure" => {
                 let at = json!({"textDocument": {"uri": data["uri"]}, "position": data["position"]});
                 let (path, _, off) = self.cursor(&at)?;
                 let imp = q.override_pure_at(&path, off)?;
-                title_ok(&imp.title).then(|| self.insertion_edit(&imp.inserts))?
+                title_ok(&imp.title).then(|| self.implementation_edit(&imp))?
             }
             "overridePureInline" => {
                 let at = json!({"textDocument": {"uri": data["uri"]}, "position": data["position"]});
                 let (path, _, off) = self.cursor(&at)?;
                 let imp = q.override_pure_inline_at(&path, off)?;
-                title_ok(&imp.title).then(|| self.insertion_edit(&imp.inserts))?
+                title_ok(&imp.title).then(|| self.implementation_edit(&imp))?
             }
             "overridePureOutOfLine" => {
                 let at = json!({"textDocument": {"uri": data["uri"]}, "position": data["position"]});
                 let (path, _, off) = self.cursor(&at)?;
                 let imp = q.override_pure_out_of_line_at(&path, off)?;
-                title_ok(&imp.title).then(|| self.insertion_edit(&imp.inserts))?
+                title_ok(&imp.title).then(|| self.implementation_edit(&imp))?
             }
             "overrideVirtual" => {
                 let at = json!({"textDocument": {"uri": data["uri"]}, "position": data["position"]});
@@ -262,7 +321,7 @@ impl Server {
                 let method_id = data["methodId"].as_u64()? as u32;
                 let inline = data["inline"].as_bool()?;
                 let imp = q.override_virtual_by_id(&path, off, method_id, inline)?;
-                title_ok(&imp.title).then(|| self.insertion_edit(&imp.inserts))?
+                title_ok(&imp.title).then(|| self.implementation_edit(&imp))?
             }
             "moveDefinition" => {
                 let at = json!({"textDocument": {"uri": data["uri"]}, "position": data["position"]});
@@ -325,10 +384,13 @@ impl Server {
         }
         let mut resolved = params.clone();
         if let Some(data) = params.get("data")
-            && let Some(edit) = self.resolve_code_action_edit(data, params["title"].as_str())
+            && let Some((edit, focus)) = self.resolve_code_action_edit(data, params["title"].as_str())
             && let Some(obj) = resolved.as_object_mut()
         {
             obj.insert("edit".to_string(), edit);
+            if let Some(f) = focus {
+                obj.insert("focus".to_string(), f);
+            }
         }
         Some(resolved)
     }
