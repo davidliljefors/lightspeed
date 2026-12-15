@@ -92,9 +92,11 @@ struct Overlay<'a>(&'a HashMap<u64, Doc>, Option<&'a Index>);
 
 impl TextSource for Overlay<'_> {
     fn text(&self, path: &str) -> Option<Text> {
-        match self.0.get(&path_key(path)) {
+        let key = path_key(path);
+        match self.0.get(&key) {
             Some(d) => Some(Text::Shared(d.seen().clone())),
             None => match self.1 {
+                Some(idx) if idx.overlay.is_deleted_key(key) => None,
                 Some(idx) => idx.texts.text(path),
                 None => DiskText.text(path),
             },
@@ -102,8 +104,10 @@ impl TextSource for Overlay<'_> {
     }
 
     fn text_checked(&self, path: &str) -> Option<Text> {
-        match (self.0.get(&path_key(path)), self.1) {
+        let key = path_key(path);
+        match (self.0.get(&key), self.1) {
             (Some(d), _) => Some(Text::Shared(d.seen().clone())),
+            (None, Some(idx)) if idx.overlay.is_deleted_key(key) => None,
             (None, Some(idx)) => idx.texts.text_checked(path),
             (None, None) => DiskText.text(path),
         }
@@ -349,6 +353,10 @@ pub struct Server {
     partial_min_tus: usize,
     /// Open document paths shared with the background startup indexer so it can build a partial index.
     startup_open: Arc<std::sync::Mutex<HashMap<u64, String>>>,
+    /// Shared in-memory overlay of open buffers and virtual deletions for `OverlayFs`.
+    overlay: Arc<crate::pp::vfs::OverlayStore>,
+    /// Active virtual deletion tombstones (`path_key` -> normalized path) from `lightspeed/setOverlayDeletions`.
+    tombstones: HashMap<u64, String>,
     docs: HashMap<u64, Doc>,
     fs_dirty: HashSet<String>,
     /// Disk changes observed while a background build is in flight, replayed when the full index lands.
@@ -401,6 +409,8 @@ impl Server {
             partial_index: false,
             partial_min_tus: PARTIAL_MIN_TUS,
             startup_open: Arc::default(),
+            overlay: Arc::new(crate::pp::vfs::OverlayStore::new()),
+            tombstones: HashMap::new(),
             docs: HashMap::new(),
             fs_dirty: HashSet::new(),
             fs_dirty_during_build: HashSet::new(),

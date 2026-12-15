@@ -132,7 +132,7 @@ fn methods_ctors_dtors_virtuals() {
 #[test]
 fn function_bodies_are_opaque_and_not_scanned() {
     let p = parse_src("void f() { class Local {}; int x = 1; if (x) { y(); } } int after;");
-    assert_eq!(p.dump(), ["Function f", "Variable after"]);
+    assert_eq!(p.dump(), ["Function f", "Class f::Local", "Variable after"]);
     assert_eq!(p.opaque_text(OpaqueKind::Body), ["{ class Local { } ; int x = 1 ; if ( x ) { y ( ) ; } }"]);
 }
 
@@ -393,3 +393,32 @@ fn eastl_style_code() {
     assert_eq!(p.kind("eastl::vector::vector"), SymbolKind::Constructor);
     assert_eq!(p.db.symbol(p.find("eastl::vector::mpBegin")).access, Access::Protected);
 }
+
+#[test]
+fn function_local_record_body_scan_edge_cases() {
+    let p = parse_src(
+        "struct Foo { int v; };\n\
+         void f() {\n\
+             enum class E { A, B };\n\
+             struct Foo x{1};\n\
+             struct { int z; } s;\n\
+             if (true) {\n\
+                 struct Local {\n\
+                     int weight;\n\
+                     bool operator()(int a, int b) const { return a < b; }\n\
+                 };\n\
+             }\n\
+         }\n",
+    );
+    let names = p.dump();
+    assert!(names.contains(&"Struct f::Local".to_string()), "{names:?}");
+    assert!(names.contains(&"Field f::Local::weight".to_string()), "{names:?}");
+    assert!(names.contains(&"Method f::Local::operator()".to_string()), "{names:?}");
+    assert!(!names.iter().any(|n| n.contains("f::E")), "enum class misparsed: {names:?}");
+    assert!(!names.iter().any(|n| n.contains("f::Foo") || n.contains("f::x")), "struct Foo x{{1}} misparsed: {names:?}");
+    assert!(!names.iter().any(|n| n.contains("f::z") || n.contains("f::s")), "anonymous struct misparsed: {names:?}");
+    // Only the outer function f should emit an OpaqueKind::Body (no nested Body for Local::operator()).
+    let bodies: Vec<_> = p.res.opaque.iter().filter(|o| o.kind == OpaqueKind::Body).collect();
+    assert_eq!(bodies.len(), 1, "expected 1 OpaqueKind::Body, got {}", bodies.len());
+}
+

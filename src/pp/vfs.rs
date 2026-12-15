@@ -25,6 +25,24 @@ pub trait FileProvider: Sync {
     fn load(&self, path: &str) -> Option<SourceFile>;
 }
 
+impl<T: FileProvider + ?Sized> FileProvider for &T {
+    fn exists(&self, path: &str) -> bool {
+        (**self).exists(path)
+    }
+
+    fn exists_keyed(&self, path: &str, key: u64) -> bool {
+        (**self).exists_keyed(path, key)
+    }
+
+    fn dir_filter(&self, dir: &str) -> Option<DirFilter> {
+        (**self).dir_filter(dir)
+    }
+
+    fn load(&self, path: &str) -> Option<SourceFile> {
+        (**self).load(path)
+    }
+}
+
 /// Handle to a cached directory's direct child entry set (files and subdirs).
 #[derive(Clone)]
 pub struct DirFilter(std::sync::Arc<std::sync::OnceLock<dir_cache::Dir>>);
@@ -88,6 +106,225 @@ impl FileProvider for DiskFs {
 
     fn load(&self, path: &str) -> Option<SourceFile> {
         SourceFile::load(path).ok()
+    }
+}
+
+/// Entry in [`OverlayStore`]: either an in-memory buffer shadowing disk or a
+/// virtual deletion (tombstone) hiding an existing disk file.
+#[derive(Clone, Debug)]
+pub enum OverlayEntry {
+    Text(std::sync::Arc<str>),
+    Deleted,
+}
+
+/// Shared in-memory overlay of unsaved editor buffers and virtual deletions
+/// layered over [`DiskFs`]. When empty, `has_entries` short-circuits all locks.
+#[derive(Debug)]
+pub struct OverlayStore {
+    has_entries: std::sync::atomic::AtomicBool,
+    entries: std::sync::RwLock<hashbrown::HashMap<u64, OverlayEntry, rustc_hash::FxBuildHasher>>,
+    dir_counts: std::sync::RwLock<hashbrown::HashMap<u64, u32, rustc_hash::FxBuildHasher>>,
+}
+
+impl Default for OverlayStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn for_each_parent_dir(path: &str, mut f: impl FnMut(&str)) {
+    let mut cur = path;
+    let mut any = false;
+    while let Some(i) = cur.rfind('/') {
+        any = true;
+        let parent = if i == 0 { "/" } else { &cur[..i] };
+        f(parent);
+        if i == 0 {
+            break;
+        }
+        cur = parent;
+    }
+    if !any {
+        f(".");
+    }
+}
+
+impl OverlayStore {
+    pub fn new() -> Self {
+        Self {
+            has_entries: std::sync::atomic::AtomicBool::new(false),
+            entries: std::sync::RwLock::new(hashbrown::HashMap::with_hasher(rustc_hash::FxBuildHasher)),
+            dir_counts: std::sync::RwLock::new(hashbrown::HashMap::with_hasher(rustc_hash::FxBuildHasher)),
+        }
+    }
+
+    #[inline]
+    pub fn has_entries(&self) -> bool {
+        self.has_entries.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn insert_entry(&self, path: &str, entry: OverlayEntry) {
+        let mut owned;
+        let p = if needs_normalize(path) {
+            owned = path.to_owned();
+            normalize_path(&mut owned);
+            owned.as_str()
+        } else {
+            path
+        };
+        let key = path_key(p);
+        let mut entries = self.entries.write().unwrap();
+        let was_absent = entries.insert(key, entry).is_none();
+        if was_absent {
+            let mut dirs = self.dir_counts.write().unwrap();
+            let mut dir_changed = false;
+            for_each_parent_dir(p, |dir| {
+                let c = dirs.entry(path_key(dir)).or_insert(0);
+                if *c == 0 {
+                    dir_changed = true;
+                }
+                *c += 1;
+            });
+            drop(dirs);
+            self.has_entries.store(true, std::sync::atomic::Ordering::Release);
+            if dir_changed {
+                dir_cache::bump_generation();
+            }
+        }
+    }
+
+    pub fn put(&self, path: &str, text: std::sync::Arc<str>) {
+        self.insert_entry(path, OverlayEntry::Text(text));
+    }
+
+    pub fn delete(&self, path: &str) {
+        self.insert_entry(path, OverlayEntry::Deleted);
+    }
+
+    pub fn remove(&self, path: &str) -> bool {
+        if !self.has_entries() {
+            return false;
+        }
+        let mut owned;
+        let p = if needs_normalize(path) {
+            owned = path.to_owned();
+            normalize_path(&mut owned);
+            owned.as_str()
+        } else {
+            path
+        };
+        let key = path_key(p);
+        let mut entries = self.entries.write().unwrap();
+        if entries.remove(&key).is_none() {
+            return false;
+        }
+        let mut dirs = self.dir_counts.write().unwrap();
+        let mut dir_changed = false;
+        for_each_parent_dir(p, |dir| {
+            let dk = path_key(dir);
+            if let Some(c) = dirs.get_mut(&dk) {
+                *c -= 1;
+                if *c == 0 {
+                    dirs.remove(&dk);
+                    dir_changed = true;
+                }
+            }
+        });
+        drop(dirs);
+        if entries.is_empty() {
+            self.has_entries.store(false, std::sync::atomic::Ordering::Release);
+        }
+        drop(entries);
+        if dir_changed {
+            dir_cache::bump_generation();
+        }
+        true
+    }
+
+    pub fn get(&self, path: &str) -> Option<OverlayEntry> {
+        if !self.has_entries() {
+            return None;
+        }
+        let key = if needs_normalize(path) {
+            let mut p = path.to_owned();
+            normalize_path(&mut p);
+            path_key(&p)
+        } else {
+            path_key(path)
+        };
+        self.entries.read().unwrap().get(&key).cloned()
+    }
+
+    pub fn is_deleted_key(&self, key: u64) -> bool {
+        if !self.has_entries() {
+            return false;
+        }
+        matches!(self.entries.read().unwrap().get(&key), Some(OverlayEntry::Deleted))
+    }
+
+    pub fn is_deleted(&self, path: &str) -> bool {
+        if !self.has_entries() {
+            return false;
+        }
+        let key = if needs_normalize(path) {
+            let mut p = path.to_owned();
+            normalize_path(&mut p);
+            path_key(&p)
+        } else {
+            path_key(path)
+        };
+        self.is_deleted_key(key)
+    }
+}
+
+/// [`FileProvider`] that layers an [`OverlayStore`] over [`DiskFs`].
+#[derive(Clone, Debug)]
+pub struct OverlayFs(std::sync::Arc<OverlayStore>);
+
+impl OverlayFs {
+    pub fn new(store: std::sync::Arc<OverlayStore>) -> Self {
+        Self(store)
+    }
+}
+
+impl FileProvider for OverlayFs {
+    fn exists(&self, path: &str) -> bool {
+        self.exists_keyed(path, path_key(path))
+    }
+
+    fn exists_keyed(&self, path: &str, key: u64) -> bool {
+        if !self.0.has_entries() {
+            return DiskFs.exists_keyed(path, key);
+        }
+        let hit = self.0.entries.read().unwrap().get(&key).map(|e| matches!(e, OverlayEntry::Text(_)));
+        match hit {
+            Some(exists) => exists,
+            None => DiskFs.exists_keyed(path, key),
+        }
+    }
+
+    fn dir_filter(&self, dir: &str) -> Option<DirFilter> {
+        if self.0.has_entries() {
+            let d = if dir.len() > 1 { dir.trim_end_matches('/') } else { dir };
+            let key = path_key(d);
+            if self.0.dir_counts.read().unwrap().contains_key(&key) {
+                return None;
+            }
+        }
+        DiskFs.dir_filter(dir)
+    }
+
+    fn load(&self, path: &str) -> Option<SourceFile> {
+        if !self.0.has_entries() {
+            return DiskFs.load(path);
+        }
+        let key = path_key(path);
+        let entry = self.0.entries.read().unwrap().get(&key).cloned();
+        match entry {
+            Some(OverlayEntry::Text(t)) => Some(SourceFile::from_arc(t)),
+            Some(OverlayEntry::Deleted) => None,
+            None => DiskFs.load(path),
+        }
     }
 }
 
@@ -184,6 +421,10 @@ mod dir_cache {
 
     pub fn generation() -> u64 {
         GEN.load(Ordering::Acquire)
+    }
+
+    pub fn bump_generation() {
+        GEN.fetch_add(1, Ordering::Release);
     }
 
     fn shards() -> &'static [Shard; SHARDS] {

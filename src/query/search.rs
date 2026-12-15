@@ -106,6 +106,7 @@ impl Query<'_> {
 
         let live = |s: SymbolId| !db.symbol(s).flags.contains(SymbolFlags::DEAD);
         let mut out = Vec::new();
+        let mut local_out = Vec::new();
         let mut container = String::new();
         'names: for (idx_n, (score, mask, name)) in names.into_iter().enumerate() {
             if idx_n & 63 == 0 && self.cancelled() {
@@ -138,11 +139,20 @@ impl Query<'_> {
             }
             batch.sort_by_key(|&(sc, s)| (std::cmp::Reverse(sc), s));
             for (_, s) in batch {
-                out.push(s);
-                if out.len() >= limit {
-                    break 'names;
+                if db.is_function_local(s) {
+                    if local_out.len() < limit {
+                        local_out.push(s);
+                    }
+                } else {
+                    out.push(s);
+                    if out.len() >= limit {
+                        break 'names;
+                    }
                 }
             }
+        }
+        if out.len() < limit {
+            out.extend(local_out.into_iter().take(limit - out.len()));
         }
         out
     }

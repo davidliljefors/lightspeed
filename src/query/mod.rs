@@ -369,7 +369,7 @@ impl<'a> Query<'a> {
             if db.symbol(x).kind.is_scope() {
                 out.push(x);
             }
-            cur = db.symbol(x).parent;
+            cur = db.symbol(x).parent.map(|p| hier.canonical(p));
         }
         out
     }

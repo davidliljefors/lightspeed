@@ -350,7 +350,7 @@ impl Query<'_> {
         }
 
         let scopes = self.scopes_at(self.idx.file_index(path), scope_offset);
-        let cx = Cx { path, text, scopes: &scopes };
+        let cx = Cx { path, text, scopes: &scopes, offset: scope_offset };
         let typed: Vec<Option<Ty>> = done.iter().map(|&(a, b)| if a < b { self.expr_ty(&cx, &toks[..a], &toks[a..b], 1) } else { None }).collect();
 
         let mut overloads: Vec<Overload> = Vec::new();

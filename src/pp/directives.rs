@@ -58,7 +58,7 @@ pub(super) fn compact_directives(src: &str, toks: &[Token], text: &mut String, o
     lex_into(text, out);
 }
 
-impl<P: FileProvider> Preprocessor<'_, P> {
+impl<P: FileProvider> Preprocessor<P> {
     /// Header mode: only directives matter, everything else is skipped.
     pub(super) fn scan_directives(&mut self, inp: &mut Input<'_>, out: &mut PpOutput) {
         while let Some(&t) = inp.toks.get(inp.pos) {

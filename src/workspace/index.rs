@@ -18,13 +18,11 @@ use crate::base::hash::hash_bytes;
 use crate::hierarchy::Hierarchy;
 use crate::lexer::{Token, TokenKind, lex_into};
 use crate::parser::{ParseOutput, parse};
-use crate::pp::vfs::{DiskFs, normalize_path, path_key};
+use crate::pp::vfs::{FileProvider, OverlayEntry, OverlayFs, OverlayStore, normalize_path, path_key};
 use crate::pp::{IncludeContext, PpConfig, PpOutput, Preprocessor};
 use crate::base::source::SourceFile;
 use crate::store::{self, CacheConfig, Probe, RecSrc, RecordParts, Snapshot};
 use crate::symbols::{SymbolDb, SymbolId};
-
-static DISK: DiskFs = DiskFs;
 
 /// Live indexing progress, readable from another thread while [`Index::build_with`] runs.
 /// `total` grows as `#include`d headers are discovered.
@@ -291,7 +289,7 @@ impl Analysis {
 
 /// Per-thread analysis state. Nothing here is shared between workers.
 struct Worker {
-    pp: Preprocessor<'static, DiskFs>,
+    pp: Preprocessor<OverlayFs>,
     out: PpOutput,
     pres: ParseOutput,
     toks: Vec<Token>,
@@ -338,8 +336,8 @@ impl Drop for Worker {
 }
 
 impl Worker {
-    fn new(shared: &std::sync::Arc<crate::pp::SharedHeaders>) -> Self {
-        let mut pp = Preprocessor::new(&DISK, PpConfig::default());
+    fn new(shared: &std::sync::Arc<crate::pp::SharedHeaders>, overlay: &std::sync::Arc<OverlayStore>) -> Self {
+        let mut pp = Preprocessor::new(OverlayFs::new(overlay.clone()), PpConfig::default());
         pp.set_shared(shared.clone());
         Self {
             pp,
@@ -591,6 +589,7 @@ pub struct Index {
     by_path: HashMap<u64, u32, FxBuildHasher>,
     worker: Worker,
     pub(crate) shared: std::sync::Arc<crate::pp::SharedHeaders>,
+    pub(crate) overlay: std::sync::Arc<OverlayStore>,
     scope_cache: std::sync::RwLock<std::collections::HashMap<usize, std::sync::Arc<crate::scope_decls::ScopeDecls>>>,
     reach_cache: std::sync::RwLock<std::collections::HashMap<usize, std::sync::Arc<hashbrown::HashSet<u32, FxBuildHasher>>>>,
     pub(crate) param_cache: crate::query::types::ParamCache,
@@ -630,15 +629,20 @@ impl Drop for Index {
 
 impl Index {
     pub fn empty(cdb: CompileDb, cfg: IndexConfig) -> Self {
+        Self::empty_with_overlay(cdb, cfg, std::sync::Arc::new(OverlayStore::new()))
+    }
+
+    pub fn empty_with_overlay(cdb: CompileDb, cfg: IndexConfig, overlay: std::sync::Arc<OverlayStore>) -> Self {
         static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let mut db = SymbolDb::new();
         let hier = Hierarchy::build(&mut db);
         let generation = GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         let shared = std::sync::Arc::new(crate::pp::SharedHeaders::default());
-        let mut worker = Worker::new(&shared);
+        let mut worker = Worker::new(&shared, &overlay);
         worker.pp.set_snapshotting(true);
         Self {
             shared,
+            overlay,
             scope_cache: Default::default(),
             reach_cache: Default::default(),
             param_cache: Default::default(),
@@ -831,8 +835,18 @@ impl Index {
 
     /// [`Self::build`] that publishes how many files are done out of those known so far.
     pub fn build_with(cdb: CompileDb, cfg: IndexConfig, progress: Option<&Progress>) -> Self {
+        Self::build_with_overlay(cdb, cfg, progress, std::sync::Arc::new(OverlayStore::new()))
+    }
+
+    /// [`Self::build_with`] backed by a shared [`OverlayStore`].
+    pub fn build_with_overlay(
+        cdb: CompileDb,
+        cfg: IndexConfig,
+        progress: Option<&Progress>,
+        overlay: std::sync::Arc<OverlayStore>,
+    ) -> Self {
         use std::sync::atomic::Ordering::Relaxed;
-        let mut idx = Self::empty(cdb, cfg);
+        let mut idx = Self::empty_with_overlay(cdb, cfg, overlay);
         // Bulk build: skip per-file patching; one flush builds the indexes and hierarchy.
         idx.dirty = true;
         idx.bulk = true;
@@ -881,6 +895,7 @@ impl Index {
         let default_fp = idx.default_fp;
         let generation = idx.generation;
         let shared = idx.shared.clone();
+        let overlay = idx.overlay.clone();
         let caching = cache_cfg.is_some();
         let snap = snapshot.as_ref();
 
@@ -902,7 +917,7 @@ impl Index {
                         let w = match slot.as_mut() {
                             Some((g, w)) if *g == generation => w,
                             _ => {
-                                *slot = Some((generation, Worker::new(&shared)));
+                                *slot = Some((generation, Worker::new(&shared, &overlay)));
                                 &mut slot.as_mut().unwrap().1
                             }
                         };
@@ -1087,7 +1102,7 @@ impl Index {
                 let mut queue = std::collections::VecDeque::from(jobs);
                 loop {
                     while let Some(job) = queue.pop_front() {
-                        let res = analyze_one(&job, &cdb_ro, &flag_fps_ro, default_fp, generation, &shared, snap, caching, progress);
+                        let res = analyze_one(&job, &cdb_ro, &flag_fps_ro, default_fp, generation, &shared, &overlay, snap, caching, progress);
                         for h in collect_result(&mut idx, &mut cstats, &mut recs, &mut spill, &mut spill_failed, &mut seen, &mut deferred, &mut context_map, &mut completed, job, res) {
                             queue.push_back(h);
                         }
@@ -1124,6 +1139,7 @@ impl Index {
                         let cdb = &cdb_ro;
                         let fps = &flag_fps_ro;
                         let sh = &shared;
+                        let ov = &overlay;
                         s.spawn(move |_| {
                             loop {
                                 let job = {
@@ -1139,7 +1155,7 @@ impl Index {
                                     }
                                 };
                                 let Some(j) = job else { break };
-                                let res = analyze_one(&j, cdb, fps, default_fp, generation, sh, snap, caching, progress);
+                                let res = analyze_one(&j, cdb, fps, default_fp, generation, sh, ov, snap, caching, progress);
                                 if tx.send((j, res)).is_err() {
                                     break;
                                 }
@@ -1528,11 +1544,23 @@ impl Index {
             if self.by_path.get(&key).is_some_and(|&i| self.files[i as usize].alive) {
                 continue;
             }
-            let Ok(sf) = SourceFile::load(&norm) else {
-                continue;
+            let loaded;
+            let overlay_text;
+            let text = match self.overlay.get(&norm) {
+                Some(OverlayEntry::Text(t)) => {
+                    overlay_text = t;
+                    &overlay_text
+                }
+                Some(OverlayEntry::Deleted) => continue,
+                None => {
+                    let Ok(sf) = SourceFile::load(&norm) else {
+                        continue;
+                    };
+                    loaded = sf;
+                    self.texts.put(&norm, loaded.text());
+                    loaded.text()
+                }
             };
-            let text = sf.text();
-            self.texts.put(&norm, text);
             let (flags, hash) = flags_of(&self.cdb, flag_entry);
             let a = self.worker.analyze(&norm, text, flags, hash, None);
             let new_dir = a.directives;
@@ -1608,8 +1636,19 @@ impl Index {
     /// Entry whose directory shares the longest prefix with `path`: the best
     /// guess at flags for a file the compile database does not list.
     fn nearest_entry(&self, path: &str) -> Option<u32> {
-        let common = |a: &str, b: &str| a.bytes().zip(b.bytes()).take_while(|(x, y)| x.eq_ignore_ascii_case(y)).count();
-        self.cdb.entries.iter().enumerate().max_by_key(|(_, e)| common(&e.file, path)).map(|(i, _)| i as u32)
+        nearest_entry_in(&self.cdb, path)
+    }
+
+    /// Invalidates cached preprocessor + shared header state for `path`
+    /// (including `name_key` miss dependencies and include resolutions).
+    pub fn invalidate_path(&mut self, path: &str) {
+        self.worker.pp.invalidate_path(path);
+    }
+
+    /// Invalidates cached preprocessor + shared header directive state for `key`
+    /// while keeping `#include` path resolutions intact.
+    pub fn invalidate_content(&mut self, key: u64) {
+        self.worker.pp.invalidate_content(key);
     }
 
     /// Re-indexes `path`. `text` overrides the disk contents (unsaved
@@ -1622,32 +1661,52 @@ impl Index {
         let mut first = true;
         while let Some((p, inherited)) = pending.pop() {
             let is_buffer = text.is_some() && first;
-            // What dependents saw of this file on disk, to tell whether a change to it reaches them.
+            // What dependents last saw of this file, to tell whether a directive change reaches them.
             let seen_dir = self.by_path.get(&path_key(&p)).map(|&i| &self.files[i as usize]).filter(|f| f.alive).map(|f| f.disk_directives);
-            let prior = seen_dir.filter(|&d| d == 0 && !is_buffer).and_then(|_| self.texts.peek(&p));
+            let prior = seen_dir.filter(|&d| d == 0).and_then(|_| self.texts.peek(&p));
             let loaded;
+            let overlay_text;
             let src = match text.filter(|_| first) {
                 Some(t) => {
                     // An unsaved buffer: the store keeps mirroring the disk.
                     self.texts.remove(&p);
                     t
                 }
-                None => {
-                    crate::pp::vfs::invalidate_dir_of(&p);
-                    match SourceFile::load(&p) {
-                        Ok(s) => {
-                            loaded = s;
-                            self.texts.put(&p, loaded.text());
-                            loaded.text()
+                None => match self.overlay.get(&p) {
+                    Some(OverlayEntry::Text(t)) => {
+                        self.texts.remove(&p);
+                        overlay_text = t;
+                        &overlay_text
+                    }
+                    Some(OverlayEntry::Deleted) => {
+                        self.worker.pp.invalidate_path(&p);
+                        if seen_dir.is_some() {
+                            self.mark_dependents_stale(&p);
                         }
-                        Err(_) => {
-                            self.worker.pp.invalidate_path(&p);
-                            self.remove(&p);
-                            first = false;
-                            continue;
+                        self.remove(&p);
+                        first = false;
+                        continue;
+                    }
+                    None => {
+                        crate::pp::vfs::invalidate_dir_of(&p);
+                        match SourceFile::load(&p) {
+                            Ok(s) => {
+                                loaded = s;
+                                self.texts.put(&p, loaded.text());
+                                loaded.text()
+                            }
+                            Err(_) => {
+                                self.worker.pp.invalidate_path(&p);
+                                if seen_dir.is_some() {
+                                    self.mark_dependents_stale(&p);
+                                }
+                                self.remove(&p);
+                                first = false;
+                                continue;
+                            }
                         }
                     }
-                }
+                },
             };
             let is_root = std::mem::replace(&mut first, false);
             let existing = self.by_path.get(&path_key(&p)).map(|&i| i as usize);
@@ -1685,16 +1744,14 @@ impl Index {
             let new_contexts = a.contexts.clone();
             let new_ctx_targets: rustc_hash::FxHashSet<u64> = new_contexts.iter().map(|c| path_key(&c.path)).collect();
             let inc = self.absorb(&p, flag_entry, is_tu, a);
-            if !is_buffer {
-                if let Some(&i) = self.by_path.get(&path_key(&p)) {
-                    self.files[i as usize].disk_directives = new_dir;
-                }
-                // Unknown history (loaded from the cache, not stored) counts as changed.
-                if let Some(old) = seen_dir.map(|d| if d != 0 { d } else { prior.as_deref().map_or(0, directive_hash) })
-                    && old != new_dir
-                {
-                    self.mark_dependents_stale(&p);
-                }
+            if let Some(&i) = self.by_path.get(&path_key(&p)) {
+                self.files[i as usize].disk_directives = new_dir;
+            }
+            // Unknown history (loaded from the cache, not stored) counts as changed.
+            if let Some(old) = seen_dir.map(|d| if d != 0 { d } else { prior.as_deref().map_or(0, directive_hash) })
+                && old != new_dir
+            {
+                self.mark_dependents_stale(&p);
             }
             crate::log!(
                 "lightspeed: reindex {p}: analyze {analyze_ms:.1} ms (preprocess {:.1}, parse {:.1}, lex {:.1}, scopes {:.1}), absorb {:.1} ms, {}",
@@ -1738,7 +1795,7 @@ impl Index {
     }
 
     /// Flags every file that includes `path`, directly or not, as analysed against an out-of-date header.
-    fn mark_dependents_stale(&mut self, path: &str) {
+    pub fn mark_dependents_stale(&mut self, path: &str) {
         let rev = self.rev_includes.get_or_insert_with(|| {
             let mut m: HashMap<u64, Vec<u32>, FxBuildHasher> = HashMap::with_hasher(FxBuildHasher);
             for (i, f) in self.files.iter().enumerate().filter(|(_, f)| f.alive) {
@@ -1769,6 +1826,13 @@ impl Index {
             if !std::mem::replace(&mut self.files[f as usize].stale, true) && eager {
                 self.stale_queue.push(f);
             }
+        }
+    }
+
+    /// Marks `path` as stale so the next apply re-analyses it even if its own text is unchanged.
+    pub fn mark_stale(&mut self, path: &str) {
+        if let Some(i) = self.file_index(path) {
+            self.files[i].stale = true;
         }
     }
 
@@ -1821,16 +1885,20 @@ impl Index {
         let files: Vec<(String, bool)> = self.live_files().map(|(_, f)| (f.path.clone(), f.is_tu)).collect();
         let store = &self.texts;
         let shared = &self.shared;
+        let overlay = &self.overlay;
         files.par_iter().for_each(|(p, is_tu)| {
+            if overlay.get(p).is_some() {
+                return;
+            }
             if let Some(text) = store.get(p)
                 && !*is_tu
             {
-                shared.warm_header(p, &text);
+                shared.warm_header(p, &text, overlay);
             }
         });
         let flag_sets: Vec<&FlagSet> = self.cdb.flag_sets.iter().filter(|f| !f.force_includes.is_empty()).collect();
         flag_sets.par_iter().for_each(|flags| {
-            let mut w = Worker::new(shared);
+            let mut w = Worker::new(shared, overlay);
             w.warm("", "", flags, flags.hash());
         });
     }
@@ -1853,12 +1921,36 @@ impl CdbDiff {
     }
 }
 
-fn nearest_entry_in(cdb: &CompileDb, path: &str) -> Option<u32> {
+fn dir_components(path: &str) -> impl Iterator<Item = &str> {
+    let dir = match path.rfind(['/', '\\']) {
+        Some(i) => &path[..i],
+        None => "",
+    };
+    dir.split(['/', '\\']).filter(|s| !s.is_empty())
+}
+
+pub(crate) fn nearest_entry_in(cdb: &CompileDb, path: &str) -> Option<u32> {
     if cdb.entries.is_empty() {
         return None;
     }
-    let common = |a: &str, b: &str| a.bytes().zip(b.bytes()).take_while(|(x, y)| x.eq_ignore_ascii_case(y)).count();
-    cdb.entries.iter().enumerate().max_by_key(|(_, e)| common(&e.file, path)).map(|(i, _)| i as u32)
+    let score = |entry_file: &str| {
+        let mut ea = dir_components(entry_file);
+        let mut pb = dir_components(path);
+        let mut matched = 0usize;
+        let mut extra = 0usize;
+        loop {
+            match (ea.next(), pb.next()) {
+                (Some(a), Some(b)) if a.eq_ignore_ascii_case(b) => matched += 1,
+                (Some(_), _) => {
+                    extra = 1 + ea.count();
+                    break;
+                }
+                (None, _) => break,
+            }
+        }
+        (matched, std::cmp::Reverse(extra))
+    };
+    cdb.entries.iter().enumerate().max_by_key(|(_, e)| score(&e.file)).map(|(i, _)| i as u32)
 }
 
 impl Index {
@@ -2039,6 +2131,113 @@ impl Index {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::nearest_entry_in;
+    use crate::workspace::compile_commands::CompileDb;
+
+    fn cdb_with_files(files: &[&str]) -> CompileDb {
+        let entries: Vec<serde_json::Value> = files
+            .iter()
+            .map(|f| {
+                serde_json::json!({
+                    "directory": "D:/repo",
+                    "file": f,
+                    "arguments": ["clang++", "-c", f]
+                })
+            })
+            .collect();
+        CompileDb::from_json(&serde_json::to_string(&entries).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn nearest_entry_in_scores_whole_directory_components() {
+        // `src/foobar/a.cpp` has a longer raw byte prefix with `src/foo/new.cpp` than `src/b.cpp`,
+        // but shares the same 3 directory components (`D:`, `repo`, `src`) while having 1 extra
+        // unmatched directory component (`foobar`). `src/b.cpp` must win.
+        let cdb = cdb_with_files(&["D:/repo/src/foobar/a.cpp", "D:/repo/src/b.cpp"]);
+        let idx = nearest_entry_in(&cdb, "D:/repo/src/foo/new.cpp").unwrap() as usize;
+        assert_eq!(cdb.entries[idx].file, "D:/repo/src/b.cpp");
+
+        // Adding an entry under `src/foo/sub/` matches 4 components and beats `src/b.cpp`.
+        let cdb2 = cdb_with_files(&[
+            "D:/repo/src/foobar/a.cpp",
+            "D:/repo/src/b.cpp",
+            "D:/repo/src/foo/sub/c.cpp",
+        ]);
+        let idx2 = nearest_entry_in(&cdb2, r"D:\REPO\SRC\FOO\new.cpp").unwrap() as usize;
+        assert_eq!(cdb2.entries[idx2].file, "D:/repo/src/foo/sub/c.cpp");
+    }
+
+    #[test]
+    fn analyze_one_skips_disk_cache_for_overlaid_and_tombstoned_files() {
+        use std::sync::Arc;
+        use crate::pp::vfs::OverlayStore;
+        use crate::store::CacheConfig;
+        use super::{Index, IndexConfig};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap().replace('\\', "/");
+        let a = format!("{root}/a.cpp");
+        let b = format!("{root}/b.cpp");
+        let cache_dir = dir.path().join("cache");
+        std::fs::write(&a, "int disk_a = 1;\n").unwrap();
+        std::fs::write(&b, "int disk_b = 2;\n").unwrap();
+        let cdb_json = serde_json::to_string(&serde_json::json!([
+            {"directory": root, "file": "a.cpp", "arguments": ["clang++", "-c", "a.cpp"]},
+            {"directory": root, "file": "b.cpp", "arguments": ["clang++", "-c", "b.cpp"]},
+        ]))
+        .unwrap();
+
+        // Populate disk cache synchronously with initial disk contents.
+        let cdb1 = CompileDb::from_json(&cdb_json).unwrap();
+        let cache_cfg = CacheConfig { dir: cache_dir.clone(), background_save: false };
+        let idx1 = Index::build(cdb1, IndexConfig { cache: Some(cache_cfg.clone()), ..Default::default() });
+        assert!(!idx1.db.lookup("disk_a").is_empty());
+        assert!(!idx1.db.lookup("disk_b").is_empty());
+        assert!(cache_dir.exists(), "expected disk cache directory to be written");
+
+        // Rebuild against the same cache with `a.cpp` overlaid and `b.cpp` tombstoned.
+        let overlay = Arc::new(OverlayStore::new());
+        overlay.put(&a, Arc::from("int overlay_a = 99;\n"));
+        overlay.delete(&b);
+        let cdb2 = CompileDb::from_json(&cdb_json).unwrap();
+        let idx2 = Index::build_with_overlay(
+            cdb2,
+            IndexConfig { cache: Some(cache_cfg), ..Default::default() },
+            None,
+            overlay,
+        );
+        assert!(!idx2.db.lookup("overlay_a").is_empty(), "overlaid file must bypass disk cache");
+        assert!(idx2.db.lookup("disk_a").is_empty(), "stale cached disk_a must not be served for overlaid file");
+        assert!(idx2.db.lookup("disk_b").is_empty(), "tombstoned file must bypass disk cache");
+        assert!(idx2.file_index(&b).is_none());
+    }
+
+    #[test]
+    fn warm_header_skips_overlaid_and_tombstoned_headers() {
+        use std::sync::Arc;
+        use crate::pp::SharedHeaders;
+        use crate::pp::vfs::OverlayStore;
+
+        let shared = SharedHeaders::default();
+        let overlay = OverlayStore::new();
+        let h1 = "D:/repo/overlaid.h";
+        let h2 = "D:/repo/deleted.h";
+
+        overlay.put(h1, Arc::from("int live_v;\n"));
+        overlay.delete(h2);
+
+        shared.warm_header(h1, "int stale_disk_v;\n", &overlay);
+        shared.warm_header(h2, "int stale_deleted_v;\n", &overlay);
+        assert_eq!(shared.stats().0, 0, "warm_header must not cache overlaid or tombstoned headers");
+
+        overlay.remove(h1);
+        shared.warm_header(h1, "int disk_v;\n", &overlay);
+        assert_eq!(shared.stats().0, 1, "warm_header should cache non-overlaid header");
+    }
+}
+
 use crate::base::ids::Idx;
 
 #[allow(clippy::too_many_arguments)]
@@ -2049,6 +2248,7 @@ fn analyze_one(
     default_fp: u64,
     generation: u64,
     shared: &std::sync::Arc<crate::pp::SharedHeaders>,
+    overlay: &std::sync::Arc<OverlayStore>,
     snap: Option<&Snapshot>,
     caching: bool,
     progress: Option<&Progress>,
@@ -2059,8 +2259,11 @@ fn analyze_one(
             None => default_fp,
         };
         let fp = if j.contexts.is_empty() { base_fp } else { context_flags_fp(base_fp, &j.contexts) };
+        let overlaid = overlay.get(&j.path);
         let mut outcome = Outcome::Absent;
-        if let Some(s) = snap {
+        if overlaid.is_none()
+            && let Some(s) = snap
+        {
             let t = std::time::Instant::now();
             match s.probe(&j.path, path_key(&j.path), fp) {
                 Probe::Hit { data, off, len } => {
@@ -2085,23 +2288,29 @@ fn analyze_one(
             }
         }
         let t = std::time::Instant::now();
-        let src = SourceFile::load(&j.path).ok()?;
+        let is_overlaid = overlaid.is_some();
+        let src = match overlaid {
+            Some(crate::pp::vfs::OverlayEntry::Deleted) => return None,
+            Some(crate::pp::vfs::OverlayEntry::Text(text)) => SourceFile::from_arc(text),
+            None => OverlayFs::new(overlay.clone()).load(&j.path)?,
+        };
         let load = t.elapsed().as_micros() as u32;
+        let cache_fp = (caching && !is_overlaid).then_some(fp);
         let (flags, hash) = flags_of(cdb, j.flag_entry);
         WORKER.with(|cell| {
             let mut slot = cell.borrow_mut();
-            let (g, w) = slot.get_or_insert_with(|| (generation, Worker::new(shared)));
+            let (g, w) = slot.get_or_insert_with(|| (generation, Worker::new(shared, overlay)));
             if *g != generation {
-                *w = Worker::new(shared);
+                *w = Worker::new(shared, overlay);
                 *g = generation;
             }
             let mut a = if j.contexts.is_empty() {
-                w.analyze(&j.path, src.text(), flags, hash, caching.then_some(fp))
+                w.analyze(&j.path, src.text(), flags, hash, cache_fp)
             } else {
-                w.analyze_with_contexts(&j.path, src.text(), flags, hash, &j.contexts, &j.includers, caching.then_some(fp))
+                w.analyze_with_contexts(&j.path, src.text(), flags, hash, &j.contexts, &j.includers, cache_fp)
             };
             a.times[0] = load;
-            if caching {
+            if caching && !is_overlaid {
                 a.outcome = outcome;
             }
             Some(a)

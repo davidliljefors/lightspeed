@@ -76,6 +76,7 @@ pub fn parse(out: &PpOutput, src: &str, db: &mut SymbolDb, file: FileId, res: &m
         pending: Vec::new(),
         tmpl: false,
         anon: 0,
+        in_fn_body: 0,
         scratch: String::new(),
     };
     p.scope_body(0, true);
@@ -119,6 +120,8 @@ struct Parser<'a> {
     tmpl: bool,
     /// Nesting depth of unnamed namespaces around the current position.
     anon: u32,
+    /// Nesting depth of function bodies currently being scanned for local records.
+    in_fn_body: u32,
     scratch: String,
 }
 
@@ -374,7 +377,7 @@ impl<'a> Parser<'a> {
                 }
                 Kw::Friend => self.i = self.recover(i + 1),
                 Kw::Class | Kw::Struct | Kw::Union => {
-                    if !self.record(depth, false) {
+                    if !self.record(depth, false, false) {
                         self.generic(depth);
                     }
                 }
@@ -403,7 +406,7 @@ impl<'a> Parser<'a> {
                     match self.kw(j) {
                         Kw::Class | Kw::Struct | Kw::Union => {
                             self.i = j;
-                            if self.record(depth, false) {
+                            if self.record(depth, false, false) {
                                 return;
                             }
                             self.i = i;
@@ -527,7 +530,7 @@ impl<'a> Parser<'a> {
         let start = self.i;
         self.i = start + 1;
         if matches!(self.kw(start + 1), Kw::Class | Kw::Struct | Kw::Union) {
-            if self.record(depth, true) {
+            if self.record(depth, true, false) {
                 return;
             }
         } else if self.kw(start + 1) == Kw::Enum && self.enum_decl(true) {
@@ -582,7 +585,7 @@ impl<'a> Parser<'a> {
 
     /// `class`/`struct`/`union` at `self.i`. Returns false (consuming nothing)
     /// when it is an elaborated type in some other declaration.
-    fn record(&mut self, depth: u32, typedef: bool) -> bool {
+    fn record(&mut self, depth: u32, typedef: bool, in_body: bool) -> bool {
         let kw_i = self.i;
         let kind = match self.t[kw_i].keyword {
             Kw::Class => SymbolKind::Class,
@@ -628,7 +631,7 @@ impl<'a> Parser<'a> {
         let default_access = if kind == SymbolKind::Class { Access::Private } else { Access::Public };
         match self.k(j) {
             Some(K::Semi) => {
-                if ambiguous_pair && !saw_final {
+                if in_body || (ambiguous_pair && !saw_final) {
                     return false;
                 }
                 let Some(c) = cand else { return false };
@@ -638,8 +641,29 @@ impl<'a> Parser<'a> {
                 true
             }
             Some(K::LBrace | K::Colon) => {
+                if in_body {
+                    if cand.is_none() || (ambiguous_pair && !saw_final) {
+                        return false;
+                    }
+                    if self.k(j) == Some(K::Colon) {
+                        // Ensure the base-specifier list actually reaches a `{` before `;` or `}`.
+                        let mut k = j + 1;
+                        while let Some(tk) = self.k(k) {
+                            match tk {
+                                K::LBrace => break,
+                                K::Semi | K::RBrace => return false,
+                                K::LParen | K::LBracket => k = self.skip_balanced(k),
+                                K::Lt => k = self.skip_angles(k).max(k + 1),
+                                _ => k += 1,
+                            }
+                        }
+                        if self.k(k) != Some(K::LBrace) {
+                            return false;
+                        }
+                    }
+                }
                 // `struct [Name] { ... } member;` also declares a member (or variable) of that type.
-                let anon = if !typedef && self.k(j) == Some(K::LBrace) { self.anon_declarator(j) } else { None };
+                let anon = if !typedef && !in_body && self.k(j) == Some(K::LBrace) { self.anon_declarator(j) } else { None };
                 let sym = cand
                     .map(|c| {
                         let name = self.db.intern(self.txt(c));
@@ -688,7 +712,9 @@ impl<'a> Parser<'a> {
                 } else if let Some((id, _)) = sym {
                     self.db.mark_incomplete_record(id);
                 }
-                self.declarators_after_body(typedef, kw_i, anon);
+                if !in_body {
+                    self.declarators_after_body(typedef, kw_i, anon);
+                }
                 true
             }
             _ => false,
@@ -1005,7 +1031,7 @@ impl<'a> Parser<'a> {
         self.scratch = q;
     }
 
-    fn generic(&mut self, _depth: u32) {
+    fn generic(&mut self, depth: u32) {
         let n = self.t.len();
         let start = self.i;
         let mut j = start;
@@ -1119,7 +1145,7 @@ impl<'a> Parser<'a> {
                             continue;
                         }
                     }
-                    self.function(start, nm, chain, op_end, close, flags);
+                    self.function(depth, start, nm, chain, op_end, close, flags);
                     return;
                 }
                 K::Eq if angle == 0 => {
@@ -1257,7 +1283,7 @@ impl<'a> Parser<'a> {
     }
 
     /// A declarator followed by a parameter list; `close` is just past `)`.
-    fn function(&mut self, start: usize, nm: usize, chain: usize, op_end: usize, close: usize, mut flags: SymbolFlags) {
+    fn function(&mut self, depth: u32, start: usize, nm: usize, chain: usize, op_end: usize, close: usize, mut flags: SymbolFlags) {
         let n = self.t.len();
         let mut p = close;
         loop {
@@ -1396,9 +1422,52 @@ impl<'a> Parser<'a> {
         self.db.add_signature(Signature { symbol: id, arity, hash });
         self.note_qualifier(id, chain, if tilde { nm - 1 } else { nm });
         if let Some((a, b)) = body {
-            self.opaque(OpaqueKind::Body, a, b, Some(id));
+            if depth < MAX_DEPTH && b > a + 2 {
+                let saved_i = self.i;
+                let saved_tmpl = std::mem::replace(&mut self.tmpl, false);
+                let saved_pending = std::mem::take(&mut self.pending);
+                self.scopes.push(Scope { sym: Some(id), record: false, access: Access::Public, name: None });
+                self.in_fn_body += 1;
+                self.scan_body_records(a + 1, b - 1, depth + 1);
+                self.in_fn_body -= 1;
+                self.scopes.pop();
+                self.pending = saved_pending;
+                self.tmpl = saved_tmpl;
+                self.i = saved_i;
+            }
+            if self.in_fn_body == 0 {
+                self.opaque(OpaqueKind::Body, a, b, Some(id));
+            }
         }
         self.i = end;
+    }
+
+    /// Scans a function body's interior token range `start..end` for named local
+    /// `struct`/`class`/`union` definitions, descending into nested blocks/lambdas.
+    fn scan_body_records(&mut self, start: usize, end: usize, depth: u32) {
+        if depth >= MAX_DEPTH {
+            return;
+        }
+        let mut j = start;
+        while j < end {
+            if self.t[j].kind == K::Keyword && matches!(self.t[j].keyword, Kw::Struct | Kw::Class | Kw::Union) {
+                let disallowed_prev = j > 0 && {
+                    let prev = self.t[j - 1];
+                    matches!(prev.kind, K::Lt | K::Comma)
+                        || (prev.kind == K::Keyword && matches!(prev.keyword, Kw::Enum | Kw::Typename | Kw::Friend | Kw::Template))
+                };
+                if !disallowed_prev {
+                    self.i = j;
+                    self.tmpl = false;
+                    self.pending.clear();
+                    if self.record(depth, false, true) {
+                        j = self.i.min(end);
+                        continue;
+                    }
+                }
+            }
+            j += 1;
+        }
     }
 }
 

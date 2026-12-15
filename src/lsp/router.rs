@@ -128,6 +128,7 @@ impl Server {
             ("textDocument/didChange", _) => self.did_change(&params),
             ("textDocument/didSave", _) => self.did_save(&params, out),
             ("textDocument/didClose", _) => self.did_close(&params, out),
+            ("lightspeed/setOverlayDeletions", _) => self.set_overlay_deletions(&params, out),
             ("workspace/didChangeConfiguration", _) => {
                 if self.apply_settings(&params["settings"]) {
                     self.diag_cache.clear();
@@ -266,7 +267,14 @@ impl Server {
         {
             let key = path_key(&path);
             let version = td["version"].as_i64();
-            self.docs.insert(key, Doc::new(path.clone(), text, None, version));
+            let doc = Doc::new(path.clone(), text, None, version);
+            if !self.tombstones.contains_key(&key) {
+                self.overlay.put(&path, doc.text.clone());
+                if let Some(idx) = self.index.as_mut() {
+                    idx.invalidate_path(&path);
+                }
+            }
+            self.docs.insert(key, doc);
             self.diag_pending.remove(std::path::Path::new(&path));
             if self.building.is_some()
                 && let Ok(mut open) = self.startup_open.lock()
@@ -330,7 +338,14 @@ impl Server {
                 self.diag_pending.insert(std::path::PathBuf::from(&path));
                 self.diag_due = Some(std::time::Instant::now() + super::session::DIAG_DEBOUNCE);
             }
-            self.docs.insert(key, Doc::new(path, &text, indexed, version));
+            let doc = Doc::new(path.clone(), &text, indexed, version);
+            if !self.tombstones.contains_key(&key) {
+                self.overlay.put(&path, doc.text.clone());
+                if let Some(idx) = self.index.as_mut() {
+                    idx.invalidate_content(key);
+                }
+            }
+            self.docs.insert(key, doc);
         }
     }
 
@@ -342,7 +357,14 @@ impl Server {
                 if d.text.as_ref() != text {
                     let indexed = d.indexed.clone();
                     let version = d.version;
-                    self.docs.insert(key, Doc::new(path.clone(), text, indexed, version));
+                    let doc = Doc::new(path.clone(), text, indexed, version);
+                    if !self.tombstones.contains_key(&key) {
+                        self.overlay.put(&path, doc.text.clone());
+                        if let Some(idx) = self.index.as_mut() {
+                            idx.invalidate_content(key);
+                        }
+                    }
+                    self.docs.insert(key, doc);
                 }
             } else {
                 if self.building.is_some() {
@@ -501,6 +523,12 @@ impl Server {
                 open.remove(&key);
             }
             if self.docs.remove(&key).is_some() {
+                if !self.tombstones.contains_key(&key) {
+                    self.overlay.remove(&path);
+                    if let Some(idx) = self.index.as_mut() {
+                        idx.invalidate_path(&path);
+                    }
+                }
                 if self.diagnostics_mode().is_enabled() {
                     out.push(json!({
                         "jsonrpc": "2.0",
@@ -518,6 +546,88 @@ impl Server {
                     self.fs_dirty_during_build.insert(path.clone());
                 }
                 self.fs_dirty.insert(path);
+            }
+        }
+    }
+
+    fn set_overlay_deletions(&mut self, params: &Value, out: &mut Vec<Value>) {
+        let Some(uris) = params["uris"].as_array() else { return };
+        let mut new_set: std::collections::HashMap<u64, String> = std::collections::HashMap::with_capacity(uris.len());
+        for u in uris {
+            if let Some(path) = u.as_str().and_then(uri_to_path) {
+                new_set.insert(path_key(&path), path);
+            }
+        }
+
+        let mut added: Vec<String> = Vec::new();
+        for (&k, p) in &new_set {
+            if !self.tombstones.contains_key(&k) {
+                added.push(p.clone());
+            }
+        }
+        let mut restored: Vec<(u64, String)> = Vec::new();
+        for (&k, p) in &self.tombstones {
+            if !new_set.contains_key(&k) {
+                restored.push((k, p.clone()));
+            }
+        }
+
+        let changed = !added.is_empty() || !restored.is_empty();
+        for p in &added {
+            self.overlay.delete(p);
+            self.inc_cache.invalidate_dir_of(p);
+            if self.building.is_some() {
+                self.fs_dirty_during_build.insert(p.clone());
+            }
+            if let Some(idx) = self.index.as_mut() {
+                idx.invalidate_path(p);
+                idx.mark_dependents_stale(p);
+                idx.remove(p);
+            }
+        }
+        for (k, p) in &restored {
+            if let Some(d) = self.docs.get_mut(k) {
+                self.overlay.put(&d.path, d.text.clone());
+                d.dirty = true;
+            } else {
+                self.overlay.remove(p);
+                if self.building.is_some() {
+                    self.fs_dirty_during_build.insert(p.clone());
+                }
+                self.fs_dirty.insert(p.clone());
+            }
+            self.inc_cache.invalidate_dir_of(p);
+            if let Some(idx) = self.index.as_mut() {
+                idx.invalidate_path(p);
+            }
+        }
+        self.tombstones = new_set;
+
+        if !restored.is_empty()
+            && let Some(idx) = self.index.as_mut()
+        {
+            for (&k, d) in &self.docs {
+                if !self.tombstones.contains_key(&k) {
+                    idx.mark_stale(&d.path);
+                }
+            }
+        }
+
+        if changed {
+            if let Some(idx) = self.index.as_mut() {
+                idx.flush();
+            }
+            if !self.background {
+                let applied = self.apply_detailed(false);
+                if applied.changed || self.regions_dirty {
+                    self.regions_dirty = false;
+                    self.publish_all_inactive_regions(out);
+                    self.publish_all_diagnostics(out);
+                } else {
+                    self.publish_all_diagnostics(out);
+                }
+            } else {
+                self.regions_dirty = true;
             }
         }
     }

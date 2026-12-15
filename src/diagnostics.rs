@@ -1966,6 +1966,9 @@ fn collect_qualified_unresolved_diags(
         }
 
         let scopes = q.scopes_at(fi, toks[i].start);
+        if scopes.iter().any(|&sc| db.is_function_local(sc)) {
+            continue;
+        }
         if !rooted && enclosing_record_inherits_name(q, &scopes, segs[0]) {
             continue;
         }
@@ -2957,6 +2960,7 @@ fn collect_unqualified_unresolved_diags(
         if !s.kind.is_callable()
             || !s.flags.contains(SymbolFlags::DEFINITION)
             || s.flags.intersects(SymbolFlags::TEMPLATE | SymbolFlags::SPECIALIZATION)
+            || db.is_function_local(fn_id)
         {
             continue;
         }
@@ -3387,6 +3391,7 @@ fn collect_return_mismatch_diags(
             || !s.flags.contains(SymbolFlags::DEFINITION)
             || matches!(s.kind, SymbolKind::Constructor | SymbolKind::Destructor)
             || s.flags.intersects(SymbolFlags::TEMPLATE | SymbolFlags::SPECIALIZATION)
+            || db.is_function_local(fn_id)
         {
             continue;
         }

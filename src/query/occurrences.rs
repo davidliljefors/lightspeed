@@ -276,7 +276,11 @@ impl Query<'_> {
                         st.unresolved += 1;
                         continue;
                     }
-                    let maybe_local_member = in_local_class[i] && !scoped && r.iter().any(|&c| idx.db.symbol(c).parent.is_some_and(|p| idx.db.symbol(p).kind.is_record()));
+                    let maybe_local_member = in_local_class[i]
+                        && !scoped
+                        && !r.iter().any(|&c| idx.db.is_function_local(c))
+                        && !self.scopes_at(Some(fi), tok.start).first().is_some_and(|&sc| idx.db.symbol(sc).kind.is_record() && idx.db.is_function_local(sc))
+                        && r.iter().any(|&c| idx.db.symbol(c).parent.is_some_and(|p| idx.db.symbol(p).kind.is_record()));
                     if guessed || maybe_local_member {
                         st.ambiguous += 1;
                         continue;

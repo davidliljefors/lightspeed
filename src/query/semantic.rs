@@ -85,6 +85,17 @@ impl Query<'_> {
             if !fits(s.kind) {
                 continue;
             }
+            if let Some(enc) = db.enclosing_callable(c) {
+                let enc_s = db.symbol(enc);
+                let enc_rank = *file_ranks.entry(enc_s.file).or_insert_with(|| match self.idx.file_index(db.files.path(enc_s.file)) {
+                    Some(sym_fi) if fi == Some(sym_fi) => 2,
+                    Some(sym_fi) if reach.is_some_and(|r| r.contains(&(sym_fi as u32))) => 1,
+                    _ => 0,
+                });
+                if enc_rank != 2 || tok_start < enc_s.extent_start || tok_start > enc_s.extent_end {
+                    continue;
+                }
+            }
             // Translate `db.files` FileId -> `idx.files` slot once per unique FileId, since
             // `db.files` is case-sensitive while `idx.files` normalizes by `path_key`.
             let file_rank = *file_ranks.entry(s.file).or_insert_with(|| match self.idx.file_index(db.files.path(s.file)) {

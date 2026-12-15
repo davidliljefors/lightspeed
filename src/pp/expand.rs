@@ -113,7 +113,7 @@ pub(super) fn is_pp_feature_builtin(name: &str) -> bool {
         )
 }
 
-impl<P: FileProvider> Preprocessor<'_, P> {
+impl<P: FileProvider> Preprocessor<P> {
     pub(super) fn take_vec(&mut self) -> Vec<ExpTok> {
         self.vec_pool.pop().unwrap_or_default()
     }

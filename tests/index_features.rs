@@ -693,3 +693,211 @@ Runner::Runner(int log)
     assert_eq!(ty_at(src, &c_toks, "log", 2), Some("parameter"));
 }
 
+#[test]
+fn function_local_struct_params_hover_semantic_locals_and_no_leak() {
+    let color_h = "struct Color { unsigned char b, g, r, a; };\n";
+    let attr_h = "struct Attr { int compare(const Attr* x, const Attr* y) const; };\n";
+    let src = "\
+#include \"color.h\"
+#include \"attr.h\"
+void outer() {
+    if (true) {
+        struct LessAttribute {
+            int weight;
+            bool operator()(const Attr* a, const Attr* b) const {
+                return a->compare(a, b) < 0;
+            }
+            bool eq(const Attr* a, const Attr* b) const {
+                return a == b;
+            }
+        };
+    }
+    int after = 0;
+}
+void unrelated() {
+    int u1 = LessAttribute;
+    int u2 = weight;
+}
+";
+    let other_cpp = "void other_file() {\n    int x = LessAttribute;\n    int y = weight;\n}\n";
+
+    let ws = Ws::new(
+        &[("color.h", color_h), ("attr.h", attr_h), ("a.cpp", src), ("b.cpp", other_cpp)],
+        &[],
+    );
+    let idx = ws.index(&["a.cpp", "b.cpp"]);
+    let q = Query::new(&idx, &DiskText);
+    let p = ws.path("a.cpp");
+
+    let toks = q.semantic_tokens(&p, src, None);
+    let ty_at = |text: &str, toks: &[lightspeed::query::SemTok], needle: &str, occ: usize| {
+        let off = text.match_indices(needle).nth(occ).unwrap().0 as u32;
+        toks.iter().find(|t| t.start == off).map(|t| lightspeed::query::SEMANTIC_TYPES[t.ty as usize])
+    };
+    let off_after = |haystack: &str, anchor: &str, needle: &str| {
+        let base = haystack.find(anchor).unwrap();
+        (base + haystack[base..].find(needle).unwrap()) as u32
+    };
+    let ty_at_off = |toks: &[lightspeed::query::SemTok], off: u32| {
+        toks.iter().find(|t| t.start == off).map(|t| lightspeed::query::SEMANTIC_TYPES[t.ty as usize])
+    };
+
+    // LessAttribute is classified as class.
+    assert_eq!(ty_at(src, &toks, "LessAttribute", 0), Some("class"));
+
+    // Parameter declarations and body uses of `a` and `b` in `operator()` and `eq()` are "parameter", not "property".
+    let op_a_decl = off_after(src, "operator()(const Attr* ", "a,");
+    let op_b_decl = off_after(src, "operator()(const Attr* a, const Attr* ", "b)");
+    let op_a_use1 = off_after(src, "return ", "a->compare");
+    let op_a_use2 = off_after(src, "a->compare(", "a, b)");
+    let op_b_use = off_after(src, "a->compare(a, ", "b)");
+    let eq_a_decl = off_after(src, "eq(const Attr* ", "a,");
+    let eq_b_decl = off_after(src, "eq(const Attr* a, const Attr* ", "b)");
+    let eq_a_use = off_after(src, "return ", "a == b");
+    let eq_b_use = off_after(src, "return a == ", "b;");
+
+    for (label, off) in [
+        ("op_a_decl", op_a_decl),
+        ("op_b_decl", op_b_decl),
+        ("op_a_use1", op_a_use1),
+        ("op_a_use2", op_a_use2),
+        ("op_b_use", op_b_use),
+        ("eq_a_decl", eq_a_decl),
+        ("eq_b_decl", eq_b_decl),
+        ("eq_a_use", eq_a_use),
+        ("eq_b_use", eq_b_use),
+    ] {
+        assert_eq!(ty_at_off(&toks, off), Some("parameter"), "{label}");
+    }
+
+    // Hover on `a` and `b` in `operator()` body returns parameter, not Color's field.
+    let ha = q.hover(&p, src, op_a_use1).expect("hover on a");
+    assert_eq!(ha.kind, "parameter");
+    assert!(ha.signature.contains("const Attr* a"), "sig: {}", ha.signature);
+    let hb = q.hover(&p, src, op_b_use).expect("hover on b");
+    assert_eq!(hb.kind, "parameter");
+    assert!(hb.signature.contains("const Attr* b"), "sig: {}", hb.signature);
+
+    // locals_in_scope inside operator() includes a and b as Param and does not leak outside.
+    let locals_in_op = q.locals_in_scope(&p, src, op_a_use1, "");
+    assert!(locals_in_op.iter().any(|l| l.name == "a" && l.kind == lightspeed::query::LocalKind::Param), "{locals_in_op:?}");
+    assert!(locals_in_op.iter().any(|l| l.name == "b" && l.kind == lightspeed::query::LocalKind::Param), "{locals_in_op:?}");
+    let after_off = src.find("int after").unwrap() as u32;
+    let locals_after = q.locals_in_scope(&p, src, after_off, "");
+    assert!(!locals_after.iter().any(|l| l.name == "a" || l.name == "b"), "{locals_after:?}");
+
+    // No visibility leakage in another function in the same file.
+    let unrel_la = off_after(src, "int u1 = ", "LessAttribute");
+    let unrel_w = off_after(src, "int u2 = ", "weight");
+    assert!(q.definition(&p, src, unrel_la).is_empty(), "LessAttribute leaked in definition");
+    assert!(q.definition(&p, src, unrel_w).is_empty(), "weight leaked in definition");
+    assert_eq!(ty_at_off(&toks, unrel_la), None, "LessAttribute leaked in semantic_tokens");
+    assert_eq!(ty_at_off(&toks, unrel_w), None, "weight leaked in semantic_tokens");
+
+    // No visibility leakage in another file.
+    let pb = ws.path("b.cpp");
+    let b_toks = q.semantic_tokens(&pb, other_cpp, None);
+    let b_la = off_after(other_cpp, "int x = ", "LessAttribute");
+    let b_w = off_after(other_cpp, "int y = ", "weight");
+    assert!(q.definition(&pb, other_cpp, b_la).is_empty(), "LessAttribute leaked to other file");
+    assert!(q.definition(&pb, other_cpp, b_w).is_empty(), "weight leaked to other file");
+    assert_eq!(ty_at_off(&b_toks, b_la), None, "LessAttribute leaked to other file semantic_tokens");
+    assert_eq!(ty_at_off(&b_toks, b_w), None, "weight leaked to other file semantic_tokens");
+}
+
+#[test]
+fn function_local_struct_search_ranking_and_out_of_line_scope() {
+    let src = "\
+struct LessAttributeGlobal {};
+struct Foo {
+    struct Entry { int v; };
+    void bar();
+};
+void Foo::bar() {
+    struct LessAttribute {
+        void m() {
+            Entry e;
+        }
+    };
+}
+";
+    let ws = Ws::new(&[("a.cpp", src)], &[]);
+    let idx = ws.index(&["a.cpp"]);
+    let q = Query::new(&idx, &DiskText);
+    let p = ws.path("a.cpp");
+
+    // Workspace search finds LessAttribute and ranks global ahead of function-local.
+    let hits: Vec<String> = q
+        .search_symbols("LessAttribute", 20)
+        .into_iter()
+        .map(|id| idx.db.qualified_name(id))
+        .collect();
+    let idx_global = hits.iter().position(|n| n == "LessAttributeGlobal").expect("global hit");
+    let idx_local = hits.iter().position(|n| n.ends_with("::LessAttribute")).expect("local hit");
+    assert!(idx_global < idx_local, "global should rank ahead of function-local: {hits:?}");
+
+    // Out-of-line method scope preservation: Entry inside Foo::bar::LessAttribute::m resolves to Foo::Entry.
+    let entry_use = src.find("Entry e;").unwrap() as u32;
+    let defs = q.definition(&p, src, entry_use);
+    assert_eq!(defs.len(), 1, "expected Foo::Entry definition, got {defs:?}");
+    assert_eq!(idx.db.qualified_name(defs[0]), "Foo::Entry");
+}
+
+#[test]
+fn function_local_struct_completion_and_receiver_types_do_not_leak() {
+    let src = "\
+void f() {
+    struct LocalCfg { static int secret; };
+    struct Visitor { int from_f; };
+    struct Node { int only_in_f; };
+    int a = LocalCfg::
+    Visitor vf;
+    vf.
+}
+void g() {
+    struct Visitor { int from_g; };
+    int b = LocalCfg::
+    Visitor vg;
+    vg.
+}
+void h(Node* n) {
+    n->
+}
+";
+    let other = "void k() {\n    int c = LocalCfg::\n}\n";
+    let ws = Ws::new(&[("a.cpp", src), ("b.cpp", other)], &[]);
+    let idx = ws.index(&["a.cpp", "b.cpp"]);
+    let q = Query::new(&idx, &DiskText);
+    let pa = ws.path("a.cpp");
+    let pb = ws.path("b.cpp");
+
+    let comp_names = |path: &str, text: &str, anchor: &str| -> Vec<String> {
+        let off = (text.find(anchor).unwrap() + anchor.len()) as u32;
+        q.completions_ranked(path, text, off, 50)
+            .0
+            .into_iter()
+            .map(|(id, _)| idx.db.name(id).to_owned())
+            .collect()
+    };
+
+    // 1. Qualified `LocalCfg::` works inside `f()`, but does NOT leak into `g()` or `b.cpp`.
+    assert!(comp_names(&pa, src, "int a = LocalCfg::").contains(&"secret".to_string()));
+    assert!(!comp_names(&pa, src, "int b = LocalCfg::").contains(&"secret".to_string()));
+    assert!(!comp_names(&pb, other, "int c = LocalCfg::").contains(&"secret".to_string()));
+
+    // 2. Same-named local structs `f::Visitor` and `g::Visitor` do not collide on `v.` completion.
+    let vf = comp_names(&pa, src, "vf.");
+    assert!(vf.contains(&"from_f".to_string()), "expected from_f: {vf:?}");
+    assert!(!vf.contains(&"from_g".to_string()), "g::Visitor leaked into f(): {vf:?}");
+
+    let vg = comp_names(&pa, src, "vg.");
+    assert!(vg.contains(&"from_g".to_string()), "expected from_g: {vg:?}");
+    assert!(!vg.contains(&"from_f".to_string()), "f::Visitor leaked into g(): {vg:?}");
+
+    // 3. Unindexed `Node* n` in `h()` does NOT resolve to `f::Node`.
+    let nh = comp_names(&pa, src, "n->");
+    assert!(!nh.contains(&"only_in_f".to_string()), "f::Node leaked into h(): {nh:?}");
+}
+
+
+

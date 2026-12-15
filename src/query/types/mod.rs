@@ -125,6 +125,8 @@ struct Ty {
     /// One more than the index of the file whose includes decide which of several same-named
     /// types is meant; 0 when unknown.
     vis: u32,
+    /// Byte offset in file `vis - 1` where this type was written, used to gate function-local visibility.
+    vis_offset: Option<u32>,
 }
 
 impl Ty {
@@ -177,6 +179,7 @@ struct Cx<'a> {
     path: &'a str,
     text: &'a str,
     scopes: &'a [SymbolId],
+    offset: u32,
 }
 
 impl Cx<'_> {
@@ -205,18 +208,24 @@ impl Query<'_> {
         const MAX_SCAN: usize = 4096;
         let db = &self.idx.db;
         let all = db.lookup(&ty.head);
-        if all.len() <= 1 || all.len() > MAX_SCAN {
-            if all.len() > MAX_SCAN {
-                note_uncertain();
-            }
+        if all.len() > MAX_SCAN {
+            note_uncertain();
             return all.to_vec();
         }
-        let mut hits: Vec<SymbolId> = all.to_vec();
+        let vis_fi = (ty.vis != 0).then(|| ty.vis as usize - 1);
+        let visible_local = |c: SymbolId| match ty.vis_offset {
+            Some(off) => self.function_local_visible(c, vis_fi, off),
+            None => !db.is_function_local(c),
+        };
+        let mut hits: Vec<SymbolId> = all.iter().copied().filter(|&c| visible_local(c)).collect();
+        if hits.len() <= 1 {
+            return hits;
+        }
         if !ty.qual.is_empty() {
             let (rooted, path) = ty.qual.strip_prefix("::").map_or((false, ty.qual.as_str()), |p| (true, p));
             let want = if path.is_empty() { ty.head.clone() } else { format!("{path}::{}", ty.head) };
             let tail = format!("::{want}");
-            let scoped: Vec<SymbolId> = all
+            let scoped: Vec<SymbolId> = hits
                 .iter()
                 .copied()
                 .filter(|&c| {
@@ -251,21 +260,25 @@ impl Query<'_> {
     /// visible from `scope` (innermost enclosing scope first, as C++ looks
     /// names up), including inside its template arguments. Names declared in
     /// one place only are left alone: nothing to tell apart.
-    fn qualify(&self, mut ty: Ty, scope: &dyn Fn() -> String, file: Option<usize>) -> Ty {
+    fn qualify(&self, mut ty: Ty, scope: &dyn Fn() -> String, file: Option<usize>, offset: Option<u32>) -> Ty {
         const MAX_CANDS: usize = 256;
         let db = &self.idx.db;
         let parent_of = |q: &str| q.rfind("::").map_or(String::new(), |i| q[..i].to_owned());
         let all = db.lookup(&ty.head);
-        if all.len() > 1 && all.len() <= MAX_CANDS {
-            ty.vis = file.map_or(0, |f| f as u32 + 1);
-        }
+        ty.vis = file.map_or(0, |f| f as u32 + 1);
+        ty.vis_offset = offset;
         if ty.qual.is_empty() && all.len() > 1 && all.len() <= MAX_CANDS {
+            let visible_local = |c: SymbolId| match offset {
+                Some(off) => self.function_local_visible(c, file, off),
+                None => !db.is_function_local(c),
+            };
             let homes: Vec<String> = all
                 .iter()
-                .filter(|&&c| db.symbol(c).kind.is_record() || db.symbol(c).kind == SymbolKind::TypeAlias)
-                .map(|&c| parent_of(&db.qualified_name(c)))
+                .copied()
+                .filter(|&c| visible_local(c) && (db.symbol(c).kind.is_record() || db.symbol(c).kind == SymbolKind::TypeAlias))
+                .map(|c| parent_of(&db.qualified_name(c)))
                 .collect();
-            if homes.iter().any(|h| *h != homes[0]) {
+            if !homes.is_empty() && homes.iter().any(|h| *h != homes[0]) {
                 let mut s = scope();
                 loop {
                     if homes.contains(&s) {
@@ -282,7 +295,7 @@ impl Query<'_> {
         for a in &mut ty.args {
             let stars = a.len() - a.trim_end_matches('*').len();
             if let Some(t) = parse_ty(&a[..a.len() - stars]) {
-                *a = self.qualify(t, scope, file).text() + &"*".repeat(stars);
+                *a = self.qualify(t, scope, file, offset).text() + &"*".repeat(stars);
             }
         }
         ty
@@ -290,13 +303,15 @@ impl Query<'_> {
 
     /// [`Self::qualify`] for a type written in the declaration of `id`.
     fn qualify_in(&self, ty: Ty, id: SymbolId) -> Ty {
+        let sym = self.idx.db.symbol(id);
         self.qualify(
             ty,
             &|| {
                 let q = self.idx.db.qualified_name(id);
                 q.rfind("::").map_or(String::new(), |i| q[..i].to_owned())
             },
-            self.idx.file_index(self.idx.db.files.path(self.idx.db.symbol(id).file)),
+            self.idx.file_index(self.idx.db.files.path(sym.file)),
+            Some(sym.name_offset),
         )
     }
 
@@ -305,7 +320,23 @@ impl Query<'_> {
         if ty.qual.is_empty() && self.is_enclosing_tparam(cx, &ty.head) {
             note_uncertain();
         }
-        self.qualify(ty, &|| cx.scopes.iter().map(|&s| self.idx.db.qualified_name(s)).max_by_key(String::len).unwrap_or_default(), self.idx.file_index(cx.path))
+        let fi = self.idx.file_index(cx.path);
+        let db = &self.idx.db;
+        self.qualify(
+            ty,
+            &|| {
+                let scope_q = cx.scopes.iter().map(|&s| db.qualified_name(s)).max_by_key(String::len).unwrap_or_default();
+                if let Some(enc) = self.enclosing_callable(fi, cx.offset) {
+                    let enc_q = db.qualified_name(enc);
+                    if !cx.scopes.iter().any(|&s| db.is_function_local(s)) && !enc_q.is_empty() {
+                        return enc_q;
+                    }
+                }
+                scope_q
+            },
+            fi,
+            Some(cx.offset),
+        )
     }
 
     /// Records `ids` may denote, following type aliases (`typedef struct _X X`,
@@ -470,7 +501,7 @@ impl Query<'_> {
         if expr.len() == 1 && expr[0].text(text) == "this" {
             return scopes.iter().copied().filter(|&c| db.symbol(c).kind.is_record()).take(1).collect();
         }
-        let cx = Cx { path, text, scopes };
+        let cx = Cx { path, text, scopes, offset: end as u32 };
         let Some(mut ty) = self.expr_ty(&cx, &toks[..start], expr, 0) else { return Vec::new() };
         if text[end..].starts_with("->") {
             ty = self.arrow_ty(&cx, ty);
@@ -483,7 +514,7 @@ impl Query<'_> {
         if expr_start >= expr_end || expr_end > toks.len() {
             return Vec::new();
         }
-        let cx = Cx { path, text, scopes };
+        let cx = Cx { path, text, scopes, offset: toks[expr_start].start };
         let Some(ty) = self.expr_ty(&cx, &toks[..expr_start], &toks[expr_start..expr_end], 0) else {
             return Vec::new();
         };
@@ -619,7 +650,7 @@ impl Query<'_> {
             i = matching_fwd(expr, i)? + 1;
         }
         let ty = if is_new {
-            self.qualify_at(cx, Ty { head: name.to_owned(), args: targs, qual: path.last().map(|q| q.to_string()).unwrap_or_default(), ptr: 1, vis: 0 })
+            self.qualify_at(cx, Ty { head: name.to_owned(), args: targs, qual: path.last().map(|q| q.to_string()).unwrap_or_default(), ptr: 1, vis: 0, vis_offset: None })
         } else if called && PASS_THROUGH.contains(&name) {
             note_uncertain();
             let args = &expr[open + 1..i - 1];
@@ -791,7 +822,7 @@ impl Query<'_> {
             }
         }
         let scopes = self.scopes_at(self.idx.file_index(path), decl_offset);
-        let cx = Cx { path, text, scopes: &scopes };
+        let cx = Cx { path, text, scopes: &scopes, offset: decl_offset };
         let toks = sig_tokens(&text[..cut]);
         let ty = self.ident_ty(&cx, &toks, name, 0)?;
         Some((ty.text(), ty.ptr))
@@ -878,8 +909,9 @@ impl Query<'_> {
             return targs.first().map(|a| Ty { head: "unique_ptr".to_owned(), args: vec![a.clone()], ..Ty::default() });
         }
         let db = &self.idx.db;
-        if !self.resolve_records(db.lookup(name).iter().copied()).is_empty() {
-            return Some(self.qualify_at(cx, Ty { head: name.to_owned(), args: targs.to_vec(), qual: qual.unwrap_or_default().to_owned(), ptr: 0, vis: 0 }));
+        let fi = self.idx.file_index(cx.path);
+        if !self.resolve_records(db.lookup(name).iter().copied().filter(|&c| self.function_local_visible(c, fi, cx.offset))).is_empty() {
+            return Some(self.qualify_at(cx, Ty { head: name.to_owned(), args: targs.to_vec(), qual: qual.unwrap_or_default().to_owned(), ptr: 0, vis: 0, vis_offset: None }));
         }
         let (in_scope, in_bases) = self.scope_set(cx.scopes);
         let is_fn = |c: SymbolId| db.name(c) == name && matches!(db.symbol(c).kind, SymbolKind::Function | SymbolKind::Method);
@@ -921,7 +953,7 @@ impl Query<'_> {
         let open = i + 1;
         let Some(close) = matching_fwd(toks, open) else { return cands };
         let scopes = self.scopes_at(self.idx.file_index(path), toks[i].start);
-        let cx = Cx { path, text, scopes: &scopes };
+        let cx = Cx { path, text, scopes: &scopes, offset: toks[i].start };
         let arg_tys: Vec<Option<Ty>> = split_call_args(&toks[open + 1..close]).into_iter().map(|a| self.expr_ty(&cx, &toks[..=open], a, 1)).collect();
         if arg_tys.iter().all(Option::is_none) {
             return cands;
@@ -1102,7 +1134,7 @@ impl Query<'_> {
     /// Record types that a non-pointer field `field` has (unwrapping type aliases and specializations).
     pub(super) fn field_records(&self, path: &str, text: &str, offset: u32, field: SymbolId) -> Vec<SymbolId> {
         let scopes = self.scopes_at(self.idx.file_index(path), offset);
-        let cx = Cx { path, text, scopes: &scopes };
+        let cx = Cx { path, text, scopes: &scopes, offset };
         let Some(ty) = self.decl_ty(&cx, field).filter(|t| t.ptr == 0) else { return Vec::new() };
         let ty = self.expand_alias(&cx, ty);
         let mut recs = self.resolve_records(self.lookup_ty(&ty));
@@ -1204,7 +1236,8 @@ impl Query<'_> {
             let close = matching_fwd(&toks, i + 1)?;
             Some(split_args(&toks[i + 2..close], head))
         })?;
-        Some(self.instantiate(cx, Ty { head: bname.to_owned(), args: written, qual: self.ty_of(base).qual, ptr: 0, vis: 0 }, derived, recv))
+        let base_ty = self.ty_of(base);
+        Some(self.instantiate(cx, Ty { head: bname.to_owned(), args: written, qual: base_ty.qual, ptr: 0, vis: base_ty.vis, vis_offset: base_ty.vis_offset }, derived, recv))
     }
 
     /// `ty`, written inside template `owner`, as seen from `recv = owner<args>`.
@@ -1226,7 +1259,7 @@ impl Query<'_> {
                 })
                 .map(Option::unwrap_or_default)
                 .collect();
-            return self.subst(cx, ty, owner, &params, &Ty { head: recv.head.clone(), args, qual: recv.qual.clone(), ptr: recv.ptr, vis: recv.vis }, 0);
+            return self.subst(cx, ty, owner, &params, &Ty { head: recv.head.clone(), args, qual: recv.qual.clone(), ptr: recv.ptr, vis: recv.vis, vis_offset: recv.vis_offset }, 0);
         }
         self.subst(cx, ty, owner, &params, recv, 0)
     }
@@ -1267,7 +1300,7 @@ impl Query<'_> {
                 None => a.clone(),
             })
             .collect();
-        Ty { head: ty.head.clone(), args, qual: ty.qual.clone(), ptr: ty.ptr, vis: ty.vis }
+        Ty { head: ty.head.clone(), args, qual: ty.qual.clone(), ptr: ty.ptr, vis: ty.vis, vis_offset: ty.vis_offset }
     }
 
     /// Source text of the file declaring `s`.
@@ -1339,7 +1372,9 @@ impl Query<'_> {
         let db = &self.idx.db;
         let q = db.qualified_name(id);
         let scope = q.rfind("::").map_or("", |i| &q[..i]);
-        Ty { head: db.name(id).to_owned(), args: Vec::new(), qual: format!("::{scope}"), ptr: 0, vis: 0 }
+        let sym = db.symbol(id);
+        let vis = self.idx.file_index(db.files.path(sym.file)).map_or(0, |f| f as u32 + 1);
+        Ty { head: db.name(id).to_owned(), args: Vec::new(), qual: format!("::{scope}"), ptr: 0, vis, vis_offset: Some(sym.name_offset) }
     }
 
     /// Resolves the receiver of `.` or `->` at `toks[op_idx]` in proof mode.
@@ -1359,7 +1394,7 @@ impl Query<'_> {
         if recv_start >= op_idx {
             return None;
         }
-        let cx = Cx { path, text, scopes };
+        let cx = Cx { path, text, scopes, offset: toks[op_idx].start };
         let ty = self.expr_ty(&cx, &toks[..recv_start], &toks[recv_start..op_idx], 0)?;
         if take_uncertain() {
             return None;
@@ -1479,7 +1514,7 @@ impl Query<'_> {
             }
         }
         clear_certainty();
-        let cx = Cx { path, text, scopes };
+        let cx = Cx { path, text, scopes, offset: arg[0].start };
         let Some(ty) = self.expr_ty(&cx, prefix, arg, 0) else {
             return false;
         };
@@ -1494,7 +1529,7 @@ impl Query<'_> {
     /// containing preprocessor conditionals (`#if`) inside the parameter list.
     pub(crate) fn parse_callable_arity(&self, path: &str, text: &str, id: SymbolId) -> Option<(usize, usize, bool)> {
         let s = self.idx.db.symbol(id);
-        let cx = Cx { path, text, scopes: &[] };
+        let cx = Cx { path, text, scopes: &[], offset: s.name_offset };
         // Bail out if the parameter list contains any `#` (conditional compilation inside params)
         // or if the closing `)` wasn't found within the header window.
         let safe_header = self.source_of(&cx, s, |src| {
@@ -1817,7 +1852,7 @@ fn declared_type_tail(toks: &[Token], text: &str) -> Option<Ty> {
         (true, true) => "::".to_owned(),
         (true, false) => format!("::{}", path.join("::")),
     };
-    let ty = Ty { head: toks[name].text(text).to_owned(), args, qual, ptr, vis: 0 };
+    let ty = Ty { head: toks[name].text(text).to_owned(), args, qual, ptr, vis: 0, vis_offset: None };
     Some(trait_result(&ty).unwrap_or(ty))
 }
 
@@ -2375,7 +2410,7 @@ impl Query<'_> {
                 };
                 // Skip n == 1 so 1-arg copy/move candidates always check implicit copy in `score_ctors`.
                 if !maybe_vexing && n != 1 {
-                    let empty_cx = Cx { path, text, scopes: &[] };
+                    let empty_cx = Cx { path, text, scopes: &[], offset: toks[i].start };
                     let mut arity_ok: Vec<SymbolId> = Vec::with_capacity(ctors.len());
                     for &c in &ctors {
                         let fits = match self.param_tys(&empty_cx, c) {
@@ -2401,7 +2436,7 @@ impl Query<'_> {
         }
 
         let scopes = self.scopes_at(self.idx.file_index(path), toks[i].start);
-        let cx = Cx { path, text, scopes: &scopes };
+        let cx = Cx { path, text, scopes: &scopes, offset: toks[i].start };
 
         match *site {
             CtorSite::Forwarding {

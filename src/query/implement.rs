@@ -399,7 +399,7 @@ impl Query<'_> {
         let (db, hier) = (&self.idx.db, &self.idx.hier);
         let s = db.symbol(id);
         let skip = SymbolFlags::DEFINITION | SymbolFlags::PURE | SymbolFlags::DELETED | SymbolFlags::DEFAULTED | SymbolFlags::INLINE | SymbolFlags::SCOPED;
-        if !s.kind.is_callable() || s.flags.intersects(skip) || hier.canonical(id) != id {
+        if !s.kind.is_callable() || s.flags.intersects(skip) || hier.canonical(id) != id || db.is_function_local(id) {
             return false;
         }
         match s.parent.map(|p| db.symbol(p).kind) {

@@ -262,7 +262,7 @@ impl Query<'_> {
                 let mut matched = Vec::new();
                 for &c in db.lookup(last) {
                     let c = self.idx.hier.canonical(c);
-                    if !db.symbol(c).kind.is_scope() {
+                    if !db.symbol(c).kind.is_scope() || !self.function_local_visible(c, fi, offset) {
                         continue;
                     }
                     buf.clear();

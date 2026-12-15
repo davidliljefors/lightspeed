@@ -529,6 +529,24 @@ impl SymbolDb {
         out.push_str(self.names.get(s.name));
     }
 
+    /// The innermost enclosing callable ancestor of `id`, if `id` is declared inside a function/method body.
+    pub fn enclosing_callable(&self, id: SymbolId) -> Option<SymbolId> {
+        let mut p = self.symbols[id].parent;
+        while let Some(x) = p {
+            let s = &self.symbols[x];
+            if s.kind.is_callable() {
+                return Some(x);
+            }
+            p = s.parent;
+        }
+        None
+    }
+
+    /// True when `id` is declared inside a callable's body.
+    pub fn is_function_local(&self, id: SymbolId) -> bool {
+        self.enclosing_callable(id).is_some()
+    }
+
     pub fn qualified_name(&self, id: SymbolId) -> String {
         let mut out = String::new();
         self.write_qualified_name(id, &mut out);

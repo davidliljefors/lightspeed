@@ -73,6 +73,7 @@ enum Storage {
     /// Whole map validated as UTF-8 at load time.
     Mapped(Mmap),
     Owned(String),
+    Shared(std::sync::Arc<str>),
 }
 
 pub struct SourceFile {
@@ -153,6 +154,15 @@ impl SourceFile {
         Self { storage: Storage::Owned(text), start, lossy: false }
     }
 
+    /// Wraps shared in-memory text without copying.
+    ///
+    /// Panics if the text is 4 GiB or larger.
+    pub fn from_arc(text: std::sync::Arc<str>) -> Self {
+        assert!(text.len() as u64 <= MAX_FILE_SIZE, "source text exceeds 4 GiB");
+        let start = bom_len(text.as_bytes());
+        Self { storage: Storage::Shared(text), start, lossy: false }
+    }
+
     #[inline]
     pub fn text(&self) -> &str {
         match &self.storage {
@@ -160,6 +170,7 @@ impl SourceFile {
             // and `start` sits on a char boundary (it is 0 or a full BOM).
             Storage::Mapped(map) => unsafe { std::str::from_utf8_unchecked(&map[self.start..]) },
             Storage::Owned(s) => &s[self.start..],
+            Storage::Shared(s) => &s[self.start..],
         }
     }
 

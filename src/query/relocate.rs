@@ -75,6 +75,9 @@ impl Query<'_> {
                 offset_on_callable_name(text.as_str(), name0, name1, s.extent_start, offset)
             })
             .min_by_key(|&id| db.symbol(id).extent_end - db.symbol(id).extent_start)?;
+        if db.is_function_local(id) {
+            return None;
+        }
         let s = db.symbol(id);
         let decl = idx.hier.canonical(id);
         let class = db.symbol(decl).parent.filter(|&p| db.symbol(p).kind.is_record())?;
@@ -163,6 +166,9 @@ impl Query<'_> {
                 offset_on_callable_name(text.as_str(), name0, name1, s.extent_start, offset)
             })
             .min_by_key(|&id| db.symbol(id).extent_end - db.symbol(id).extent_start)?;
+        if db.is_function_local(id) {
+            return None;
+        }
         let s = db.symbol(id);
         // An out-of-line definition hangs off its namespace; the class is the declaration's parent.
         let decl = idx.hier.canonical(id);

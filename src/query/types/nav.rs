@@ -77,14 +77,14 @@ impl Query<'_> {
         let db = &self.idx.db;
         let mut out = Vec::new();
         let scopes = self.scopes_at(self.idx.file_index(path), offset);
-        let cx = Cx { path, text, scopes: &scopes };
+        let cx = Cx { path, text, scopes: &scopes, offset };
         let mut tys: Vec<Ty> = Vec::new();
         if let Some(l) = self.local_at(path, text, offset) {
             let written = if l.auto { self.local_type(path, text, &l.name, l.decl_offset) } else { Some(l.signature.clone()) };
             if let Some(w) = written {
                 let toks = sig_tokens(&w);
                 let end = if l.auto { toks.len() } else { toks.iter().rposition(|t| t.text(&w) == l.name).unwrap_or(toks.len()) };
-                tys.extend(declared_type_tail(&toks[..end], &w));
+                tys.extend(declared_type_tail(&toks[..end], &w).map(|t| self.qualify_at(&cx, t)));
             }
         } else {
             for id in self.definition(path, text, offset) {

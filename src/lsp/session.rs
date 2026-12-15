@@ -428,7 +428,7 @@ impl Server {
         crate::log!("lightspeed: indexed {} files, {} symbols in {:.0} ms", idx.live_files().count(), idx.db.len(), ms);
         crate::log!("{}", idx.stats.report(rayon::current_num_threads()));
         crate::log!("{}", idx.memory_report());
-        let (store, shared): (_, _) = (idx.texts.clone(), idx.shared.clone());
+        let (store, shared, overlay) = (idx.texts.clone(), idx.shared.clone(), idx.overlay.clone());
         let files: Vec<(String, bool)> = idx.live_files().map(|(_, f)| (f.path.clone(), f.is_tu)).collect();
         self.index = Some(idx);
         // Every file is needed sooner or later; compress them all and warm header directives in the background.
@@ -436,10 +436,13 @@ impl Server {
             use rayon::prelude::*;
             let t = std::time::Instant::now();
             files.par_iter().for_each(|(p, is_tu)| {
+                if overlay.get(p).is_some() {
+                    return;
+                }
                 if let Some(text) = store.get(p)
                     && !*is_tu
                 {
-                    shared.warm_header(p, &text);
+                    shared.warm_header(p, &text, &overlay);
                 }
             });
             let (n, raw, packed) = store.stats();
@@ -501,6 +504,7 @@ impl Server {
         let t0 = std::time::Instant::now();
         let cfg = IndexConfig { cache: cdb_path.as_deref().and_then(crate::store::CacheConfig::for_project), ..IndexConfig::default() };
         let cdb_watch_path = cdb_path.clone();
+        let overlay = self.overlay.clone();
         match self.events.clone().filter(|_| self.background) {
             Some(tx) => {
                 let progress = Arc::new(Progress::default());
@@ -516,12 +520,17 @@ impl Server {
                             let sub = cdb.subset_for(&open_paths);
                             if !sub.entries.is_empty() {
                                 let tp = std::time::Instant::now();
-                                let partial = Index::build_with(sub, IndexConfig { cache: None, ..IndexConfig::default() }, None);
+                                let partial = Index::build_with_overlay(
+                                    sub,
+                                    IndexConfig { cache: None, ..IndexConfig::default() },
+                                    None,
+                                    overlay.clone(),
+                                );
                                 let _ = tx.send(Msg::PartialIndex(Box::new(partial), tp.elapsed().as_secs_f64() * 1e3));
                             }
                         }
                     }
-                    let idx = Index::build_with(cdb, cfg, Some(&progress));
+                    let idx = Index::build_with_overlay(cdb, cfg, Some(&progress), overlay);
                     let _ = tx.send(Msg::Indexed(Box::new(idx), t0.elapsed().as_secs_f64() * 1e3));
                 });
                 if let Err(e) = spawned {
@@ -530,7 +539,7 @@ impl Server {
                 }
             }
             None => {
-                let idx = Index::build(load(cdb_path), cfg);
+                let idx = Index::build_with_overlay(load(cdb_path), cfg, None, overlay);
                 self.install_index(idx, t0.elapsed().as_secs_f64() * 1e3);
             }
         }
@@ -652,6 +661,11 @@ impl Server {
         let mut refresh_tokens = false;
         let mut edited_docs: Vec<u64> = Vec::new();
         for (&key, d) in self.docs.iter_mut() {
+            if self.tombstones.contains_key(&key) {
+                d.dirty = false;
+                d.indexed = Some(d.text.clone());
+                continue;
+            }
             if !d.dirty {
                 // Beyond the eager limit nothing else refreshes a stale open file.
                 if !defer && idx.take_stale(&d.path) {
@@ -684,8 +698,10 @@ impl Server {
         let mut known_dirs: Option<hashbrown::HashSet<u64>> = None;
         while let Some(p) = self.fs_dirty.iter().next().cloned() {
             self.fs_dirty.remove(&p);
-            // The editor's buffer is the truth for open files.
-            if self.docs.contains_key(&path_key(&p)) {
+            // The editor's buffer is the truth for open files — except tombstoned ones,
+            // which must still be removed (and their dependents invalidated) on replay.
+            let key = path_key(&p);
+            if self.docs.contains_key(&key) && !self.tombstones.contains_key(&key) {
                 continue;
             }
             if !is_source_ext(Path::new(&p)) {
@@ -713,7 +729,10 @@ impl Server {
         // Files whose headers changed their macros are re-analysed, within the same time budget.
         while !defer && idx.has_queued_stale() && !deadline.is_some_and(|d| std::time::Instant::now() >= d) {
             let Some(p) = idx.next_stale() else { break };
-            let open = self.docs.get(&path_key(&p)).map(|d| d.text.clone());
+            let key = path_key(&p);
+            let open = (!self.tombstones.contains_key(&key))
+                .then(|| self.docs.get(&key).map(|d| d.text.clone()))
+                .flatten();
             idx.update(&p, open.as_deref());
             changed = true;
             refresh_tokens = true;

@@ -45,7 +45,7 @@ use crate::base::hash::FieldHasher;
 use crate::lexer::{Keyword, Token, TokenKind, lex_into};
 use expand::{Ctx, ExpTok, F_ARENA, F_BOL, F_MACRO, F_SPACE, F_UNTERMINATED, Texts};
 use macros::{Macro, MacroDelta, MacroKind, MacroTable, NONE};
-pub use vfs::{DiskFs, FileProvider, MemFs, normalize_path, path_key};
+pub use vfs::{DiskFs, FileProvider, MemFs, OverlayEntry, OverlayFs, OverlayStore, normalize_path, path_key};
 
 /// Which toolchain's predefined macros to assume (compile_commands does not
 /// tell us what the compiler predefines).
@@ -801,14 +801,24 @@ impl SharedHeaders {
         self.prologues.retain(|p| !p.has_dep(key));
     }
 
-    /// Pre-populates the cached directive stream of `path` from `src` if not already present.
-    pub fn warm_header(&self, path: &str, src: &str) {
+    /// Pre-populates the cached directive stream of `path` from `src` if not already present
+    /// and not currently overridden or tombstoned in `overlay`.
+    pub fn warm_header(&self, path: &str, src: &str, overlay: &vfs::OverlayStore) {
+        if overlay.get(path).is_some() {
+            return;
+        }
         let key = path_key(path);
-        let _ = self.headers.get_or_init(key, || {
+        let (r, loaded) = self.headers.get_or_init(key, || {
+            if overlay.get(path).is_some() {
+                return None;
+            }
             let mut toks = Vec::new();
             lex_into(src, &mut toks);
             Some(Arc::new(HeaderEntry::build(path.to_owned(), src, &toks)))
         });
+        if loaded && (r.is_none() || overlay.get(path).is_some()) {
+            self.headers.remove(key);
+        }
     }
 }
 
@@ -1027,8 +1037,8 @@ const MAX_SNAPSHOTS: usize = 16;
 const RESOLVE_CACHE_ENTRIES: usize = 50_000;
 
 /// Per-worker preprocessor. See the module docs.
-pub struct Preprocessor<'fs, P: FileProvider> {
-    pub(super) fs: &'fs P,
+pub struct Preprocessor<P: FileProvider> {
+    pub(super) fs: P,
     pub(super) cfg: PpConfig,
 
     snapshots: HashMap<u64, Snapshot, FxBuildHasher>,
@@ -1107,8 +1117,8 @@ fn cplusplus_for(std: &str) -> Option<u32> {
     })
 }
 
-impl<'fs, P: FileProvider> Preprocessor<'fs, P> {
-    pub fn new(fs: &'fs P, cfg: PpConfig) -> Self {
+impl<P: FileProvider> Preprocessor<P> {
+    pub fn new(fs: P, cfg: PpConfig) -> Self {
         let effective_profile = cfg.profile;
         Self {
             fs,
@@ -2023,7 +2033,7 @@ impl<'fs, P: FileProvider> Preprocessor<'fs, P> {
                 }
             }
         }
-        let fd = self.dir_state.get_or_build_flag_dirs(self.dirs_key, &self.dirs, self.fs);
+        let fd = self.dir_state.get_or_build_flag_dirs(self.dirs_key, &self.dirs, &self.fs);
         if fd.has_filter {
             let max_id = fd.dir_ids.iter().copied().filter(|&id| id != NONE).max();
             if let Some(m) = max_id {

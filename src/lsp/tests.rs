@@ -610,7 +610,8 @@ fn build_index_for(cdb_path: &str, subset: Option<&[String]>) -> crate::workspac
 fn doc_symbol_names(s: &mut Server, path: &str) -> Vec<String> {
     let mut out = Vec::new();
     s.handle(json!({"id": 500, "method": "textDocument/documentSymbol", "params": {"textDocument": {"uri": path_to_uri(path)}}}), &mut out);
-    out.last()
+    out.iter()
+        .find(|m| m["id"] == 500)
         .and_then(|m| m["result"].as_array())
         .map(|arr| arr.iter().filter_map(|v| v["name"].as_str().map(str::to_owned)).collect())
         .unwrap_or_default()
@@ -1462,6 +1463,339 @@ fn move_definition_emits_focus_and_versioned_document_changes() {
     assert!(cpp_dc["textDocument"]["version"].is_null());
     assert_eq!(resolved["focus"]["uri"], path_to_uri(&cpp_path));
     assert_eq!(resolved["focus"]["editIndex"], 0);
+}
+
+#[test]
+fn overlay_edited_header_propagates_macro_and_symbol_to_open_includer() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_str().unwrap().replace('\\', "/");
+    let hdr = format!("{root}/cfg.h");
+    let cpp = format!("{root}/main.cpp");
+    let hdr_disk = "#define ENABLE_EXTRA 0\nstruct Base { int a; };\n";
+    let hdr_edited = "#define ENABLE_EXTRA 1\nstruct Base { int a; int added; };\n";
+    let cpp_src = "#include \"cfg.h\"\n#if ENABLE_EXTRA\nint extra_fn() { return 1; }\n#endif\nint always_fn(Base b) { return b.added; }\n";
+    std::fs::write(&hdr, hdr_disk).unwrap();
+    std::fs::write(&cpp, cpp_src).unwrap();
+    std::fs::write(
+        format!("{root}/compile_commands.json"),
+        serde_json::to_string(&json!([{"directory": root, "file": "main.cpp", "arguments": ["clang++", "-c", "main.cpp"]}])).unwrap(),
+    )
+    .unwrap();
+
+    let mut s = Server::new(None);
+    let mut out = Vec::new();
+    s.handle(
+        json!({"id": 1, "method": "initialize", "params": {"rootUri": path_to_uri(&root), "initializationOptions": {"diagnostics": "all"}}}),
+        &mut out,
+    );
+    s.handle(
+        json!({"method": "textDocument/didOpen", "params": {"textDocument": {"uri": path_to_uri(&cpp), "version": 1, "text": cpp_src}}}),
+        &mut out,
+    );
+    let cpp_uri = path_to_uri(&cpp);
+    let init_diags = out
+        .iter()
+        .rev()
+        .find(|m| m["method"] == "textDocument/publishDiagnostics" && m["params"]["uri"] == cpp_uri)
+        .expect("expected initial diagnostics for main.cpp");
+    assert!(
+        !init_diags["params"]["diagnostics"].as_array().unwrap().is_empty(),
+        "initially Base::added is missing so main.cpp must have a diagnostic"
+    );
+    s.handle(
+        json!({"method": "textDocument/didOpen", "params": {"textDocument": {"uri": path_to_uri(&hdr), "version": 1, "text": hdr_disk}}}),
+        &mut out,
+    );
+    assert_eq!(doc_symbol_names(&mut s, &cpp), vec!["always_fn"]);
+
+    // Edit cfg.h in-memory only (disk still has ENABLE_EXTRA 0 and no `added` field).
+    out.clear();
+    s.handle(
+        json!({"method": "textDocument/didChange", "params": {"textDocument": {"uri": path_to_uri(&hdr), "version": 2}, "contentChanges": [{"text": hdr_edited}]}}),
+        &mut out,
+    );
+    s.handle(
+        json!({"id": 2, "method": "textDocument/documentSymbol", "params": {"textDocument": {"uri": path_to_uri(&cpp)}}}),
+        &mut out,
+    );
+    let syms: Vec<&str> = out
+        .iter()
+        .find(|m| m["id"] == 2)
+        .and_then(|m| m["result"].as_array())
+        .unwrap()
+        .iter()
+        .filter_map(|v| v["name"].as_str())
+        .collect();
+    assert!(syms.contains(&"extra_fn"), "expected extra_fn after overlay header edit: {syms:?}");
+    let cpp_diags = out
+        .iter()
+        .rev()
+        .find(|m| m["method"] == "textDocument/publishDiagnostics" && m["params"]["uri"] == cpp_uri)
+        .expect("expected refreshed diagnostics for open includer");
+    assert!(
+        cpp_diags["params"]["diagnostics"].as_array().unwrap().is_empty(),
+        "open includer should see Base::added from overlay header: {cpp_diags}"
+    );
+
+    // Closing cfg.h without saving reverts overlay to disk and re-hides extra_fn.
+    out.clear();
+    s.handle(
+        json!({"method": "textDocument/didClose", "params": {"textDocument": {"uri": path_to_uri(&hdr)}}}),
+        &mut out,
+    );
+    assert_eq!(doc_symbol_names(&mut s, &cpp), vec!["always_fn"]);
+}
+
+#[test]
+fn overlay_memory_only_header_resolves_include_indexes_and_cleans_up_on_close() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_str().unwrap().replace('\\', "/");
+    let cpp = format!("{root}/main.cpp");
+    let vhdr = format!("{root}/virtual_only.h");
+    let nested_vhdr = format!("{root}/sub/nested_virtual.h");
+    let cpp_initial = "int base = 1;\n";
+    let cpp_with_inc = "#include \"virtual_only.h\"\nint use_v(VirtualType x, NestedVirtual y) { return x.v + y.n; }\n";
+    let vhdr_src = "#include \"sub/nested_virtual.h\"\nstruct VirtualType { int v; };\n";
+    std::fs::write(&cpp, cpp_initial).unwrap();
+    std::fs::write(
+        format!("{root}/compile_commands.json"),
+        serde_json::to_string(&json!([{"directory": root, "file": "main.cpp", "arguments": ["clang++", "-c", "main.cpp"]}])).unwrap(),
+    )
+    .unwrap();
+
+    let mut s = Server::new(None);
+    let mut out = Vec::new();
+    s.handle(
+        json!({"id": 1, "method": "initialize", "params": {"rootUri": path_to_uri(&root), "initializationOptions": {"diagnostics": "all"}}}),
+        &mut out,
+    );
+    // Open main.cpp first so the disk DirFilter for `root` is already built and cached.
+    s.handle(
+        json!({"method": "textDocument/didOpen", "params": {"textDocument": {"uri": path_to_uri(&cpp), "version": 1, "text": cpp_initial}}}),
+        &mut out,
+    );
+
+    // Open a brand-new header that does NOT exist on disk, then #include it from main.cpp.
+    // Use background=false? didOpen doesn't immediately apply; didChange on main.cpp applies
+    // and exercises OverlayFs DirFilter bypass + Index::update pending header loop.
+    // Put a memory-only header in a non-existent subdirectory directly in OverlayStore
+    // (not in docs) to guarantee Index::update's `pending` header loop indexes it.
+    s.overlay.put(&nested_vhdr, std::sync::Arc::from("struct NestedVirtual { int n; };\n"));
+    s.handle(
+        json!({"method": "textDocument/didOpen", "params": {"textDocument": {"uri": path_to_uri(&vhdr), "version": 1, "text": vhdr_src}}}),
+        &mut out,
+    );
+    out.clear();
+    s.handle(
+        json!({"method": "textDocument/didChange", "params": {"textDocument": {"uri": path_to_uri(&cpp), "version": 2}, "contentChanges": [{"text": cpp_with_inc}]}}),
+        &mut out,
+    );
+    assert!(s.apply_pending() || s.index().unwrap().file_index(&vhdr).is_some());
+
+    // #include link resolves to the memory-only header and both VirtualType & NestedVirtual are indexed.
+    out.clear();
+    s.handle(
+        json!({"id": 2, "method": "textDocument/documentLink", "params": {"textDocument": {"uri": path_to_uri(&cpp)}}}),
+        &mut out,
+    );
+    let links = out[0]["result"].as_array().unwrap();
+    assert_eq!(links.len(), 1, "expected #include link to virtual_only.h: {links:?}");
+    assert_eq!(links[0]["target"], path_to_uri(&vhdr));
+    assert!(!s.index().unwrap().db.lookup("VirtualType").is_empty());
+    assert!(
+        !s.index().unwrap().db.lookup("NestedVirtual").is_empty(),
+        "memory-only header in pending loop must be indexed rather than removed"
+    );
+
+    // Definition on VirtualType in main.cpp jumps to virtual_only.h.
+    out.clear();
+    s.handle(
+        json!({"id": 3, "method": "textDocument/definition", "params": {"textDocument": {"uri": path_to_uri(&cpp)}, "position": {"line": 1, "character": 12}}}),
+        &mut out,
+    );
+    let defs = out[0]["result"].as_array().unwrap();
+    assert!(
+        defs.iter().any(|d| d["uri"] == path_to_uri(&vhdr)),
+        "expected definition in virtual_only.h: {defs:?}"
+    );
+
+    // Closing the memory-only header removes it from the index and breaks the #include link.
+    out.clear();
+    s.handle(
+        json!({"method": "textDocument/didClose", "params": {"textDocument": {"uri": path_to_uri(&vhdr)}}}),
+        &mut out,
+    );
+    s.apply_pending();
+    assert!(s.index().unwrap().file_index(&vhdr).is_none());
+    assert!(s.index().unwrap().db.lookup("VirtualType").is_empty());
+    out.clear();
+    s.handle(
+        json!({"id": 4, "method": "textDocument/documentLink", "params": {"textDocument": {"uri": path_to_uri(&cpp)}}}),
+        &mut out,
+    );
+    let link_resp = out.iter().find(|m| m["id"] == 4).unwrap();
+    assert!(
+        link_resp["result"].as_array().unwrap().is_empty(),
+        "closed memory-only header must no longer resolve: {link_resp}"
+    );
+}
+
+#[test]
+fn overlay_deletions_hides_disk_header_and_restores_when_cleared() {
+    use crate::pp::vfs::{FileProvider, OverlayFs};
+    use crate::query::TextSource;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_str().unwrap().replace('\\', "/");
+    let hdr = format!("{root}/gone.h");
+    let cpp = format!("{root}/main.cpp");
+    let hdr_src = "struct GoneType { int g; };\n";
+    let cpp_src = "#include \"gone.h\"\nint use_g(GoneType x) { return x.g; }\n";
+    std::fs::write(&hdr, hdr_src).unwrap();
+    std::fs::write(&cpp, cpp_src).unwrap();
+    std::fs::write(
+        format!("{root}/compile_commands.json"),
+        serde_json::to_string(&json!([{"directory": root, "file": "main.cpp", "arguments": ["clang++", "-c", "main.cpp"]}])).unwrap(),
+    )
+    .unwrap();
+
+    let mut s = Server::new(None);
+    let mut out = Vec::new();
+    s.handle(
+        json!({"id": 1, "method": "initialize", "params": {"rootUri": path_to_uri(&root), "initializationOptions": {"diagnostics": "all"}}}),
+        &mut out,
+    );
+    s.handle(
+        json!({"method": "textDocument/didOpen", "params": {"textDocument": {"uri": path_to_uri(&cpp), "version": 1, "text": cpp_src}}}),
+        &mut out,
+    );
+    assert!(!s.index().unwrap().db.lookup("GoneType").is_empty());
+
+    // Virtually delete gone.h via lightspeed/setOverlayDeletions.
+    out.clear();
+    s.handle(
+        json!({"method": "lightspeed/setOverlayDeletions", "params": {"uris": [path_to_uri(&hdr)]}}),
+        &mut out,
+    );
+    assert!(s.index().unwrap().db.lookup("GoneType").is_empty(), "tombstoned header symbols must be removed");
+    assert!(s.index().unwrap().file_index(&hdr).is_none(), "tombstoned header must be removed from index");
+    {
+        let ov = super::Overlay(&s.docs, s.index.as_ref());
+        assert!(ov.text(&hdr).is_none(), "Overlay::text must return None for tombstoned file");
+        assert!(ov.text_checked(&hdr).is_none(), "Overlay::text_checked must return None for tombstoned file");
+    }
+    let cpp_uri = path_to_uri(&cpp);
+    let del_diags = out
+        .iter()
+        .rev()
+        .find(|m| m["method"] == "textDocument/publishDiagnostics" && m["params"]["uri"] == cpp_uri)
+        .expect("expected diagnostics refresh after tombstone");
+    assert!(
+        !del_diags["params"]["diagnostics"].as_array().unwrap().is_empty(),
+        "expected missing-include / unknown-type diagnostic for tombstoned header: {del_diags}"
+    );
+
+    // Even if the tombstoned header is opened as empty in docs, OverlayFs::exists stays false.
+    s.handle(
+        json!({"method": "textDocument/didOpen", "params": {"textDocument": {"uri": path_to_uri(&hdr), "version": 1, "text": ""}}}),
+        &mut out,
+    );
+    assert!(
+        !OverlayFs::new(s.overlay.clone()).exists(&hdr),
+        "OverlayFs::exists must stay false for tombstoned file even if opened empty"
+    );
+    out.clear();
+    s.handle(
+        json!({"id": 2, "method": "textDocument/documentLink", "params": {"textDocument": {"uri": path_to_uri(&cpp)}}}),
+        &mut out,
+    );
+    assert!(out[0]["result"].as_array().unwrap().is_empty(), "tombstoned #include must not resolve");
+    s.handle(
+        json!({"method": "textDocument/didClose", "params": {"textDocument": {"uri": path_to_uri(&hdr)}}}),
+        &mut out,
+    );
+
+    // Clear all tombstones -> disk header restores cleanly and diagnostics clear.
+    out.clear();
+    s.handle(
+        json!({"method": "lightspeed/setOverlayDeletions", "params": {"uris": []}}),
+        &mut out,
+    );
+    assert!(!s.index().unwrap().db.lookup("GoneType").is_empty(), "restored header symbols must re-index");
+    let restored_diags = out
+        .iter()
+        .rev()
+        .find(|m| m["method"] == "textDocument/publishDiagnostics" && m["params"]["uri"] == cpp_uri)
+        .expect("expected diagnostics refresh after restore");
+    assert!(
+        restored_diags["params"]["diagnostics"].as_array().unwrap().is_empty(),
+        "restored header should clear diagnostics: {restored_diags}"
+    );
+    out.clear();
+    s.handle(
+        json!({"id": 3, "method": "textDocument/documentLink", "params": {"textDocument": {"uri": path_to_uri(&cpp)}}}),
+        &mut out,
+    );
+    let links = out[0]["result"].as_array().unwrap();
+    assert_eq!(links.len(), 1);
+    assert_eq!(links[0]["target"], path_to_uri(&hdr));
+}
+
+#[test]
+fn tombstone_during_background_build_replays_on_full_index_swap() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_str().unwrap().replace('\\', "/");
+    let hdr = format!("{root}/gone.h");
+    let a = format!("{root}/a.cpp");
+    let cdb_path = format!("{root}/compile_commands.json");
+    let hdr_src = "#define GONE_ACTIVE 1\nstruct GoneDuringBuild {};\n";
+    let a_src = "#include \"gone.h\"\n#ifdef GONE_ACTIVE\nint active_only() { return 1; }\n#endif\nint a_fn() { return 0; }\n";
+    std::fs::write(&hdr, hdr_src).unwrap();
+    std::fs::write(&a, a_src).unwrap();
+    std::fs::write(
+        &cdb_path,
+        serde_json::to_string(&json!([{"directory": root, "file": "a.cpp", "arguments": ["clang++", "-c", "a.cpp"]}])).unwrap(),
+    )
+    .unwrap();
+
+    let mut s = Server::new(None);
+    s.background = true;
+    s.building = Some(std::sync::Arc::default());
+
+    // Full index snapshot built from disk (sharing Server's OverlayStore, as start_index does)
+    // before the tombstone notification arrives.
+    let cdb = crate::workspace::compile_commands::CompileDb::load(std::path::Path::new(&cdb_path)).unwrap();
+    let full = crate::workspace::index::Index::build_with_overlay(
+        cdb,
+        crate::workspace::index::IndexConfig { cache: None, ..Default::default() },
+        None,
+        s.overlay.clone(),
+    );
+    assert!(!full.db.lookup("GoneDuringBuild").is_empty());
+    assert!(!full.db.lookup("active_only").is_empty());
+
+    let mut out = Vec::new();
+    // Open BOTH gone.h and its includer a.cpp, then tombstone the open gone.h during the build.
+    s.handle(
+        json!({"method": "textDocument/didOpen", "params": {"textDocument": {"uri": path_to_uri(&hdr), "version": 1, "text": ""}}}),
+        &mut out,
+    );
+    s.handle(
+        json!({"method": "textDocument/didOpen", "params": {"textDocument": {"uri": path_to_uri(&a), "version": 1, "text": a_src}}}),
+        &mut out,
+    );
+    s.handle(
+        json!({"method": "lightspeed/setOverlayDeletions", "params": {"uris": [path_to_uri(&hdr)]}}),
+        &mut out,
+    );
+
+    // Full index lands; the tombstone recorded during the build must remove the open header
+    // and invalidate its dependent a.cpp so `active_only` disappears.
+    s.finish_full_index(full, 10.0, &mut out);
+    let idx = s.index().unwrap();
+    assert!(idx.db.lookup("GoneDuringBuild").is_empty(), "tombstone during build must remove open header after full swap");
+    assert!(idx.file_index(&hdr).is_none());
+    assert!(idx.db.lookup("active_only").is_empty(), "dependent a.cpp must be re-analyzed without tombstoned header");
 }
 
 

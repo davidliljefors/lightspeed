@@ -179,6 +179,7 @@ impl Query<'_> {
             (!strip_ctors || !matches!(k, SymbolKind::Constructor | SymbolKind::Destructor))
                 && kind_ok(k)
                 && (!elaborated || k.is_type() || k == SymbolKind::Macro)
+                && self.function_local_visible(c, fi, offset)
         };
         let all_named = || -> Vec<SymbolId> {
             let mut v: Vec<SymbolId> = same_name().iter().map(|&c| hier.canonical(c)).filter(|&c| keep(c)).collect();
@@ -316,6 +317,7 @@ impl Query<'_> {
                         .filter(|&c| {
                             let s = db.symbol(c);
                             s.kind == crate::symbols::SymbolKind::TypeAlias
+                                && self.function_local_visible(c, fi, offset)
                                 && !s.parent.is_some_and(|p| {
                                     let p = hier.canonical(p);
                                     db.symbol(p).kind.is_record() && !in_scope.contains(&p) && !in_bases.contains(&p)
@@ -348,7 +350,7 @@ impl Query<'_> {
                     let want_rec = qual.join("::");
                     let mut bases = Vec::new();
                     for &rec in db.lookup(last_q) {
-                        if db.symbol(rec).kind.is_record() {
+                        if db.symbol(rec).kind.is_record() && self.function_local_visible(rec, fi, offset) {
                             let rq = db.qualified_name(rec);
                             if rq == want_rec || (!global && rq.strip_suffix(&want_rec).is_some_and(|p| p.ends_with("::"))) {
                                 hier.all_bases(rec, &mut bases);
@@ -579,6 +581,7 @@ impl Query<'_> {
         if let Some(key) = shared_key
             && !by_overloads
             && !saw_internal
+            && !out.iter().any(|&c| db.is_function_local(c))
         {
             self.unknown_receiver.lock().unwrap().insert(key, std::sync::Arc::new(out.clone()));
         }
@@ -644,7 +647,11 @@ impl Query<'_> {
                     .lookup(name)
                     .iter()
                     .map(|&c| hier.canonical(c))
-                    .filter(|&c| db.symbol(c).kind.is_type() && self.visible_unqualified(c, &in_scope, &in_bases, decls_at))
+                    .filter(|&c| {
+                        db.symbol(c).kind.is_type()
+                            && self.function_local_visible(c, fi, toks[i].start)
+                            && self.visible_unqualified(c, &in_scope, &in_bases, decls_at)
+                    })
                     .collect();
                 cands.sort_unstable();
                 cands.dedup();
@@ -692,6 +699,19 @@ impl Query<'_> {
                 _ => return false,
             }
         }
+    }
+
+    /// True when `c` is visible from `(fi, offset)`: non-local symbols are always
+    /// visible here; function-local symbols are only visible from the same file and
+    /// inside their enclosing callable's extent (`extent_start..=extent_end`).
+    pub(super) fn function_local_visible(&self, c: SymbolId, fi: Option<usize>, offset: u32) -> bool {
+        let db = &self.idx.db;
+        let Some(enc) = db.enclosing_callable(c) else { return true };
+        let Some(fi) = fi else { return false };
+        let enc_s = db.symbol(enc);
+        self.idx.file_index(db.files.path(enc_s.file)) == Some(fi)
+            && offset >= enc_s.extent_start
+            && offset <= enc_s.extent_end
     }
 
     /// Whether `c` can be named without qualification from a scope whose

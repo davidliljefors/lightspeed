@@ -196,6 +196,20 @@ fn resolve_base(db: &SymbolDb, e: &crate::symbols::BaseEdge, chain: &mut Vec<Nam
         if !s.kind.is_record() || c == e.derived {
             continue;
         }
+        if let Some(base_enc) = db.enclosing_callable(c) {
+            let mut cur = db.symbol(e.derived).parent;
+            let mut inside = false;
+            while let Some(x) = cur {
+                if x == base_enc {
+                    inside = true;
+                    break;
+                }
+                cur = db.symbol(x).parent;
+            }
+            if !inside {
+                continue;
+            }
+        }
         let mut m = 0usize;
         let mut p = s.parent;
         while let Some(x) = p {
