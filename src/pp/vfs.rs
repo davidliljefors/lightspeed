@@ -370,7 +370,7 @@ const SUBDIR_KEY_SALT: u64 = 0x6469_7265_6e74_7279;
 /// direct subdirectories, sorted by `entry_key`.
 pub fn list_dir_entries(dir: &str) -> Vec<(u64, u64)> {
     let mut v = Vec::new();
-    dir_cache::each_entry(dir, |full, is_dir| {
+    dir_cache::each_entry(dir, |full, is_dir, _| {
         if is_dir {
             v.push((path_key(full) ^ SUBDIR_KEY_SALT, subdir_name_key(full)));
         } else {
@@ -381,9 +381,35 @@ pub fn list_dir_entries(dir: &str) -> Vec<(u64, u64)> {
     v
 }
 
-/// Replaces the cached listing of `dir` with `keys` (a fresh [`list_dir_keys`]).
-pub fn seed_dir(dir: &str, keys: &[u64]) {
-    dir_cache::seed(dir, keys);
+/// Lists `dir` from disk now, returning `(entry_key, dep_name_key)` sorted
+/// by `entry_key`, harvested `(path_key, (mtime_ns, size))` for regular files,
+/// and direct child entry name hashes for seeding [`seed_dir`]'s `might_contain` table.
+/// On Windows, `DirEntry::metadata()` reuses `FindNextFileW` data with zero extra syscalls.
+pub fn list_dir_entries_with_stats(dir: &str) -> (Vec<(u64, u64)>, Vec<(u64, (i64, u64))>, Vec<u64>) {
+    let mut entries = Vec::new();
+    let mut stats = Vec::new();
+    let mut entry_hashes = Vec::new();
+    dir_cache::each_entry_all(dir, |eh, full, is_dir, stat| {
+        entry_hashes.push(eh);
+        if let Some(full) = full {
+            let pk = path_key(full);
+            if is_dir {
+                entries.push((pk ^ SUBDIR_KEY_SALT, subdir_name_key(full)));
+            } else {
+                entries.push((pk, name_key(full)));
+                if let Some(st) = stat {
+                    stats.push((pk, st));
+                }
+            }
+        }
+    });
+    entries.sort_unstable();
+    (entries, stats, entry_hashes)
+}
+
+/// Replaces the cached listing of `dir` with `keys` and direct child `entry_hashes`.
+pub fn seed_dir(dir: &str, keys: &[u64], entry_hashes: &[u64]) {
+    dir_cache::seed(dir, keys, entry_hashes);
 }
 
 mod dir_cache {
@@ -456,8 +482,9 @@ mod dir_cache {
         }
     }
 
-    /// Calls `f` with the full path and `is_dir` for every file and direct subdirectory in `dir`.
-    pub fn each_entry(dir: &str, mut f: impl FnMut(&str, bool)) {
+    /// Calls `f` with `(entry_hash, full_path_if_file_or_dir, is_dir, optional_stat)` for
+    /// every direct entry in `dir`, matching `list`'s `entries` hash set.
+    pub fn each_entry_all(dir: &str, mut f: impl FnMut(u64, Option<&str>, bool, Option<(i64, u64)>)) {
         let p = match dir {
             "" => "/".to_owned(),
             d if d.ends_with(':') => format!("{d}/"),
@@ -466,25 +493,44 @@ mod dir_cache {
         let Ok(rd) = std::fs::read_dir(&p) else { return };
         let mut full = String::with_capacity(dir.len() + 64);
         for e in rd.flatten() {
-            let Ok(ft) = e.file_type() else { continue };
-            let (is_file, is_dir) = if ft.is_file() {
-                (true, false)
+            let Some(n) = e.file_name().to_str().map(str::to_owned) else { continue };
+            let eh = ci_hash(&n);
+            let entry_hash = if eh == 0 { 1 } else { eh };
+            let Ok(ft) = e.file_type() else {
+                f(entry_hash, None, false, None);
+                continue;
+            };
+            let (is_file, is_dir, stat) = if ft.is_file() {
+                let st = e.metadata().ok().and_then(|m| crate::base::source::file_stat(&m));
+                (true, false, st)
             } else if ft.is_dir() {
-                (false, true)
+                (false, true, None)
             } else if ft.is_symlink() {
                 let p = e.path();
-                (Path::new(&p).is_file(), Path::new(&p).is_dir())
+                (Path::new(&p).is_file(), Path::new(&p).is_dir(), None)
             } else {
-                (false, false)
+                (false, false, None)
             };
-            if (is_file || is_dir) && let Some(n) = e.file_name().to_str() {
+            if is_file || is_dir {
                 full.clear();
                 full.push_str(dir);
                 full.push('/');
-                full.push_str(n);
-                f(&full, is_dir);
+                full.push_str(&n);
+                f(entry_hash, Some(&full), is_dir, stat);
+            } else {
+                f(entry_hash, None, false, None);
             }
         }
+    }
+
+    /// Calls `f` with the full path, `is_dir`, and optional `(mtime_ns, size)` for
+    /// every file and direct subdirectory in `dir`.
+    pub fn each_entry(dir: &str, mut f: impl FnMut(&str, bool, Option<(i64, u64)>)) {
+        each_entry_all(dir, |_, full, is_dir, stat| {
+            if let Some(full) = full {
+                f(full, is_dir, stat);
+            }
+        });
     }
 
     pub fn entry_hash(s: &str) -> u64 {
@@ -592,13 +638,13 @@ mod dir_cache {
         GEN.fetch_add(1, Ordering::Release);
     }
 
-    pub fn seed(dir: &str, keys: &[u64]) {
+    pub fn seed(dir: &str, keys: &[u64], entry_hashes: &[u64]) {
         let key = ci_hash(dir);
         let cell = Arc::new(OnceLock::new());
         let _ = cell.set(Dir {
             path: dir.to_owned(),
             keys: keys.iter().copied().collect(),
-            entries: None,
+            entries: Some(entry_hashes.iter().copied().collect()),
         });
         shards()[key as usize % SHARDS].write().unwrap().insert(key, cell);
         GEN.fetch_add(1, Ordering::Release);

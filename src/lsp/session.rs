@@ -56,7 +56,7 @@ impl Server {
                 match read_frame(&mut input) {
                     Ok(Some(buf)) => match serde_json::from_slice::<Value>(&buf) {
                         Ok(v) => {
-                            input_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            input_seq.fetch_add(1, std::sync::atomic::Ordering::Release);
                             if v["method"] == "$/cancelRequest" {
                                 cancel.cancel(v["params"]["id"].clone());
                             }
@@ -110,6 +110,7 @@ impl Server {
             }
             match next {
                 Ok(Msg::Rpc(v)) => {
+                    self.consumed_seq += 1;
                     if v["method"] == "$/cancelRequest" {
                         // Requests are answered in arrival order, so a cancel for an id answered
                         // before this point is late; one for an unseen id precedes its request.
@@ -429,22 +430,45 @@ impl Server {
         crate::log!("{}", idx.stats.report(rayon::current_num_threads()));
         crate::log!("{}", idx.memory_report());
         let (store, shared, overlay) = (idx.texts.clone(), idx.shared.clone(), idx.overlay.clone());
+        let open_flag_sets = idx.open_doc_base_flag_sets(self.docs.values().map(|d| d.path.as_str()));
         let files: Vec<(String, bool)> = idx.live_files().map(|(_, f)| (f.path.clone(), f.is_tu)).collect();
         self.index = Some(idx);
-        // Every file is needed sooner or later; compress them all and warm header directives in the background.
+        // Prebuild open documents' shared base prologues first, then compress all files and warm header directives in the background.
         let _ = std::thread::Builder::new().name("lightspeed-texts".into()).spawn(move || {
             use rayon::prelude::*;
             let t = std::time::Instant::now();
-            files.par_iter().for_each(|(p, is_tu)| {
-                if overlay.get(p).is_some() {
-                    return;
+            store.reserve(files.len());
+            let warm = || {
+                if !open_flag_sets.is_empty() {
+                    open_flag_sets.par_iter().for_each(|fs| {
+                        let mut pp = crate::pp::Preprocessor::new(
+                            crate::pp::vfs::OverlayFs::new(overlay.clone()),
+                            crate::pp::PpConfig::default(),
+                        );
+                        pp.set_shared(shared.clone());
+                        pp.prebuild_base_prologue(fs);
+                    });
                 }
-                if let Some(text) = store.get(p)
-                    && !*is_tu
-                {
-                    shared.warm_header(p, &text, &overlay);
-                }
-            });
+                files.par_iter().for_each(|(p, is_tu)| {
+                    if overlay.get(p).is_some() {
+                        return;
+                    }
+                    if let Some(text) = store.get(p)
+                        && !*is_tu
+                    {
+                        shared.warm_header(p, &text, &overlay);
+                    }
+                });
+            };
+            let threads = (rayon::current_num_threads() / 4).clamp(2, 8);
+            match rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .thread_name(|i| format!("lightspeed-warm-{i}"))
+                .build()
+            {
+                Ok(pool) => pool.install(warm),
+                Err(_) => warm(),
+            }
             let (n, raw, packed) = store.stats();
             crate::log!("lightspeed: cached {n} files, {} MB as {} MB in {:.1} s", raw >> 20, packed >> 20, t.elapsed().as_secs_f64());
         });
@@ -837,31 +861,37 @@ impl Server {
         }
     }
 
+    /// Returns true when the reader thread has received RPC input that the main loop has not yet consumed.
+    pub(in crate::lsp) fn has_pending_input(&self) -> bool {
+        self.input_seq.load(std::sync::atomic::Ordering::Acquire) != self.consumed_seq
+    }
+
     /// Publishes Phase 1 + Phase 2 diagnostics for one open document (when diagnostics are enabled).
-    pub(in crate::lsp) fn publish_diagnostics(&mut self, path: &str, out: &mut Vec<Value>) {
+    /// Returns `true` if completed or skipped normally, or `false` if cancelled due to pending input.
+    pub(in crate::lsp) fn publish_diagnostics(&mut self, path: &str, out: &mut Vec<Value>) -> bool {
         let mode = self.diagnostics_mode();
         if !mode.is_enabled()
             || self.partial_index
             || self.building.is_some()
             || self.cdb_reload_after_build
         {
-            return;
+            return true;
         }
-        let Some(idx) = self.index.as_ref() else { return };
+        let Some(idx) = self.index.as_ref() else { return true };
         if idx.is_dirty() {
-            return;
+            return true;
         }
         let key = path_key(path);
-        let Some(doc) = self.docs.get(&key) else { return };
+        let Some(doc) = self.docs.get(&key) else { return true };
         if doc.dirty || doc.ahead() {
-            return;
+            return true;
         }
         if self.diag_due.is_some_and(|due| std::time::Instant::now() < due)
             && self.diag_pending.contains(Path::new(&doc.path))
         {
-            return;
+            return true;
         }
-        let Some(data) = idx.diagnostics(&doc.path) else { return };
+        let Some(data) = idx.diagnostics(&doc.path) else { return true };
 
         let mut combined: Vec<crate::diagnostics::Diagnostic> = if mode.includes_syntax() {
             data.diagnostics.clone()
@@ -879,16 +909,21 @@ impl Server {
                 })
             });
             if !has_broken_open_header {
-                let seq = self.input_seq.load(std::sync::atomic::Ordering::Relaxed);
+                if self.has_pending_input() {
+                    let pending_path = PathBuf::from(&doc.path);
+                    self.diag_pending.insert(pending_path);
+                    return false;
+                }
+                let expected = self.consumed_seq;
                 let input_seq = &self.input_seq;
-                let cancel_fn = || input_seq.load(std::sync::atomic::Ordering::Relaxed) != seq;
+                let cancel_fn = move || input_seq.load(std::sync::atomic::Ordering::Acquire) != expected;
                 let overlay = super::Overlay(&self.docs, self.index.as_ref());
                 let q = crate::query::Query::new(idx, &overlay).with_cancel(&cancel_fn);
                 let Some(sem) = crate::diagnostics::analyze_semantic(&q, &doc.path, doc.text.as_ref(), data, mode) else {
                     // Cancelled by newer client input; schedule an idle retry so stale diagnostics are replaced.
                     let pending_path = PathBuf::from(&doc.path);
                     self.diag_pending.insert(pending_path);
-                    return;
+                    return false;
                 };
                 combined.extend(sem);
                 combined.sort_by(|a, b| a.start.cmp(&b.start).then_with(|| a.end.cmp(&b.end)).then_with(|| a.code.cmp(&b.code)));
@@ -903,7 +938,7 @@ impl Server {
 
         let digest = crate::diagnostics::FileDiagData::digest_of(&combined);
         if self.diag_cache.get(&key) == Some(&(doc_version, digest)) {
-            return;
+            return true;
         }
         self.diag_cache.insert(key, (doc_version, digest));
 
@@ -942,6 +977,7 @@ impl Server {
             "method": "textDocument/publishDiagnostics",
             "params": params,
         }));
+        true
     }
 
     /// Publishes empty diagnostics for all currently open documents (used when diagnostics are toggled off).
@@ -988,26 +1024,31 @@ impl Server {
         }
         let pending: Vec<PathBuf> = self.diag_pending.iter().cloned().collect();
         let mut flushed = false;
-        for p in pending {
+        for (i, p) in pending.iter().enumerate() {
             let Some(s) = p.to_str() else {
-                self.diag_pending.remove(&p);
+                self.diag_pending.remove(p);
                 continue;
             };
             let key = path_key(s);
             let ready = self.docs.get(&key).map(|d| !d.dirty && !d.ahead());
             match ready {
                 None => {
-                    self.diag_pending.remove(&p);
+                    self.diag_pending.remove(p);
                 }
                 Some(false) => {
                     // Still dirty or ahead; leave in `diag_pending` for the next idle turn.
                 }
                 Some(true) => {
                     if self.index.as_ref().is_none_or(|i| i.diagnostics(s).is_none()) {
-                        self.diag_pending.remove(&p);
+                        self.diag_pending.remove(p);
                         continue;
                     }
-                    self.publish_diagnostics(s, out);
+                    if !self.publish_diagnostics(s, out) {
+                        for rem in &pending[i + 1..] {
+                            self.diag_pending.insert(rem.clone());
+                        }
+                        return true;
+                    }
                     flushed = true;
                 }
             }
@@ -1026,8 +1067,13 @@ impl Server {
             return;
         }
         let paths: Vec<String> = self.docs.values().map(|d| d.path.clone()).collect();
-        for p in paths {
-            self.publish_diagnostics(&p, out);
+        for (i, p) in paths.iter().enumerate() {
+            if !self.publish_diagnostics(p, out) {
+                for rem in &paths[i + 1..] {
+                    self.diag_pending.insert(PathBuf::from(rem));
+                }
+                return;
+            }
         }
     }
 }

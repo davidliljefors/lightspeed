@@ -72,6 +72,10 @@ pub struct FileInfo {
     /// Sorted, deduplicated [`ident_hash`]es of every identifier in the file.
     pub idents: Vec<u32>,
     pub content_hash: u64,
+    /// `(mtime_ns, size)` captured before reading this file from disk, if available.
+    pub stat: Option<(i64, u64)>,
+    /// True when this file's analysis was decoded from the on-disk snapshot.
+    pub from_cache: bool,
     /// [`directive_hash`] of the on-disk version dependents were last analysed against; 0 when unknown.
     pub disk_directives: u64,
     /// A header it includes changed its macro-relevant directives since this file was analysed.
@@ -265,6 +269,8 @@ struct Analysis {
     contexts: Vec<IncludeContext>,
     decls: crate::scope_decls::ScopeDecls,
     content_hash: u64,
+    /// `(mtime_ns, size)` captured before reading from disk, if available.
+    stat: Option<(i64, u64)>,
     /// [`directive_hash`] of the analysed text; 0 when it came from the cache.
     directives: u64,
     /// load, preprocess, parse, lex+idents, using/alias scan, record encode (µs).
@@ -428,7 +434,7 @@ impl Worker {
         let t_enc = t.elapsed().as_micros() as u32;
         let outcome = if rec.is_some() { Outcome::Absent } else { Outcome::Off };
         let directives = directive_hash(text);
-        let a = Analysis { shard, idents, includes, contexts, decls, content_hash, directives, times: [0, t_pp, t_parse, t_lex, t_scope, t_enc], decode_us: 0, outcome, rec };
+        let a = Analysis { shard, idents, includes, contexts, decls, content_hash, stat: None, directives, times: [0, t_pp, t_parse, t_lex, t_scope, t_enc], decode_us: 0, outcome, rec };
         if self.out.heap_bytes() > OUTPUT_TRIM_BYTES {
             OUTPUT_TRIMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.out.trim(OUTPUT_TRIM_BYTES);
@@ -520,7 +526,7 @@ impl Worker {
         let t_enc = t.elapsed().as_micros() as u32;
         let outcome = if rec.is_some() { Outcome::Absent } else { Outcome::Off };
         let directives = directive_hash(text);
-        let a = Analysis { shard, idents, includes, contexts: Vec::new(), decls, content_hash, directives, times: [0, t_pp, t_parse, t_lex, t_scope, t_enc], decode_us: 0, outcome, rec };
+        let a = Analysis { shard, idents, includes, contexts: Vec::new(), decls, content_hash, stat: None, directives, times: [0, t_pp, t_parse, t_lex, t_scope, t_enc], decode_us: 0, outcome, rec };
         if self.out.heap_bytes() > OUTPUT_TRIM_BYTES {
             OUTPUT_TRIMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.out.trim(OUTPUT_TRIM_BYTES);
@@ -845,6 +851,35 @@ impl Index {
         progress: Option<&Progress>,
         overlay: std::sync::Arc<OverlayStore>,
     ) -> Self {
+        let mut forced_dirty: hashbrown::HashSet<u64, FxBuildHasher> = Default::default();
+        match Self::build_with_overlay_inner(cdb, cfg, progress, overlay, &forced_dirty, true) {
+            Ok(idx) => idx,
+            Err((cdb, cfg, overlay, mismatches)) => {
+                crate::log!(
+                    "lightspeed: cache verification found {} mismatched files; rebuilding dirty records",
+                    mismatches.len()
+                );
+                forced_dirty.extend(mismatches);
+                if let Some(p) = progress {
+                    p.done.store(0, std::sync::atomic::Ordering::Relaxed);
+                }
+                match Self::build_with_overlay_inner(cdb, cfg, progress, overlay, &forced_dirty, false) {
+                    Ok(idx) => idx,
+                    Err(_) => unreachable!("retry with allow_retry=false cannot fail verification"),
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn build_with_overlay_inner(
+        cdb: CompileDb,
+        cfg: IndexConfig,
+        progress: Option<&Progress>,
+        overlay: std::sync::Arc<OverlayStore>,
+        forced_dirty: &hashbrown::HashSet<u64, FxBuildHasher>,
+        allow_retry: bool,
+    ) -> Result<Self, (CompileDb, IndexConfig, std::sync::Arc<OverlayStore>, Vec<u64>)> {
         use std::sync::atomic::Ordering::Relaxed;
         let mut idx = Self::empty_with_overlay(cdb, cfg, overlay);
         // Bulk build: skip per-file patching; one flush builds the indexes and hierarchy.
@@ -856,7 +891,7 @@ impl Index {
         let mut cstats = cache_cfg.as_ref().map(|_| CacheStats::default());
         let mut snapshot: Option<Snapshot> = None;
         if let (Some(c), Some(cs)) = (&cache_cfg, cstats.as_mut()) {
-            match Snapshot::open(&c.file(), store::fingerprint()) {
+            match Snapshot::open_with_forced_dirty(&c.file(), store::fingerprint(), forced_dirty, allow_retry) {
                 Ok(s) => {
                     cs.status = "valid".into();
                     cs.open = s.stats.clone();
@@ -865,6 +900,53 @@ impl Index {
                 Err(e) => cs.status = format!("{e:?}"),
             }
         }
+        enum Verifier {
+            Thread(std::thread::JoinHandle<Vec<u64>>),
+            Sync(Vec<(u64, String, u64)>),
+        }
+        let verify_list = |provisional: Vec<(u64, String, u64)>| -> Vec<u64> {
+            provisional
+                .into_par_iter()
+                .filter_map(|(key, path, expected)| {
+                    let actual = SourceFile::load(&path).ok().map(|sf| hash_bytes(sf.text().as_bytes()));
+                    (actual != Some(expected)).then_some(key)
+                })
+                .collect()
+        };
+        let verifier = if allow_retry
+            && let Some(s) = snapshot.as_mut()
+        {
+            let provisional = s.take_provisional();
+            if provisional.is_empty() {
+                None
+            } else {
+                let threads = (rayon::current_num_threads() / 2).clamp(2, 16);
+                match std::thread::Builder::new().name("lightspeed-verify".into()).spawn(move || {
+                    let run = || {
+                        provisional
+                            .into_par_iter()
+                            .filter_map(|(key, path, expected)| {
+                                let actual = SourceFile::load(&path).ok().map(|sf| hash_bytes(sf.text().as_bytes()));
+                                (actual != Some(expected)).then_some(key)
+                            })
+                            .collect::<Vec<u64>>()
+                    };
+                    match rayon::ThreadPoolBuilder::new()
+                        .num_threads(threads)
+                        .thread_name(|i| format!("lightspeed-verify-{i}"))
+                        .build()
+                    {
+                        Ok(pool) => pool.install(run),
+                        Err(_) => run(),
+                    }
+                }) {
+                    Ok(h) => Some(Verifier::Thread(h)),
+                    Err(_) => Some(Verifier::Sync(s.carried_files().iter().map(|(k, p, h, _, _)| (*k, p.clone(), *h)).collect())),
+                }
+            }
+        } else {
+            None
+        };
         let mut recs: Vec<(u64, RecSrc)> = Vec::new();
         // Fresh records stream straight into the next snapshot instead of piling up here.
         let mut spill = cache_cfg.as_ref().and_then(|c| store::Spill::create(&c.file(), store::fingerprint()).ok());
@@ -899,14 +981,32 @@ impl Index {
         let caching = cache_cfg.is_some();
         let snap = snapshot.as_ref();
 
-        // Prebuild distinct shared base prologues in parallel before the main
-        // worker queue starts so 64 workers don't stall behind a single thread.
+        // Prebuild only the distinct shared base prologues needed by jobs that will
+        // actually miss the snapshot (or all of them on a cold build).
         if !jobs.is_empty() {
             let mut seen_bases: hashbrown::HashSet<u64, FxBuildHasher> = Default::default();
             let mut base_reps: Vec<usize> = Vec::new();
-            for (fi, &bk) in flag_base_keys.iter().enumerate() {
-                if bk != 0 && seen_bases.insert(bk) {
-                    base_reps.push(fi);
+            match snap {
+                None => {
+                    for (fi, &bk) in flag_base_keys.iter().enumerate() {
+                        if bk != 0 && seen_bases.insert(bk) {
+                            base_reps.push(fi);
+                        }
+                    }
+                }
+                Some(s) => {
+                    for j in &jobs {
+                        let Some(entry_idx) = j.flag_entry else { continue };
+                        let fi = cdb_ro.entries[entry_idx as usize].flags.index();
+                        let bk = flag_base_keys[fi];
+                        if bk == 0 || seen_bases.contains(&bk) {
+                            continue;
+                        }
+                        if overlay.get(&j.path).is_some() || !s.would_hit(path_key(&j.path), flag_fps_ro[fi]) {
+                            seen_bases.insert(bk);
+                            base_reps.push(fi);
+                        }
+                    }
                 }
             }
             if !base_reps.is_empty() {
@@ -1215,6 +1315,18 @@ impl Index {
         let t = std::time::Instant::now();
         idx.flush();
         idx.stats.flush_wall_ms = t.elapsed().as_secs_f64() * 1e3;
+        if let Some(v) = verifier {
+            let mismatches = match v {
+                Verifier::Thread(h) => h.join().unwrap_or_default(),
+                Verifier::Sync(list) => verify_list(list),
+            };
+            if !mismatches.is_empty() {
+                drop(spill);
+                drop(snapshot);
+                release_workers();
+                return Err((std::mem::take(&mut idx.cdb), idx.cfg.clone(), idx.overlay.clone(), mismatches));
+            }
+        }
         // Each flag set keeps its overlay prologue for the workers; drop overlays
         // after the bulk build while keeping the handful of shared base PCHs warm.
         idx.stats.prologues = idx.shared.clear_prologues();
@@ -1226,37 +1338,55 @@ impl Index {
             if spill_failed {
                 crate::log!("lightspeed: cache not saved: cannot write {}", c.file().display());
             } else {
-                idx.save_cache(&c, snapshot, recs, spill);
+                idx.save_cache(&c, snapshot, recs, spill, !forced_dirty.is_empty());
             }
         }
         idx.stats.slowest.sort_unstable_by(|a, b| b.cmp(a));
         idx.stats.slowest.truncate(8);
-        idx
+        Ok(idx)
     }
 
     /// Writes the next snapshot: records from this build, plus the content
     /// hash of every file any record depends on and the listing of every
     /// directory probed. Skipped when nothing changed.
-    fn save_cache(&mut self, cfg: &CacheConfig, snapshot: Option<Snapshot>, recs: Vec<(u64, RecSrc)>, spill: Option<store::Spill>) {
-        let unchanged = snapshot.as_ref().is_some_and(|s| s.record_count() == recs.len())
+    fn save_cache(
+        &mut self,
+        cfg: &CacheConfig,
+        snapshot: Option<Snapshot>,
+        recs: Vec<(u64, RecSrc)>,
+        spill: Option<store::Spill>,
+        force_save: bool,
+    ) {
+        let unchanged = !force_save
+            && !snapshot.as_ref().is_some_and(|s| s.upgraded_stats())
+            && snapshot.as_ref().is_some_and(|s| s.record_count() == recs.len())
             && self.stats.cache.as_ref().is_some_and(|c| c.hits as usize == recs.len());
         if unchanged {
             return;
         }
-        let mut files: Vec<(u64, String, u64)> = Vec::new();
+        let mut files: Vec<(u64, String, u64, i64, u64)> = Vec::new();
         if let Some(s) = &snapshot {
             files.extend(s.carried_files().iter().cloned());
         }
         files.extend(self.shared.files());
-        files.extend(self.files.iter().filter(|f| f.alive).map(|f| (path_key(&f.path), f.path.clone(), f.content_hash)));
+        files.extend(self.files.iter().filter(|f| f.alive && !(f.from_cache && snapshot.is_some())).map(|f| {
+            let (m, sz) = f.stat.unwrap_or(store::NO_STAT);
+            (path_key(&f.path), f.path.clone(), f.content_hash, m, sz)
+        }));
         // The same file seen with two contents means it changed mid-build: never trust it.
+        // If two entries disagree in (mtime_ns, size) (or either lacks a prior stat), store NO_STAT.
         files.sort_unstable_by_key(|f| f.0);
-        let mut out: Vec<(u64, String, u64)> = Vec::with_capacity(files.len());
+        let mut out: Vec<(u64, String, u64, i64, u64)> = Vec::with_capacity(files.len());
         for f in files {
             match out.last_mut() {
                 Some(l) if l.0 == f.0 => {
                     if l.2 != f.2 {
                         l.2 = store::UNTRUSTED;
+                        l.3 = store::NO_STAT.0;
+                        l.4 = store::NO_STAT.1;
+                    } else if (l.3, l.4) != (f.3, f.4) {
+                        l.3 = store::NO_STAT.0;
+                        l.4 = store::NO_STAT.1;
                     }
                 }
                 _ => out.push(f),
@@ -1309,6 +1439,8 @@ impl Index {
                 f.is_tu |= is_tu;
                 f.idents = a.idents;
                 f.content_hash = a.content_hash;
+                f.stat = a.stat;
+                f.from_cache = a.outcome == Outcome::Hit;
                 f.stale = false;
                 let includes: Vec<_> = a.includes.iter().map(|p| path_key(p)).collect();
                 // The include-graph caches are costly to refill, so keep them
@@ -1365,6 +1497,8 @@ impl Index {
         f.syms = (base as u32, (base + a.shard.len()) as u32);
         f.idents = a.idents;
         f.content_hash = a.content_hash;
+        f.stat = a.stat;
+        f.from_cache = a.outcome == Outcome::Hit;
         f.stale = false;
         f.includes = includes;
         f.contexts = a.contexts;
@@ -1657,6 +1791,8 @@ impl Index {
     pub fn update(&mut self, path: &str, text: Option<&str>) {
         let mut root = path.to_owned();
         normalize_path(&mut root);
+        let mut seen_pending: rustc_hash::FxHashSet<u64> = rustc_hash::FxHashSet::default();
+        seen_pending.insert(path_key(&root));
         let mut pending: Vec<(String, Option<u32>)> = vec![(root, None)];
         let mut first = true;
         while let Some((p, inherited)) = pending.pop() {
@@ -1775,7 +1911,7 @@ impl Index {
                 }
                 pending.extend(
                     inc.into_iter()
-                        .filter(|h| !new_ctx_targets.contains(&path_key(h)))
+                        .filter(|h| !new_ctx_targets.contains(&path_key(h)) && seen_pending.insert(path_key(h)))
                         .map(|h| (h, flag_entry)),
                 );
                 if is_root
@@ -1785,7 +1921,7 @@ impl Index {
                     pending.extend(
                         missing
                             .into_iter()
-                            .filter(|h| !new_ctx_targets.contains(&path_key(h)))
+                            .filter(|h| !new_ctx_targets.contains(&path_key(h)) && seen_pending.insert(path_key(h)))
                             .map(|h| (h, flag_entry)),
                     );
                 }
@@ -1877,6 +2013,28 @@ impl Index {
         {
             self.flush();
         }
+    }
+
+    /// Returns the distinct `FlagSet`s with shared base prologues for the given paths.
+    pub fn open_doc_base_flag_sets<'a>(&self, paths: impl IntoIterator<Item = &'a str>) -> Vec<FlagSet> {
+        let pp_cfg = PpConfig::default();
+        let mut seen: hashbrown::HashSet<u64, FxBuildHasher> = Default::default();
+        let mut out = Vec::new();
+        for path in paths {
+            let mut p = path.to_owned();
+            normalize_path(&mut p);
+            let flag_entry = match self.by_path.get(&path_key(&p)) {
+                Some(&i) => self.files[i as usize].flag_entry,
+                None => self.cdb.index_of(&p).map(|i| i as u32).or_else(|| self.nearest_entry(&p)),
+            };
+            let (flags, _) = flags_of(&self.cdb, flag_entry);
+            if let Some(bk) = crate::pp::base_prologue_key(flags, &pp_cfg)
+                && seen.insert(bk)
+            {
+                out.push(flags.clone());
+            }
+        }
+        out
     }
 
     /// Warms the compressed text store, shared header directive streams and
@@ -2236,6 +2394,110 @@ mod tests {
         shared.warm_header(h1, "int disk_v;\n", &overlay);
         assert_eq!(shared.stats().0, 1, "warm_header should cache non-overlaid header");
     }
+
+    #[test]
+    fn update_reanalyzes_inl_when_contexts_change() {
+        use super::{Index, IndexConfig};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap().replace('\\', "/");
+        let inl = format!("{root}/tpl.h.inl");
+        let hdr = format!("{root}/my_types.h");
+        let main = format!("{root}/main.cpp");
+
+        std::fs::write(&inl, "struct MY_CLASS { int len; };\n").unwrap();
+        std::fs::write(&hdr, "#define MY_CLASS Foo\n#include \"tpl.h.inl\"\n#undef MY_CLASS\n").unwrap();
+        std::fs::write(&main, "#include \"my_types.h\"\nint use_it(Foo f) { return f.len; }\n").unwrap();
+
+        let cdb_json = serde_json::to_string(&serde_json::json!([
+            {"directory": root, "file": "main.cpp", "arguments": ["clang++", "-c", "main.cpp"]},
+        ]))
+        .unwrap();
+        let cdb = CompileDb::from_json(&cdb_json).unwrap();
+        let mut idx = Index::build(cdb, IndexConfig::default());
+        assert!(!idx.db.lookup("Foo").is_empty());
+        assert!(idx.db.lookup("Baz").is_empty());
+
+        // Changing the macro context in my_types.h must re-analyze tpl.h.inl via reindex_inls
+        // even with seen_pending deduplication in Index::update.
+        idx.update(&hdr, Some("#define MY_CLASS Baz\n#include \"tpl.h.inl\"\n#undef MY_CLASS\n"));
+        idx.flush();
+        assert!(!idx.db.lookup("Baz").is_empty(), "tpl.h.inl must be re-analyzed with updated MY_CLASS=Baz context");
+        assert!(idx.db.lookup("Foo").is_empty(), "stale Foo symbol from old context must be removed");
+    }
+
+    #[test]
+    fn preserved_mtime_edit_triggers_overlapped_verifier_and_rebuild() {
+        use crate::pp::vfs::path_key;
+        use crate::store::{self, CacheConfig, Snapshot};
+        use super::{Index, IndexConfig};
+
+        let set_mtime = |path: &str, when: std::time::SystemTime| {
+            std::fs::OpenOptions::new().write(true).open(path).unwrap().set_modified(when).unwrap();
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap().replace('\\', "/");
+        let hdr = format!("{root}/hdr.h");
+        let tu = format!("{root}/tu.cpp");
+        let cache_dir = dir.path().join("cache");
+
+        let v1 = "#define SYM_NAME OldSym\n";
+        let v2 = "#define SYM_NAME NewSym\n";
+        assert_eq!(v1.len(), v2.len(), "test requires identical byte length");
+
+        std::fs::write(&hdr, v1).unwrap();
+        std::fs::write(&tu, "#include \"hdr.h\"\nstruct SYM_NAME { int x; };\n").unwrap();
+        let past = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        set_mtime(&hdr, past);
+        set_mtime(&tu, past);
+
+        let cdb_json = serde_json::to_string(&serde_json::json!([
+            {"directory": root, "file": "tu.cpp", "arguments": ["clang++", "-c", "tu.cpp"]},
+        ]))
+        .unwrap();
+        let cache_cfg = CacheConfig { dir: cache_dir.clone(), background_save: false };
+
+        // 1. Cold build populates the cache with real (mtime, size) stats (files are 60s old).
+        let idx1 = Index::build(
+            CompileDb::from_json(&cdb_json).unwrap(),
+            IndexConfig { cache: Some(cache_cfg.clone()), ..Default::default() },
+        );
+        assert!(!idx1.db.lookup("OldSym").is_empty());
+        assert!(idx1.db.lookup("NewSym").is_empty());
+
+        // Confirm hdr.h is provisionally trusted on open (so a preserved-mtime edit relies on the verifier).
+        let mut check_snap = Snapshot::open(&cache_cfg.file(), store::fingerprint()).unwrap();
+        let prov_keys: Vec<u64> = check_snap.take_provisional().into_iter().map(|(k, _, _)| k).collect();
+        assert!(prov_keys.contains(&path_key(&hdr)), "hdr.h must be provisionally trusted via (mtime, size)");
+        drop(check_snap);
+
+        // 2. Edit hdr.h with the exact same byte length and restore its original mtime.
+        std::fs::write(&hdr, v2).unwrap();
+        set_mtime(&hdr, past);
+
+        // Overlapped verifier must detect the hash mismatch, trigger forced_dirty rebuild,
+        // update TU symbols, and persist the new hash to the cache.
+        let idx2 = Index::build(
+            CompileDb::from_json(&cdb_json).unwrap(),
+            IndexConfig { cache: Some(cache_cfg.clone()), ..Default::default() },
+        );
+        assert!(!idx2.db.lookup("NewSym").is_empty(), "forced_dirty rebuild must pick up NewSym from modified header");
+        assert!(idx2.db.lookup("OldSym").is_empty(), "stale OldSym must be replaced");
+        let cs2 = idx2.stats.cache.as_ref().unwrap();
+        assert!(cs2.dirty >= 1, "expected forced_dirty rebuild to re-analyze dirty records, got {cs2:?}");
+
+        // 3. Subsequent build against the updated cache must have 0 mismatches and full cache hits.
+        let idx3 = Index::build(
+            CompileDb::from_json(&cdb_json).unwrap(),
+            IndexConfig { cache: Some(cache_cfg), ..Default::default() },
+        );
+        assert!(!idx3.db.lookup("NewSym").is_empty());
+        assert!(idx3.db.lookup("OldSym").is_empty());
+        let cs3 = idx3.stats.cache.as_ref().unwrap();
+        assert_eq!(cs3.dirty, 0, "updated cache must have 0 dirty records on subsequent build");
+        assert!(cs3.hits >= 2, "expected cache hits for both tu.cpp and hdr.h, got {cs3:?}");
+    }
 }
 
 use crate::base::ids::Idx;
@@ -2275,6 +2537,7 @@ fn analyze_one(
                         contexts: d.contexts,
                         decls: d.decls,
                         content_hash: d.content_hash,
+                        stat: None,
                         directives: 0,
                         times: [0; 6],
                         decode_us: t.elapsed().as_micros() as u32,
@@ -2309,6 +2572,7 @@ fn analyze_one(
             } else {
                 w.analyze_with_contexts(&j.path, src.text(), flags, hash, &j.contexts, &j.includers, cache_fp)
             };
+            a.stat = src.stat();
             a.times[0] = load;
             if caching && !is_overlaid {
                 a.outcome = outcome;

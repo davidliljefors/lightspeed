@@ -1392,6 +1392,141 @@ fn did_change_diagnostics_debounced_across_completion_and_flushed_on_deadline_or
 }
 
 #[test]
+fn background_did_open_defers_diagnostics_and_preserves_debounce() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_str().unwrap().replace('\\', "/");
+    let a = format!("{root}/a.cpp");
+    let b = format!("{root}/b.cpp");
+    let c = format!("{root}/c.cpp");
+    let clean = "struct S { int x; };\nint f(S s) { return s.x; }\n";
+    let broken = "struct S { int x; };\nint f(S s) { return s.missing; }\n";
+    std::fs::write(&a, clean).unwrap();
+    std::fs::write(&b, clean).unwrap();
+    std::fs::write(&c, clean).unwrap();
+    std::fs::write(
+        format!("{root}/compile_commands.json"),
+        serde_json::to_string(&json!([
+            {"directory": root, "file": "a.cpp", "arguments": ["clang++", "-c", "a.cpp"]},
+            {"directory": root, "file": "b.cpp", "arguments": ["clang++", "-c", "b.cpp"]},
+            {"directory": root, "file": "c.cpp", "arguments": ["clang++", "-c", "c.cpp"]},
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut s = Server::new(None);
+    let mut out = Vec::new();
+    s.handle(
+        json!({"id": 1, "method": "initialize", "params": {"rootUri": path_to_uri(&root), "initializationOptions": {"diagnostics": "all"}}}),
+        &mut out,
+    );
+    s.handle(
+        json!({"method": "textDocument/didOpen", "params": {"textDocument": {"uri": path_to_uri(&a), "version": 1, "text": clean}}}),
+        &mut out,
+    );
+    out.clear();
+
+    // In background mode, a pending edit arms diag_due; opening another file applies it
+    // (setting regions_dirty = true and changed = true), but must NOT synchronously publish
+    // diagnostics or clear diag_due.
+    s.background = true;
+    s.handle(
+        json!({"method": "textDocument/didChange", "params": {"textDocument": {"uri": path_to_uri(&a), "version": 2}, "contentChanges": [{"text": broken}]}}),
+        &mut out,
+    );
+    let due_before = s.diag_due.expect("didChange must arm diag_due");
+
+    s.handle(
+        json!({"method": "textDocument/didOpen", "params": {"textDocument": {"uri": path_to_uri(&b), "version": 1, "text": clean}}}),
+        &mut out,
+    );
+    assert!(
+        !out.iter().any(|m| m["method"] == "textDocument/publishDiagnostics"),
+        "background didOpen must not synchronously publish diagnostics: {out:?}"
+    );
+    assert!(!s.regions_dirty);
+    assert_eq!(s.diag_due, Some(due_before), "didOpen must preserve typing debounce deadline");
+    assert!(s.diag_pending.contains(std::path::Path::new(&a)));
+    assert!(s.diag_pending.contains(std::path::Path::new(&b)));
+
+    // Opening an unchanged file when regions_dirty is already set (changed == false) must not
+    // synchronously publish diagnostics or re-queue unrelated docs into diag_pending.
+    out.clear();
+    s.diag_pending.clear();
+    s.regions_dirty = true;
+    s.handle(
+        json!({"method": "textDocument/didOpen", "params": {"textDocument": {"uri": path_to_uri(&c), "version": 1, "text": clean}}}),
+        &mut out,
+    );
+    assert!(
+        !out.iter().any(|m| m["method"] == "textDocument/publishDiagnostics"),
+        "unchanged background didOpen must not synchronously publish diagnostics: {out:?}"
+    );
+    assert!(!s.regions_dirty);
+    assert!(s.diag_pending.is_empty());
+}
+
+#[test]
+fn publish_all_diagnostics_cancels_on_pending_input_and_queues_remaining() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_str().unwrap().replace('\\', "/");
+    let a = format!("{root}/a.cpp");
+    let b = format!("{root}/b.cpp");
+    let bad = "struct S { int x; };\nint f(S s) { return s.missing; }\n";
+    std::fs::write(&a, bad).unwrap();
+    std::fs::write(&b, bad).unwrap();
+    std::fs::write(
+        format!("{root}/compile_commands.json"),
+        serde_json::to_string(&json!([
+            {"directory": root, "file": "a.cpp", "arguments": ["clang++", "-c", "a.cpp"]},
+            {"directory": root, "file": "b.cpp", "arguments": ["clang++", "-c", "b.cpp"]},
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut s = Server::new(None);
+    s.set_diagnostics(Some(crate::diagnostics::DiagnosticsMode::Semantic));
+    let mut out = Vec::new();
+    s.handle(
+        json!({"id": 1, "method": "initialize", "params": {"rootUri": path_to_uri(&root), "capabilities": {}}}),
+        &mut out,
+    );
+    s.handle(
+        json!({"method": "textDocument/didOpen", "params": {"textDocument": {"uri": path_to_uri(&a), "version": 1, "text": bad}}}),
+        &mut out,
+    );
+    s.handle(
+        json!({"method": "textDocument/didOpen", "params": {"textDocument": {"uri": path_to_uri(&b), "version": 1, "text": bad}}}),
+        &mut out,
+    );
+    out.clear();
+    s.diag_cache.clear();
+    s.diag_pending.clear();
+
+    // Simulate a queued RPC request in rx/queue (input_seq > consumed_seq).
+    s.background = true;
+    s.input_seq.fetch_add(1, std::sync::atomic::Ordering::Release);
+    assert!(s.has_pending_input());
+
+    s.publish_all_diagnostics(&mut out);
+    assert!(
+        !out.iter().any(|m| m["method"] == "textDocument/publishDiagnostics"),
+        "publish_all_diagnostics must cancel immediately on pending input: {out:?}"
+    );
+    assert!(s.diag_pending.contains(std::path::Path::new(&a)), "cancelled doc must be queued");
+    assert!(s.diag_pending.contains(std::path::Path::new(&b)), "remaining unvisited doc must be queued");
+
+    // Once the pending request is consumed, idle flush publishes both documents.
+    s.consumed_seq += 1;
+    assert!(!s.has_pending_input());
+    assert!(s.flush_pending_diagnostics(&mut out));
+    assert!(s.diag_pending.is_empty());
+    let published = out.iter().filter(|m| m["method"] == "textDocument/publishDiagnostics").count();
+    assert_eq!(published, 2);
+}
+
+#[test]
 fn move_definition_emits_focus_and_versioned_document_changes() {
     let dir = tempfile::tempdir().unwrap();
     let h = dir.path().join("foo.h");

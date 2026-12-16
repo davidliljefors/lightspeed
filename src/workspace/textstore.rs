@@ -154,6 +154,13 @@ impl TextStore {
         }
     }
 
+    /// Pre-allocates capacity for at least `additional` more entries to avoid rehashing under the write lock.
+    pub fn reserve(&self, additional: usize) {
+        if let Ok(mut map) = self.map.write() {
+            map.reserve(additional);
+        }
+    }
+
     /// Loads every file in `paths` that is not stored yet, in parallel.
     pub fn warm(&self, paths: &[String]) {
         paths.par_iter().for_each(|p| {

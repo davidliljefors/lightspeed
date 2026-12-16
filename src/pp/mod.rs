@@ -395,14 +395,15 @@ pub(super) struct HeaderEntry {
     /// Sorted unique 64-bit hashes of all `Ident` tokens in an unguarded header
     /// (empty for `#pragma once` / include-guarded headers, costing zero memory).
     idents: Vec<u64>,
-    /// Where it was read from and the hash of the text that was read, so a
-    /// disk cache can tell later whether this header changed.
+    /// Where it was read from, the hash of the text that was read, and the
+    /// `(mtime_ns, size)` captured before reading so a disk cache can validate it.
     path: String,
     hash: u64,
+    stat: (i64, u64),
 }
 
 impl HeaderEntry {
-    fn build(path: String, src: &str, toks: &[Token]) -> Self {
+    fn build(path: String, src: &str, toks: &[Token], stat: (i64, u64)) -> Self {
         let guard = directives::detect_guard(src, toks).map(str::to_owned);
         let idents = if guard.is_none() && !directives::has_top_level_pragma_once(src, toks) {
             let mut ids: Vec<u64> = toks
@@ -424,6 +425,7 @@ impl HeaderEntry {
             idents,
             path,
             hash: crate::base::hash::hash_bytes(src.as_bytes()),
+            stat,
         };
         directives::compact_directives(src, toks, &mut e.text, &mut e.toks);
         e
@@ -771,9 +773,9 @@ impl SharedHeaders {
         s
     }
 
-    /// `(key, path, content hash)` of every header read so far.
-    pub fn files(&self) -> Vec<(u64, String, u64)> {
-        self.headers.ready().into_iter().filter_map(|(k, e)| e.map(|e| (k, e.path.clone(), e.hash))).collect()
+    /// `(key, path, content hash, mtime_ns, size)` of every header read so far.
+    pub fn files(&self) -> Vec<(u64, String, u64, i64, u64)> {
+        self.headers.ready().into_iter().filter_map(|(k, e)| e.map(|e| (k, e.path.clone(), e.hash, e.stat.0, e.stat.1))).collect()
     }
 
     /// The entry for `key`, loading it with `load` if no worker has yet.
@@ -814,7 +816,7 @@ impl SharedHeaders {
             }
             let mut toks = Vec::new();
             lex_into(src, &mut toks);
-            Some(Arc::new(HeaderEntry::build(path.to_owned(), src, &toks)))
+            Some(Arc::new(HeaderEntry::build(path.to_owned(), src, &toks, crate::store::NO_STAT)))
         });
         if loaded && (r.is_none() || overlay.get(path).is_some()) {
             self.headers.remove(key);
@@ -1872,10 +1874,11 @@ impl<P: FileProvider> Preprocessor<P> {
     /// keeping only its directive lines.
     fn load_header(&mut self) -> Option<Arc<HeaderEntry>> {
         let sf = self.fs.load(&self.path_buf)?;
+        let stat = sf.stat().unwrap_or(crate::store::NO_STAT);
         let src = sf.text();
         let mut toks = self.tok_pool.pop().unwrap_or_default();
         lex_into(src, &mut toks);
-        let e = HeaderEntry::build(self.path_buf.clone(), src, &toks);
+        let e = HeaderEntry::build(self.path_buf.clone(), src, &toks, stat);
         self.tok_pool.push(toks);
         Some(Arc::new(e))
     }

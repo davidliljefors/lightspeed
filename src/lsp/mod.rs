@@ -344,6 +344,8 @@ pub struct Server {
     /// Incremented by the stdin reader thread on every incoming RPC message so
     /// background semantic diagnostics can abort promptly when new input arrives.
     input_seq: Arc<std::sync::atomic::AtomicU64>,
+    /// Number of RPC messages popped and consumed by the main loop in [`Self::run`].
+    consumed_seq: u64,
     /// A generated `.ninja` file used instead of a compile database; no workspace search.
     ninja: Option<PathBuf>,
     index: Option<Index>,
@@ -404,6 +406,7 @@ impl Server {
             cdb_hint,
             cancel: Arc::default(),
             input_seq: Arc::default(),
+            consumed_seq: 0,
             ninja: None,
             index: None,
             partial_index: false,

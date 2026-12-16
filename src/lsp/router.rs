@@ -271,7 +271,12 @@ impl Server {
             if !self.tombstones.contains_key(&key) {
                 self.overlay.put(&path, doc.text.clone());
                 if let Some(idx) = self.index.as_mut() {
-                    idx.invalidate_path(&path);
+                    let unchanged = idx
+                        .file_index(&path)
+                        .is_some_and(|i| idx.files[i].content_hash == crate::base::hash::hash_bytes(doc.text.as_bytes()));
+                    if !unchanged {
+                        idx.invalidate_path(&path);
+                    }
                 }
             }
             self.docs.insert(key, doc);
@@ -284,7 +289,7 @@ impl Server {
             // Index on open so the first query doesn't pay for it; when the content
             // was already indexed (even if another pending file updated), warm the
             // preprocessor snapshot so inactive regions and links are captured.
-            self.apply_pending();
+            let changed = self.apply_pending();
             if self.background {
                 if self.index.is_some() {
                     self.warm_pending.insert(key);
@@ -298,7 +303,15 @@ impl Server {
             if self.regions_dirty {
                 self.regions_dirty = false;
                 self.publish_all_inactive_regions(out);
-                self.publish_all_diagnostics(out);
+                if self.background {
+                    if changed {
+                        for d in self.docs.values() {
+                            self.diag_pending.insert(std::path::PathBuf::from(&d.path));
+                        }
+                    }
+                } else {
+                    self.publish_all_diagnostics(out);
+                }
             } else if !self.background {
                 self.publish_inactive_regions(&path, out);
                 self.publish_diagnostics(&path, out);

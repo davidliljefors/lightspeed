@@ -38,6 +38,31 @@ fn include_names(toks: &[crate::lexer::Token], text: &str) -> Vec<(u32, u32)> {
         .collect()
 }
 
+/// True when `toks[lt]` (`<`) opens a template argument list immediately followed by `(`.
+fn is_template_call(toks: &[Token], lt: usize) -> bool {
+    let mut angle = 0u32;
+    let mut paren = 0u32;
+    for (j, t) in toks.iter().enumerate().skip(lt).take(128) {
+        match t.kind {
+            K::LParen | K::LBracket => paren += 1,
+            K::RParen | K::RBracket => {
+                let Some(p) = paren.checked_sub(1) else { return false };
+                paren = p;
+            }
+            K::Semi | K::LBrace | K::RBrace => return false,
+            K::Lt if paren == 0 => angle += 1,
+            K::Gt if paren == 0 => {
+                angle -= 1;
+                if angle == 0 {
+                    return toks.get(j + 1).is_some_and(|n| n.kind == K::LParen);
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SemTok {
     pub start: u32,
@@ -215,7 +240,7 @@ impl Query<'_> {
             let prev = i.checked_sub(1).map(|p| toks[p].kind);
             let next = toks.get(i + 1).map(|n| n.kind);
             let member = matches!(prev, Some(K::Dot | K::Arrow));
-            let call = next == Some(K::LParen);
+            let call = next == Some(K::LParen) || (next == Some(K::Lt) && is_template_call(&toks, i + 1));
             let scope = next == Some(K::ColonColon);
             let is_decl = declared.binary_search(&t.start).is_ok();
             let ctor_init = ctor_inits.binary_search(&i).is_ok();
@@ -225,7 +250,7 @@ impl Query<'_> {
                 if elaborated {
                     k.is_type() || k == SymbolKind::Macro
                 } else if member {
-                    matches!(k, SymbolKind::Field | SymbolKind::Method | SymbolKind::Variable)
+                    matches!(k, SymbolKind::Field | SymbolKind::Variable)
                 } else if scope {
                     k.is_scope() || k == SymbolKind::TypeAlias
                 } else if ctor_init {
@@ -237,7 +262,13 @@ impl Query<'_> {
                     !matches!(k, SymbolKind::Constructor | SymbolKind::Destructor)
                 }
             };
-            let Some(c) = self.pick_candidate(fi, reach.as_deref(), &mut file_ranks, t.start, is_decl, cands, &fits) else { continue };
+            let c = if !elaborated && member && call {
+                self.pick_candidate(fi, reach.as_deref(), &mut file_ranks, t.start, is_decl, cands, &|k| k == SymbolKind::Method)
+                    .or_else(|| self.pick_candidate(fi, reach.as_deref(), &mut file_ranks, t.start, is_decl, cands, &|k| matches!(k, SymbolKind::Field | SymbolKind::Variable)))
+            } else {
+                self.pick_candidate(fi, reach.as_deref(), &mut file_ranks, t.start, is_decl, cands, &fits)
+            };
+            let Some(c) = c else { continue };
             let s = db.symbol(c);
             let mut mods = if is_decl { DECLARATION } else { 0 };
             for (bit, flag) in [(1, SymbolFlags::STATIC), (2, SymbolFlags::CONST), (4, SymbolFlags::PURE)] {

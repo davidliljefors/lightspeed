@@ -76,11 +76,28 @@ enum Storage {
     Shared(std::sync::Arc<str>),
 }
 
+/// Extracts `(mtime_ns_since_unix_epoch, byte_size)` from filesystem metadata.
+/// Returns `None` if `modified()` is unavailable or overflows `i64`.
+pub fn file_stat(meta: &std::fs::Metadata) -> Option<(i64, u64)> {
+    let m = meta.modified().ok()?;
+    let ns = match m.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => i64::try_from(d.as_nanos()).ok()?,
+        Err(e) => -i64::try_from(e.duration().as_nanos()).ok()?,
+    };
+    let size = meta.len();
+    if size == u64::MAX {
+        return None;
+    }
+    Some((ns, size))
+}
+
 pub struct SourceFile {
     storage: Storage,
     /// Start of the text within storage (skips a BOM).
     start: usize,
     lossy: bool,
+    /// `(mtime_ns, size)` captured from the open file handle before reading its bytes.
+    stat: Option<(i64, u64)>,
 }
 
 fn bom_len(bytes: &[u8]) -> usize {
@@ -94,12 +111,16 @@ impl SourceFile {
 
     pub fn load_with(path: impl AsRef<Path>, opts: &LoadOptions) -> Result<Self, LoadError> {
         let mut file = File::open(path)?;
-        let size = file.metadata()?.len();
+        let meta = file.metadata()?;
+        let size = meta.len();
+        let stat = file_stat(&meta);
         if size > MAX_FILE_SIZE {
             return Err(LoadError::TooLarge { size });
         }
         if size == 0 {
-            return Ok(Self::from_string(String::new()));
+            let mut sf = Self::from_string(String::new());
+            sf.stat = stat;
+            return Ok(sf);
         }
         if size >= opts.mmap_threshold {
             // SAFETY: see the module docs; the file must not be truncated
@@ -107,7 +128,9 @@ impl SourceFile {
             if let Ok(map) = unsafe { Mmap::map(&file) }
                 && map.len() as u64 <= MAX_FILE_SIZE
             {
-                return Self::from_map(map, opts);
+                let mut sf = Self::from_map(map, opts)?;
+                sf.stat = stat;
+                return Ok(sf);
             }
         }
         let mut buf = Vec::with_capacity(size as usize + 1);
@@ -115,7 +138,9 @@ impl SourceFile {
         if buf.len() as u64 > MAX_FILE_SIZE {
             return Err(LoadError::TooLarge { size: buf.len() as u64 });
         }
-        Self::from_bytes(buf, opts)
+        let mut sf = Self::from_bytes(buf, opts)?;
+        sf.stat = stat;
+        Ok(sf)
     }
 
     fn from_map(map: Mmap, opts: &LoadOptions) -> Result<Self, LoadError> {
@@ -123,10 +148,10 @@ impl SourceFile {
         let _ = map.advise(memmap2::Advice::Sequential);
         let start = bom_len(&map);
         match std::str::from_utf8(&map[start..]) {
-            Ok(_) => Ok(Self { storage: Storage::Mapped(map), start, lossy: false }),
+            Ok(_) => Ok(Self { storage: Storage::Mapped(map), start, lossy: false, stat: None }),
             Err(_) if opts.lossy_utf8 => {
                 let s = String::from_utf8_lossy(&map[start..]).into_owned();
-                Ok(Self { storage: Storage::Owned(s), start: 0, lossy: true })
+                Ok(Self { storage: Storage::Owned(s), start: 0, lossy: true, stat: None })
             }
             Err(e) => Err(LoadError::InvalidUtf8 { valid_up_to: start + e.valid_up_to() }),
         }
@@ -135,11 +160,11 @@ impl SourceFile {
     fn from_bytes(buf: Vec<u8>, opts: &LoadOptions) -> Result<Self, LoadError> {
         let start = bom_len(&buf);
         match String::from_utf8(buf) {
-            Ok(s) => Ok(Self { storage: Storage::Owned(s), start, lossy: false }),
+            Ok(s) => Ok(Self { storage: Storage::Owned(s), start, lossy: false, stat: None }),
             Err(e) if opts.lossy_utf8 => {
                 let bytes = e.into_bytes();
                 let s = String::from_utf8_lossy(&bytes[start..]).into_owned();
-                Ok(Self { storage: Storage::Owned(s), start: 0, lossy: true })
+                Ok(Self { storage: Storage::Owned(s), start: 0, lossy: true, stat: None })
             }
             Err(e) => Err(LoadError::InvalidUtf8 { valid_up_to: e.utf8_error().valid_up_to() }),
         }
@@ -151,7 +176,7 @@ impl SourceFile {
     pub fn from_string(text: String) -> Self {
         assert!(text.len() as u64 <= MAX_FILE_SIZE, "source text exceeds 4 GiB");
         let start = bom_len(text.as_bytes());
-        Self { storage: Storage::Owned(text), start, lossy: false }
+        Self { storage: Storage::Owned(text), start, lossy: false, stat: None }
     }
 
     /// Wraps shared in-memory text without copying.
@@ -160,7 +185,12 @@ impl SourceFile {
     pub fn from_arc(text: std::sync::Arc<str>) -> Self {
         assert!(text.len() as u64 <= MAX_FILE_SIZE, "source text exceeds 4 GiB");
         let start = bom_len(text.as_bytes());
-        Self { storage: Storage::Shared(text), start, lossy: false }
+        Self { storage: Storage::Shared(text), start, lossy: false, stat: None }
+    }
+
+    /// `(mtime_ns, size)` captured from the file before reading its bytes, if loaded from disk.
+    pub fn stat(&self) -> Option<(i64, u64)> {
+        self.stat
     }
 
     #[inline]

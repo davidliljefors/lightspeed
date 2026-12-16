@@ -694,6 +694,70 @@ Runner::Runner(int log)
 }
 
 #[test]
+fn semantic_tokens_colour_non_call_member_fields_as_properties() {
+    let hdr = "\
+struct Arena { void alloc(); };
+struct Thing {};
+struct CreateInfo {
+    const char* name;
+    bool isLegacy;
+    Arena* arena;
+    int count;
+    void (*onEvent)();
+};
+struct Initializer {
+    Arena arena;
+    int count;
+};
+struct Realm {
+    template <typename T>
+    T* createObject(int x) { return nullptr; }
+};
+struct Unrelated {
+    const char* name() const { return \"\"; }
+    bool isLegacy() const { return false; }
+    Arena* arena() const { return nullptr; }
+    int count() const { return 0; }
+    int createObject;
+};
+";
+    let src = "\
+#include \"h.h\"
+void setup(Initializer& init, Realm& realm) {
+    CreateInfo createInfo;
+    createInfo.name = \"Realm\";
+    createInfo.isLegacy = true;
+    createInfo.arena = &init.arena;
+    createInfo.arena->alloc();
+    if (createInfo.count < init.count) {
+        realm.createObject<Thing>(1);
+    }
+    createInfo.onEvent();
+}
+";
+    let ws = Ws::new(&[("h.h", hdr), ("a.cpp", src)], &[]);
+    let idx = ws.index(&["a.cpp"]);
+    let q = Query::new(&idx, &DiskText);
+
+    let toks = q.semantic_tokens(&ws.path("a.cpp"), src, None);
+    let ty_at = |needle: &str, occ: usize| {
+        let off = src.match_indices(needle).nth(occ).unwrap().0 as u32;
+        toks.iter().find(|t| t.start == off).map(|t| lightspeed::query::SEMANTIC_TYPES[t.ty as usize])
+    };
+
+    assert_eq!(ty_at("name", 0), Some("property"));
+    assert_eq!(ty_at("isLegacy", 0), Some("property"));
+    assert_eq!(ty_at("arena", 0), Some("property"));
+    assert_eq!(ty_at("arena", 1), Some("property"));
+    assert_eq!(ty_at("arena", 2), Some("property"));
+    assert_eq!(ty_at("alloc", 0), Some("method"));
+    assert_eq!(ty_at("count", 0), Some("property"));
+    assert_eq!(ty_at("count", 1), Some("property"));
+    assert_eq!(ty_at("createObject", 0), Some("method"));
+    assert_eq!(ty_at("onEvent", 0), Some("property"));
+}
+
+#[test]
 fn function_local_struct_params_hover_semantic_locals_and_no_leak() {
     let color_h = "struct Color { unsigned char b, g, r, a; };\n";
     let attr_h = "struct Attr { int compare(const Attr* x, const Attr* y) const; };\n";

@@ -214,7 +214,9 @@ fn decode_body(body: &[u8], key: &ShardKey) -> R<SymbolDb> {
     }
     let (content, flags) = (r.u64()?, r.u64()?);
     let plen = r.u32()? as usize;
-    if content != key.content_hash || flags != key.flags_hash || r.str(plen)? != key.path {
+    let stored_path = r.str(plen)?;
+    let path_ok = if cfg!(windows) { stored_path.eq_ignore_ascii_case(key.path) } else { stored_path == key.path };
+    if content != key.content_hash || flags != key.flags_hash || !path_ok {
         return Err(DecodeError::Stale);
     }
 

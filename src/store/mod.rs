@@ -47,7 +47,7 @@ use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
-use hashbrown::HashSet;
+use hashbrown::{HashMap, HashSet};
 use memmap2::Mmap;
 use rayon::prelude::*;
 use rustc_hash::FxBuildHasher;
@@ -55,9 +55,10 @@ use rustc_hash::FxBuildHasher;
 pub mod codec;
 
 use crate::base::hash::{FieldHasher, hash_bytes};
+pub use crate::base::source::file_stat;
 use crate::base::source::SourceFile;
 use crate::pp::IncludeContext;
-use crate::pp::vfs::{list_dir_entries, seed_dir};
+use crate::pp::vfs::{list_dir_entries_with_stats, seed_dir};
 use crate::scope_decls::ScopeDecls;
 use crate::store::codec::{DecodeError, ShardKey, decode_shard, encode_shard};
 use crate::symbols::SymbolDb;
@@ -65,12 +66,23 @@ use crate::symbols::SymbolDb;
 const FILE_MAGIC: &[u8; 4] = b"LSIX";
 const RECORD_MAGIC: &[u8; 4] = b"LSRC";
 /// Bump when the layout of this file changes (code changes are covered by [`fingerprint`]).
-const FORMAT_VERSION: u32 = 2;
+const FORMAT_VERSION: u32 = 3;
 const HEADER_LEN: usize = 16;
 const TRAILER_LEN: usize = 64;
 const MANIFEST_ENTRY: usize = 20;
 /// Stored in place of a hash that cannot be trusted; never validates.
 pub const UNTRUSTED: u64 = 0;
+/// Sentinel `(mtime_ns, size)` stored when stat metadata is missing, untrusted, or racily clean.
+pub const NO_STAT: (i64, u64) = (0, u64::MAX);
+/// Files modified within this window of save time (or in the future) are treated as racily clean.
+const RACILY_CLEAN_NS: i64 = 2_000_000_000;
+
+fn now_ns() -> i64 {
+    match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => i64::try_from(d.as_nanos()).unwrap_or(i64::MAX),
+        Err(_) => 0,
+    }
+}
 
 /// Identifies the code that produced a cache: a hash of the running executable.
 /// If the executable cannot be read nothing can be proven, so the result
@@ -286,7 +298,9 @@ pub fn decode_record(bytes: &[u8], path: &str, flags_fp: u64) -> R<Decoded> {
     let mut r = Rd { b: body, pos: 4 };
     let content_hash = r.u64()?;
     let fp = r.u64()?;
-    if fp != flags_fp || r.str()? != path {
+    let stored_path = r.str()?;
+    let path_ok = if cfg!(windows) { stored_path.eq_ignore_ascii_case(path) } else { stored_path == path };
+    if fp != flags_fp || !path_ok {
         return Err(DecodeError::Stale);
     }
     let n = r.count(8)?;
@@ -384,6 +398,8 @@ pub enum Probe {
 struct FileEnt<'a> {
     key: u64,
     hash: u64,
+    mtime_ns: i64,
+    size: u64,
     path: &'a str,
 }
 
@@ -397,8 +413,12 @@ pub struct Snapshot {
     map: Arc<Mmap>,
     manifest: (usize, usize),
     dirty: HashSet<u64, FxBuildHasher>,
-    /// `(key, path, hash now)` of every stored file that could still be read.
-    carry: Vec<(u64, String, u64)>,
+    /// `(key, path, hash now, mtime_ns, size)` of every stored file that could still be read.
+    carry: Vec<(u64, String, u64, i64, u64)>,
+    /// `(key, path, expected_hash)` of files trusted provisionally via `(mtime, size)`.
+    provisional: Vec<(u64, String, u64)>,
+    /// True if any file previously stored with [`NO_STAT`] now has a non-racily-clean stat.
+    upgraded_stats: bool,
     pub stats: OpenStats,
 }
 
@@ -406,10 +426,28 @@ fn le64(b: &[u8]) -> u64 {
     u64::from_le_bytes(b[..8].try_into().unwrap())
 }
 
+enum FileCheck<'a> {
+    Provisional { key: u64, path: &'a str, hash: u64, stat: (i64, u64) },
+    Hashed { key: u64, path: &'a str, now: Option<(u64, (i64, u64))>, stored: u64, forced: bool, had_stat: bool },
+}
+
 impl Snapshot {
     /// Maps `path`, checks it was written by `fingerprint`'s code, and finds
-    /// out what changed on disk since (lists directories, hashes files).
+    /// out what changed on disk since (lists directories, checks `(mtime, size)`
+    /// or hashes files).
     pub fn open(path: &Path, fingerprint: u64) -> Result<Self, OpenError> {
+        Self::open_with_forced_dirty(path, fingerprint, &HashSet::default(), true)
+    }
+
+    /// Like [`Self::open`], additionally treating every key in `forced_dirty` as
+    /// dirty and hashing those files synchronously from disk. When `trust_stat`
+    /// is `false`, every file is hashed synchronously (used on verification retry).
+    pub fn open_with_forced_dirty(
+        path: &Path,
+        fingerprint: u64,
+        forced_dirty: &HashSet<u64, FxBuildHasher>,
+        trust_stat: bool,
+    ) -> Result<Self, OpenError> {
         let t = std::time::Instant::now();
         let file = File::open(path).map_err(|_| OpenError::Missing)?;
         // SAFETY: the cache file is only ever replaced by renaming a new file over it, never modified in place.
@@ -446,45 +484,91 @@ impl Snapshot {
 
         let probe = ExistingDirs { shards: (0..ExistingDirs::SHARDS).map(|_| Default::default()).collect() };
         // Directory listings: any name that appeared or vanished is a dirty key.
-        let dir_dirty: Vec<Vec<u64>> = dirs
+        // Also harvest (mtime_ns, size) for regular files from DirEntry::metadata() with zero extra syscalls on Windows.
+        let dir_results: Vec<(Vec<u64>, Vec<(u64, (i64, u64))>)> = dirs
             .par_iter()
             .map(|d| {
                 // Most recorded directories never existed (include candidates); the tree of existing ones answers that without a syscall each.
                 if d.keys.is_empty() && !probe.may_have_files(d.path) {
-                    seed_dir(d.path, &[]);
-                    return Vec::new();
+                    seed_dir(d.path, &[], &[]);
+                    return (Vec::new(), Vec::new());
                 }
-                let ents = list_dir_entries(d.path);
+                let (ents, stats, entry_hashes) = list_dir_entries_with_stats(d.path);
                 let now: Vec<u64> = ents.iter().map(|e| e.0).collect();
-                seed_dir(d.path, &now);
+                seed_dir(d.path, &now, &entry_hashes);
                 let mut changed = sym_diff(d.keys, &now);
                 // A file that appeared also dirties every record that missed an include of that name.
                 let names: Vec<u64> = changed.iter().filter_map(|k| ents.binary_search_by_key(k, |e| e.0).ok().map(|i| ents[i].1)).collect();
                 changed.extend(names);
-                changed
-            })
-            .collect();
-        // Contents: hash everything that was read.
-        let checked: Vec<(u64, &str, Option<u64>, u64)> = files
-            .par_iter()
-            .map(|e| {
-                let now = SourceFile::load(e.path).ok().map(|s| hash_bytes(s.text().as_bytes()));
-                (e.key, e.path, now, e.hash)
+                (changed, stats)
             })
             .collect();
         let mut dirty: HashSet<u64, FxBuildHasher> = HashSet::default();
-        dirty.extend(dir_dirty.into_iter().flatten());
+        dirty.extend(forced_dirty.iter().copied());
+        let mut dir_stats: HashMap<u64, (i64, u64), FxBuildHasher> = HashMap::with_hasher(FxBuildHasher);
+        for (changed, stats) in dir_results {
+            dirty.extend(changed);
+            for (k, st) in stats {
+                dir_stats
+                    .entry(k)
+                    .and_modify(|prev| {
+                        if *prev != st {
+                            *prev = NO_STAT;
+                        }
+                    })
+                    .or_insert(st);
+            }
+        }
+        // Contents: trust matching (mtime, size) provisionally (verified asynchronously in background);
+        // hash synchronously when forced, untrusted, missing stat, stat changed, or trust_stat is false.
+        let checked: Vec<FileCheck<'_>> = files
+            .par_iter()
+            .map(|e| {
+                let had_stat = (e.mtime_ns, e.size) != NO_STAT;
+                if forced_dirty.contains(&e.key) {
+                    let now = SourceFile::load(e.path).ok().map(|s| (hash_bytes(s.text().as_bytes()), s.stat().unwrap_or(NO_STAT)));
+                    return FileCheck::Hashed { key: e.key, path: e.path, now, stored: e.hash, forced: true, had_stat };
+                }
+                if trust_stat && e.hash != UNTRUSTED && had_stat {
+                    let cur = dir_stats
+                        .get(&e.key)
+                        .copied()
+                        .filter(|&st| st != NO_STAT)
+                        .or_else(|| std::fs::metadata(e.path).ok().and_then(|m| file_stat(&m)));
+                    if cur == Some((e.mtime_ns, e.size)) {
+                        return FileCheck::Provisional { key: e.key, path: e.path, hash: e.hash, stat: (e.mtime_ns, e.size) };
+                    }
+                }
+                let now = SourceFile::load(e.path).ok().map(|s| (hash_bytes(s.text().as_bytes()), s.stat().unwrap_or(NO_STAT)));
+                FileCheck::Hashed { key: e.key, path: e.path, now, stored: e.hash, forced: false, had_stat }
+            })
+            .collect();
         let mut carry = Vec::with_capacity(checked.len());
-        for (key, path, now, stored) in checked {
-            match now {
-                Some(h) if h == stored && stored != UNTRUSTED => carry.push((key, path.to_owned(), h)),
-                Some(h) => {
-                    dirty.insert(key);
-                    carry.push((key, path.to_owned(), h));
+        let mut provisional = Vec::new();
+        let mut upgraded_stats = false;
+        let racy_cutoff = now_ns().saturating_sub(RACILY_CLEAN_NS);
+        for item in checked {
+            match item {
+                FileCheck::Provisional { key, path, hash, stat } => {
+                    let owned = path.to_owned();
+                    provisional.push((key, owned.clone(), hash));
+                    carry.push((key, owned, hash, stat.0, stat.1));
                 }
-                None => {
-                    dirty.insert(key);
-                }
+                FileCheck::Hashed { key, path, now, stored, forced, had_stat } => match now {
+                    Some((h, stat)) if !forced && h == stored && stored != UNTRUSTED => {
+                        if !had_stat && stat != NO_STAT && stat.0 <= racy_cutoff {
+                            upgraded_stats = true;
+                        }
+                        carry.push((key, path.to_owned(), h, stat.0, stat.1));
+                    }
+                    Some((h, stat)) => {
+                        dirty.insert(key);
+                        carry.push((key, path.to_owned(), h, stat.0, stat.1));
+                    }
+                    None => {
+                        dirty.insert(key);
+                    }
+                },
             }
         }
         let stats = OpenStats {
@@ -494,7 +578,12 @@ impl Snapshot {
             dirty_keys: dirty.len(),
             millis: t.elapsed().as_secs_f64() * 1e3,
         };
-        Ok(Self { map: Arc::new(map), manifest: (mo, mn), dirty, carry, stats })
+        Ok(Self { map: Arc::new(map), manifest: (mo, mn), dirty, carry, provisional, upgraded_stats, stats })
+    }
+
+    /// Whether any file previously stored with [`NO_STAT`] now has a trustworthy stat to persist.
+    pub fn upgraded_stats(&self) -> bool {
+        self.upgraded_stats
     }
 
     pub fn record_count(&self) -> usize {
@@ -527,6 +616,20 @@ impl Snapshot {
         self.find(record_key(path_key, flags_fp)).is_some()
     }
 
+    /// Returns whether [`Self::probe`] would hit for `(path_key, flags_fp)` without
+    /// decompressing or checksumming the record.
+    pub fn would_hit(&self, path_key: u64, flags_fp: u64) -> bool {
+        let Some((off, len)) = self.find(record_key(path_key, flags_fp)) else { return false };
+        if !self.dirty.is_empty() {
+            let bytes = &self.map[off as usize..off as usize + len as usize];
+            let Some(deps) = record_deps(bytes) else { return false };
+            if deps.chunks_exact(8).any(|c| self.dirty.contains(&le64(c))) {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Looks up and, if nothing it depends on changed, decodes the record of `path` analysed with `flags_fp`.
     pub fn probe(&self, path: &str, path_key: u64, flags_fp: u64) -> Probe {
         let Some((off, len)) = self.find(record_key(path_key, flags_fp)) else { return Probe::Absent };
@@ -544,9 +647,15 @@ impl Snapshot {
         }
     }
 
-    /// Files whose content was verified (or re-read) at open, for carrying into the next snapshot.
-    pub fn carried_files(&self) -> &[(u64, String, u64)] {
+    /// Files whose content was verified (or provisionally trusted) at open, for carrying into the next snapshot.
+    pub fn carried_files(&self) -> &[(u64, String, u64, i64, u64)] {
         &self.carry
+    }
+
+    /// Takes the list of `(key, path, expected_hash)` files that were trusted provisionally
+    /// via `(mtime, size)` and must be content-hash verified in the background.
+    pub fn take_provisional(&mut self) -> Vec<(u64, String, u64)> {
+        std::mem::take(&mut self.provisional)
     }
 }
 
@@ -639,12 +748,14 @@ fn sym_diff(old: &[u8], now: &[u64]) -> Vec<u64> {
 fn parse_files(b: &[u8], n: usize) -> Result<Vec<FileEnt<'_>>, OpenError> {
     let bad = |_| OpenError::Corrupt("bad file table");
     let mut r = Rd { b, pos: 0 };
-    let mut out = Vec::with_capacity(n.min(b.len() / 20));
+    let mut out = Vec::with_capacity(n.min(b.len() / 36));
     for _ in 0..n {
         let key = r.u64().map_err(bad)?;
         let hash = r.u64().map_err(bad)?;
+        let mtime_ns = r.u64().map_err(bad)? as i64;
+        let size = r.u64().map_err(bad)?;
         let path = r.str().map_err(bad)?;
-        out.push(FileEnt { key, hash, path });
+        out.push(FileEnt { key, hash, mtime_ns, size, path });
     }
     if r.pos != b.len() {
         return Err(bad(DecodeError::Stale));
@@ -736,8 +847,9 @@ pub struct SaveJob {
     pub old: Option<Arc<Mmap>>,
     pub spill: Option<Spill>,
     pub recs: Vec<(u64, RecSrc)>,
-    /// `(key, path, content hash)`; hash [`UNTRUSTED`] for files seen with two different contents.
-    pub files: Vec<(u64, String, u64)>,
+    /// `(key, path, content hash, mtime_ns, size)`; hash [`UNTRUSTED`] for files seen with two different contents,
+    /// `(mtime_ns, size) == NO_STAT` when stat metadata is missing or untrusted.
+    pub files: Vec<(u64, String, u64, i64, u64)>,
     pub dirs: Vec<(String, Vec<u64>)>,
 }
 
@@ -791,9 +903,20 @@ pub fn save(job: SaveJob) -> io::Result<u64> {
             sections.extend_from_slice(&l.to_le_bytes());
         }
         let fo = mo + sections.len() as u64;
-        for (k, p, h) in &files {
+        let stat_now = now_ns();
+        for (k, p, h, mtime_ns, size) in &files {
+            let (m, s) = if *h == UNTRUSTED
+                || (*mtime_ns, *size) == NO_STAT
+                || *mtime_ns >= stat_now.saturating_sub(RACILY_CLEAN_NS)
+            {
+                NO_STAT
+            } else {
+                (*mtime_ns, *size)
+            };
             sections.extend_from_slice(&k.to_le_bytes());
             sections.extend_from_slice(&h.to_le_bytes());
+            sections.extend_from_slice(&m.to_le_bytes());
+            sections.extend_from_slice(&s.to_le_bytes());
             put_str(&mut sections, p);
         }
         let dof = mo + sections.len() as u64;
@@ -900,5 +1023,131 @@ mod tests {
         assert!(sym_diff(&old, &[1, 3, 5, 9]).is_empty());
         assert_eq!(sym_diff(&[], &[2]), [2]);
         assert_eq!(sym_diff(&old, &[]), [1, 3, 5, 9]);
+    }
+
+    fn set_mtime(path: &str, when: std::time::SystemTime) {
+        std::fs::OpenOptions::new().write(true).open(path).unwrap().set_modified(when).unwrap();
+    }
+
+    #[test]
+    fn would_hit_clean_absent_and_dirty_dep() {
+        use crate::pp::vfs::path_key;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap().replace('\\', "/");
+        let a_path = format!("{root}/a.h");
+        let dep_path = format!("{root}/dep.h");
+        std::fs::write(&a_path, "int a = 1;\n").unwrap();
+        std::fs::write(&dep_path, "int d = 1;\n").unwrap();
+        let past = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        set_mtime(&a_path, past);
+        set_mtime(&dep_path, past);
+
+        let a_sf = SourceFile::load(&a_path).unwrap();
+        let dep_sf = SourceFile::load(&dep_path).unwrap();
+        let pk_a = path_key(&a_path);
+        let pk_dep = path_key(&dep_path);
+        let a_stat = a_sf.stat().unwrap();
+        let dep_stat = dep_sf.stat().unwrap();
+
+        let db = shard();
+        let decls = ScopeDecls::default();
+        let mut rec_bytes = Vec::new();
+        let p = RecordParts {
+            path: &a_path,
+            flags_fp: 9,
+            content_hash: hash_bytes(a_sf.text().as_bytes()),
+            deps: &[pk_a, pk_dep],
+            idents: &[],
+            includes: &[],
+            contexts: &[],
+            decls: &decls,
+            shard: &db,
+        };
+        encode_record(&p, &mut rec_bytes);
+
+        let cache = dir.path().join("index.lsc");
+        save(SaveJob {
+            path: cache.clone(),
+            fingerprint: 42,
+            old: None,
+            spill: None,
+            recs: vec![(record_key(pk_a, 9), RecSrc::Fresh(rec_bytes))],
+            files: vec![
+                (pk_a, a_path.clone(), hash_bytes(a_sf.text().as_bytes()), a_stat.0, a_stat.1),
+                (pk_dep, dep_path.clone(), hash_bytes(dep_sf.text().as_bytes()), dep_stat.0, dep_stat.1),
+            ],
+            dirs: vec![],
+        })
+        .unwrap();
+
+        let snap = Snapshot::open(&cache, 42).unwrap();
+        assert!(snap.would_hit(pk_a, 9), "clean record must report would_hit == true");
+        assert!(!snap.would_hit(pk_a, 10), "absent flags must report would_hit == false");
+        assert!(!snap.would_hit(pk_dep, 9), "absent path must report would_hit == false");
+
+        let mut forced = HashSet::default();
+        forced.insert(pk_dep);
+        let mut snap_forced = Snapshot::open_with_forced_dirty(&cache, 42, &forced, false).unwrap();
+        assert!(!snap_forced.would_hit(pk_a, 9), "record with forced-dirty dep must report would_hit == false");
+        assert!(snap_forced.take_provisional().is_empty(), "trust_stat=false must hash all files synchronously");
+    }
+
+    #[test]
+    fn racily_clean_and_no_stat_hash_synchronously() {
+        use crate::pp::vfs::path_key;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap().replace('\\', "/");
+        let old_path = format!("{root}/old.h");
+        let fresh_path = format!("{root}/fresh.h");
+        let nostat_path = format!("{root}/nostat.h");
+        std::fs::write(&old_path, "int old_v = 1;\n").unwrap();
+        std::fs::write(&fresh_path, "int new_v = 1;\n").unwrap();
+        std::fs::write(&nostat_path, "int non_v = 1;\n").unwrap();
+        let past = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        set_mtime(&old_path, past);
+        set_mtime(&nostat_path, past);
+        // `fresh_path` keeps current mtime (within 2s of save -> racily clean).
+
+        let old_sf = SourceFile::load(&old_path).unwrap();
+        let fresh_sf = SourceFile::load(&fresh_path).unwrap();
+        let nostat_sf = SourceFile::load(&nostat_path).unwrap();
+        let pk_old = path_key(&old_path);
+        let pk_fresh = path_key(&fresh_path);
+        let pk_nostat = path_key(&nostat_path);
+        let old_stat = old_sf.stat().unwrap();
+        let fresh_stat = fresh_sf.stat().unwrap();
+        let fresh_mtime = std::fs::metadata(&fresh_path).unwrap().modified().unwrap();
+
+        let cache = dir.path().join("index.lsc");
+        save(SaveJob {
+            path: cache.clone(),
+            fingerprint: 77,
+            old: None,
+            spill: None,
+            recs: vec![],
+            files: vec![
+                (pk_old, old_path.clone(), hash_bytes(old_sf.text().as_bytes()), old_stat.0, old_stat.1),
+                (pk_fresh, fresh_path.clone(), hash_bytes(fresh_sf.text().as_bytes()), fresh_stat.0, fresh_stat.1),
+                (pk_nostat, nostat_path.clone(), hash_bytes(nostat_sf.text().as_bytes()), NO_STAT.0, NO_STAT.1),
+            ],
+            dirs: vec![],
+        })
+        .unwrap();
+
+        let mut snap = Snapshot::open(&cache, 77).unwrap();
+        let prov: Vec<u64> = snap.take_provisional().into_iter().map(|(k, _, _)| k).collect();
+        assert_eq!(prov, vec![pk_old], "only non-racily-clean file with stat should be provisional");
+
+        // Modify fresh.h and nostat.h with identical byte lengths and preserved mtimes;
+        // both were stored as NO_STAT so Snapshot::open must hash them synchronously and mark them dirty.
+        std::fs::write(&fresh_path, "int new_v = 2;\n").unwrap();
+        set_mtime(&fresh_path, fresh_mtime);
+        std::fs::write(&nostat_path, "int non_v = 2;\n").unwrap();
+        set_mtime(&nostat_path, past);
+
+        let snap2 = Snapshot::open(&cache, 77).unwrap();
+        assert!(!snap2.is_dirty(pk_old));
+        assert!(snap2.is_dirty(pk_fresh), "racily-clean file must be hashed synchronously on open");
+        assert!(snap2.is_dirty(pk_nostat), "NO_STAT file must be hashed synchronously on open");
     }
 }
