@@ -77,7 +77,28 @@ impl Query<'_> {
         {
             seed = p;
         }
+        // `typedef struct Foo { ... } Foo;` / `typedef enum Bar { ... } Bar;` declares both a tag
+        // and a same-named `TypeAlias`; treat them as one symbol from either side.
+        if db.symbol(seed).kind == SymbolKind::TypeAlias {
+            let q = db.qualified_name(seed);
+            if let Some(&tag) = db
+                .lookup(db.name(seed))
+                .iter()
+                .find(|&&c| (db.symbol(c).kind.is_record() || db.symbol(c).kind == SymbolKind::Enum) && db.qualified_name(c) == q)
+            {
+                seed = hier.canonical(tag);
+            }
+        }
         let mut items = vec![seed, id];
+        if db.symbol(seed).kind.is_record() || db.symbol(seed).kind == SymbolKind::Enum {
+            let q = db.qualified_name(seed);
+            items.extend(
+                db.lookup(db.name(seed))
+                    .iter()
+                    .copied()
+                    .filter(|&c| db.symbol(c).kind == SymbolKind::TypeAlias && db.qualified_name(c) == q),
+            );
+        }
         if db.symbol(seed).kind.is_record() {
             // Specializations share the template's name.
             let q = db.qualified_name(seed);

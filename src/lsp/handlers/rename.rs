@@ -24,8 +24,47 @@ impl Server {
 
     pub(in crate::lsp) fn inside_root(&self, path: &str) -> bool {
         let Some(root) = &self.root else { return true };
-        let (p, r) = (path.replace('\\', "/").to_lowercase(), root.to_lowercase());
-        p.strip_prefix(&r).is_some_and(|rest| rest.starts_with('/'))
+        let norm_p = path.replace('\\', "/").to_lowercase();
+        let norm_r = root.to_lowercase();
+        let under = |p: &str, dir: &str| p.strip_prefix(dir).is_some_and(|rest| rest.starts_with('/'));
+        if under(&norm_p, &norm_r) {
+            return true;
+        }
+        // Out-of-source workspaces (e.g. a CMake-generated Visual Studio `.sln` inside `build/`
+        // referencing TUs in `../src/`): if indexed TUs exist outside `self.root`, allow files
+        // under the common directory ancestor of `self.root` and each TU (never a bare drive/fs root)
+        // or under any TU's directory, while still refusing unrelated external/system headers.
+        let Some(idx) = self.index.as_ref() else { return false };
+        for f in &idx.files {
+            if !f.alive || !f.is_tu {
+                continue;
+            }
+            let tu = f.path.replace('\\', "/").to_lowercase();
+            if under(&tu, &norm_r) {
+                continue;
+            }
+            if let Some(tu_dir) = tu.rsplit_once('/').map(|(d, _)| d)
+                && under(&norm_p, tu_dir)
+            {
+                return true;
+            }
+            // Common path-component ancestor between `self.root` and this out-of-source TU.
+            let mut common = String::new();
+            for (a, b) in norm_r.split('/').zip(tu.split('/')) {
+                if a != b {
+                    break;
+                }
+                if !common.is_empty() {
+                    common.push('/');
+                }
+                common.push_str(a);
+            }
+            // Require at least 2 components (e.g. `z:/dev` or `/home/user`, never bare `z:` or ``).
+            if common.contains('/') && under(&norm_p, &common) {
+                return true;
+            }
+        }
+        false
     }
 
     pub(in crate::lsp) fn prepare_rename(&self, params: &Value) -> Option<Value> {

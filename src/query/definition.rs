@@ -521,6 +521,27 @@ impl Query<'_> {
         if picked.iter().any(|&c| is_forward_decl_kind(db, c) && db.symbol(c).flags.contains(SymbolFlags::DEFINITION)) {
             picked.retain(|&c| !is_forward_decl_kind(db, c) || db.symbol(c).flags.contains(SymbolFlags::DEFINITION));
         }
+        // `typedef struct Foo { ... } Foo;` / `typedef enum Bar { ... } Bar;`:
+        // prefer the record/enum declaration over its redundant same-named typedef alias.
+        if picked.len() > 1 && picked.iter().any(|&c| db.symbol(c).kind == SymbolKind::TypeAlias) {
+            let redundant: Vec<SymbolId> = picked
+                .iter()
+                .copied()
+                .filter(|&c| {
+                    db.symbol(c).kind == SymbolKind::TypeAlias && {
+                        let q = db.qualified_name(c);
+                        picked.iter().any(|&other| {
+                            other != c
+                                && (db.symbol(other).kind.is_record() || db.symbol(other).kind == SymbolKind::Enum)
+                                && db.qualified_name(other) == q
+                        })
+                    }
+                })
+                .collect();
+            if !redundant.is_empty() && redundant.len() < picked.len() {
+                picked.retain(|c| !redundant.contains(c));
+            }
+        }
         let mut out = Vec::new();
         let push_uniq = |out: &mut Vec<SymbolId>, id: SymbolId| {
             if !out.contains(&id) {

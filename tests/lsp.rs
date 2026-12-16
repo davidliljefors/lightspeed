@@ -7152,3 +7152,134 @@ fn xmacro_inl_rename_refuses_macro_originated_class_over_rpc() {
     assert!(ren.get("error").is_some(), "rename must refuse macro-originated class Foo: {ren}");
     assert!(ren.get("result").is_none(), "rename must not return workspace edits: {ren}");
 }
+
+#[test]
+fn typedef_struct_same_name_definition_and_references() {
+    let (_d, root) = tmp();
+    let hdr = format!("{root}/level.h");
+    let src = format!("{root}/entities.c");
+    let hdr_src = concat!(
+        "typedef struct emp_level_asset_t {\n", // line 0
+        "    int count;\n",                     // line 1
+        "} emp_level_asset_t;\n",               // line 2
+        "\n",                                   // line 3
+        "typedef struct {\n",                   // line 4
+        "    int y;\n",                         // line 5
+        "} emp_anon_t;\n",                      // line 6
+    );
+    let c_src = concat!(
+        "#include \"level.h\"\n",                             // line 0
+        "void foo(emp_level_asset_t *level, emp_anon_t *a) {\n", // line 1
+        "    emp_level_asset_t local;\n",                     // line 2
+        "    local.count = level->count + a->y;\n",           // line 3
+        "}\n",                                                // line 4
+    );
+    std::fs::write(&hdr, hdr_src).unwrap();
+    std::fs::write(&src, c_src).unwrap();
+    write_cdb_for(&root, &["entities.c"]);
+
+    let mut c = Client::new(&root);
+    c.open(&hdr, hdr_src);
+    c.open(&src, c_src);
+
+    let locs = |r: &Value| -> Vec<(String, u64)> {
+        let mut out: Vec<(String, u64)> = r["result"]
+            .as_array()
+            .unwrap_or(&Vec::new())
+            .iter()
+            .map(|x| {
+                let u = x["uri"].as_str().unwrap_or("");
+                let name = u.rsplit('/').next().unwrap_or(u).to_owned();
+                let line = x["range"]["start"]["line"].as_u64().unwrap_or(999);
+                (name, line)
+            })
+            .collect();
+        out.sort();
+        out
+    };
+
+    let tag_pos = pos_of(hdr_src, "emp_level_asset_t {", 0);
+    let alias_pos = pos_of(hdr_src, "emp_level_asset_t;", 0);
+    let use_pos = pos_of(c_src, "emp_level_asset_t *level", 0);
+
+    // Go to definition from `.c` lands on the top `struct` line (0), not the trailing typedef line (2).
+    let def_use = c.request("textDocument/definition", json!({"textDocument": {"uri": path_to_uri(&src)}, "position": use_pos}));
+    assert_eq!(locs(&def_use), vec![("level.h".into(), 0)], "definition from use site: {def_use}");
+
+    // Go to definition from the trailing typedef name also jumps to the top `struct` line (0).
+    let def_alias = c.request("textDocument/definition", json!({"textDocument": {"uri": path_to_uri(&hdr)}, "position": alias_pos}));
+    assert_eq!(locs(&def_alias), vec![("level.h".into(), 0)], "definition from typedef name: {def_alias}");
+
+    // Find all references from struct tag, typedef name, and `.c` use site must all return the full set.
+    let want_all = vec![
+        ("entities.c".into(), 1),
+        ("entities.c".into(), 2),
+        ("level.h".into(), 0),
+        ("level.h".into(), 2),
+    ];
+    for (label, file, pos) in [("tag", &hdr, tag_pos), ("alias", &hdr, alias_pos), ("use", &src, use_pos)] {
+        let r = c.request(
+            "textDocument/references",
+            json!({"textDocument": {"uri": path_to_uri(file)}, "position": pos, "context": {"includeDeclaration": true}}),
+        );
+        assert_eq!(locs(&r), want_all, "references (includeDeclaration=true) from {label}: {r}");
+
+        let r_no_decl = c.request(
+            "textDocument/references",
+            json!({"textDocument": {"uri": path_to_uri(file)}, "position": pos, "context": {"includeDeclaration": false}}),
+        );
+        assert_eq!(
+            locs(&r_no_decl),
+            vec![("entities.c".into(), 1), ("entities.c".into(), 2)],
+            "references (includeDeclaration=false) from {label}: {r_no_decl}"
+        );
+    }
+
+    // Anonymous `typedef struct { ... } emp_anon_t;` still resolves to its typedef line and finds all refs.
+    let anon_use = pos_of(c_src, "emp_anon_t *a", 0);
+    let anon_def = c.request("textDocument/definition", json!({"textDocument": {"uri": path_to_uri(&src)}, "position": anon_use}));
+    assert_eq!(locs(&anon_def), vec![("level.h".into(), 6)], "anon typedef definition: {anon_def}");
+}
+
+#[test]
+fn rename_works_for_out_of_source_build_root_like_vs_sln() {
+    let (_d, base) = tmp();
+    let build_root = format!("{base}/build");
+    let src_dir = format!("{base}/src");
+    let inc_dir = format!("{base}/inc");
+    std::fs::create_dir_all(&build_root).unwrap();
+    std::fs::create_dir_all(&src_dir).unwrap();
+    std::fs::create_dir_all(&inc_dir).unwrap();
+
+    let hdr = format!("{inc_dir}/app.h");
+    let src = format!("{src_dir}/app.c");
+    let hdr_src = "void update_player(int dt);\n";
+    let c_src = "#include \"app.h\"\nvoid update_player(int dt) { (void)dt; }\nint main(void) { update_player(1); return 0; }\n";
+    std::fs::write(&hdr, hdr_src).unwrap();
+    std::fs::write(&src, c_src).unwrap();
+
+    // compile_commands.json lives in `build/` (the LSP rootUri, like a CMake-generated VS `.sln`),
+    // while source and header files live in sibling `../src` and `../inc`.
+    let cdb = json!([{
+        "directory": build_root,
+        "file": src,
+        "arguments": ["clang", format!("-I{inc_dir}"), "-c", src]
+    }]);
+    std::fs::write(format!("{build_root}/compile_commands.json"), cdb.to_string()).unwrap();
+
+    let mut c = Client::new(&build_root);
+    c.open(&hdr, hdr_src);
+    c.open(&src, c_src);
+
+    let pos = pos_of(c_src, "update_player(1)", 0);
+    let prep = c.request("textDocument/prepareRename", json!({"textDocument": {"uri": path_to_uri(&src)}, "position": pos}));
+    assert!(!prep["result"].is_null(), "prepareRename should succeed for out-of-source VS sln: {prep}");
+
+    let ren = c.request(
+        "textDocument/rename",
+        json!({"textDocument": {"uri": path_to_uri(&src)}, "position": pos, "newName": "tick_player"}),
+    );
+    assert!(ren.get("error").is_none(), "rename should succeed for out-of-source VS sln: {ren}");
+    let changes = ren["result"]["changes"].as_object().expect("changes map");
+    assert_eq!(changes.len(), 2, "expected edits in both app.h and app.c: {ren}");
+}
