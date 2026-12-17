@@ -7,7 +7,7 @@ use crate::symbols::{SymbolFlags, SymbolId};
 
 /// True when `offset` lies on the callable's qualified name (e.g. `Foo::bar`, `~Foo`, `operator==`)
 /// rather than inside its parameter list or function body.
-fn offset_on_callable_name(text: &str, name0: u32, name1: u32, extent_start: u32, offset: u32) -> bool {
+pub(super) fn offset_on_callable_name(text: &str, name0: u32, name1: u32, extent_start: u32, offset: u32) -> bool {
     if offset > name1 {
         return false;
     }

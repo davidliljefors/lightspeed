@@ -275,12 +275,15 @@ impl Query<'_> {
         let fi = idx.file_index(path)?;
         let class = idx
             .file_symbols(fi)
-            .filter(|&id| db.symbol(id).kind.is_record() && db.symbol(id).extent_start <= offset && offset < db.symbol(id).extent_end)
+            .filter(|&id| {
+                let s = db.symbol(id);
+                if !s.kind.is_record() {
+                    return false;
+                }
+                let (n0, n1) = db.name_range(id);
+                offset >= n0 && offset <= n1
+            })
             .min_by_key(|&id| db.symbol(id).extent_end - db.symbol(id).extent_start)?;
-        // Only inside the class body itself, not within one of its member bodies.
-        if idx.file_symbols(fi).any(|id| db.symbol(id).kind.is_callable() && db.symbol(id).flags.contains(SymbolFlags::DEFINITION) && db.symbol(id).extent_start <= offset && offset < db.symbol(id).extent_end) {
-            return None;
-        }
         let cs = db.symbol(class);
         if !cs.flags.contains(SymbolFlags::DEFINITION) {
             return None;
@@ -400,26 +403,20 @@ impl Query<'_> {
         };
 
         // Determine class qualifier needed at `offset` in `target`.
-        let open_ns: Vec<String> = self
+        let enclosing_ns = self
             .idx
             .file_symbols(target)
-            .filter(|&n| db.symbol(n).kind == SymbolKind::Namespace && db.symbol(n).extent_start <= offset && offset < db.symbol(n).extent_end)
+            .filter(|&n| db.symbol(n).kind == SymbolKind::Namespace && db.symbol(n).extent_start <= offset && offset <= db.symbol(n).extent_end)
             .map(|n| db.qualified_name(n))
-            .collect();
-        let mut chain: Vec<SymbolId> = std::iter::successors(Some(class), |&c| db.symbol(c).parent).collect();
-        chain.reverse();
-        let mut parts: Vec<&str> = Vec::new();
-        for &anc in &chain {
-            let ak = db.symbol(anc).kind;
-            if ak == SymbolKind::Namespace {
-                let qn = db.qualified_name(anc);
-                if open_ns.iter().any(|o| o == &qn || o.starts_with(&format!("{qn}::"))) {
-                    continue;
-                }
-            }
-            parts.push(db.name(anc));
-        }
-        let qual = format!("{}::", parts.join("::"));
+            .max_by_key(|n| n.len())
+            .unwrap_or_default();
+        let full = self.full_record_qname(class);
+        let stripped = if enclosing_ns.is_empty() {
+            full
+        } else {
+            full.strip_prefix(&format!("{enclosing_ns}::")).unwrap_or(&full).to_string()
+        };
+        let qual = format!("{stripped}::");
 
         let last = toks.len();
         let mut i = 0usize;

@@ -321,19 +321,35 @@ fn template_header(toks: &[Token], text: &str, (a, b): (usize, usize)) -> (Strin
     (e.out, format!("<{}>", names.join(", ")))
 }
 impl Query<'_> {
-    /// The declarations to implement for a cursor at `offset`: the method it is on, or every missing member of
-    /// the class it is in. `None` when there is nothing to implement.
+    /// The declarations to implement for a cursor at `offset`: the method whose name it is on, or every missing
+    /// member of the class whose name it is on. `None` when there is nothing to implement.
     pub fn implementation_at(&self, path: &str, offset: u32) -> Option<Implementation> {
         let (db, idx) = (&self.idx.db, self.idx);
         let fi = idx.file_index(path)?;
-        let at = |id: SymbolId| {
+        let text = self.texts.text(path)?;
+        let text_str = text.as_str();
+        let on_callable = |id: SymbolId| {
             let s = db.symbol(id);
-            s.extent_start <= offset && offset < s.extent_end
+            if !s.kind.is_callable() || offset < s.extent_start || offset >= s.extent_end {
+                return false;
+            }
+            let (n0, n1) = db.name_range(id);
+            super::relocate::offset_on_callable_name(text_str, n0, n1, s.extent_start, offset)
         };
-        let smallest = |kind: &dyn Fn(SymbolKind) -> bool| {
-            idx.file_symbols(fi).filter(|&id| kind(db.symbol(id).kind) && at(id)).min_by_key(|&id| db.symbol(id).extent_end - db.symbol(id).extent_start)
+        let on_record = |id: SymbolId| {
+            let s = db.symbol(id);
+            if !s.kind.is_record() {
+                return false;
+            }
+            let (n0, n1) = db.name_range(id);
+            offset >= n0 && offset <= n1
         };
-        if let Some(m) = smallest(&|k| k.is_callable()).filter(|&m| self.is_unimplemented(m)) {
+        let smallest_callable = || {
+            idx.file_symbols(fi)
+                .filter(|&id| on_callable(id))
+                .min_by_key(|&id| db.symbol(id).extent_end - db.symbol(id).extent_start)
+        };
+        if let Some(m) = smallest_callable().filter(|&m| self.is_unimplemented(m)) {
             let inserts = self.implement(&[m]);
             let first = inserts.first()?;
             let target = first.file;
@@ -341,10 +357,13 @@ impl Query<'_> {
             let title = format!("Implement '{}' in {}", db.qualified_name(m), idx.files[target].path.rsplit('/').next().unwrap_or(""));
             return Some(Implementation { title, inserts, replaces: Vec::new(), focus });
         }
-        if smallest(&|k| k.is_callable()).is_some() {
+        if smallest_callable().is_some() {
             return None;
         }
-        let class = smallest(&|k| k.is_record())?;
+        let class = idx
+            .file_symbols(fi)
+            .filter(|&id| on_record(id))
+            .min_by_key(|&id| db.symbol(id).extent_end - db.symbol(id).extent_start)?;
         let missing: Vec<SymbolId> = db.children(class).iter().copied().filter(|&c| db.symbol(c).file == db.symbol(class).file && self.is_unimplemented(c)).collect();
         if missing.is_empty() {
             return None;
@@ -366,21 +385,39 @@ impl Query<'_> {
     pub fn implementation_preview_at(&self, path: &str, offset: u32) -> Option<String> {
         let (db, idx) = (&self.idx.db, self.idx);
         let fi = idx.file_index(path)?;
-        let at = |id: SymbolId| {
+        let text = self.texts.text(path)?;
+        let text_str = text.as_str();
+        let on_callable = |id: SymbolId| {
             let s = db.symbol(id);
-            s.extent_start <= offset && offset < s.extent_end
+            if !s.kind.is_callable() || offset < s.extent_start || offset >= s.extent_end {
+                return false;
+            }
+            let (n0, n1) = db.name_range(id);
+            super::relocate::offset_on_callable_name(text_str, n0, n1, s.extent_start, offset)
         };
-        let smallest = |kind: &dyn Fn(SymbolKind) -> bool| {
-            idx.file_symbols(fi).filter(|&id| kind(db.symbol(id).kind) && at(id)).min_by_key(|&id| db.symbol(id).extent_end - db.symbol(id).extent_start)
+        let on_record = |id: SymbolId| {
+            let s = db.symbol(id);
+            if !s.kind.is_record() {
+                return false;
+            }
+            let (n0, n1) = db.name_range(id);
+            offset >= n0 && offset <= n1
         };
-        if let Some(m) = smallest(&|k| k.is_callable()) {
+        if let Some(m) = idx
+            .file_symbols(fi)
+            .filter(|&id| on_callable(id))
+            .min_by_key(|&id| db.symbol(id).extent_end - db.symbol(id).extent_start)
+        {
             if !self.is_unimplemented(m) {
                 return None;
             }
             let target = self.target_file(m, &self.siblings(m))?;
             return Some(format!("Implement '{}' in {}", db.qualified_name(m), idx.files[target].path.rsplit('/').next().unwrap_or("")));
         }
-        let class = smallest(&|k| k.is_record())?;
+        let class = idx
+            .file_symbols(fi)
+            .filter(|&id| on_record(id))
+            .min_by_key(|&id| db.symbol(id).extent_end - db.symbol(id).extent_start)?;
         let missing: Vec<SymbolId> = db.children(class).iter().copied().filter(|&c| db.symbol(c).file == db.symbol(class).file && self.is_unimplemented(c)).collect();
         if missing.is_empty() {
             return None;
@@ -497,6 +534,77 @@ impl Query<'_> {
         let mut v: Vec<SymbolId> = std::iter::successors(Some(class), |&c| db.symbol(c).parent.filter(|&p| db.symbol(p).kind.is_record())).collect();
         v.reverse();
         v
+    }
+
+    /// Explicit qualifier written before a record's own name (e.g. `Outer` in `struct Outer::Inner { ... }`), if any.
+    fn record_header_qualifier(&self, r: SymbolId) -> Option<String> {
+        let db = &self.idx.db;
+        let s = db.symbol(r);
+        let (name0, _) = db.name_range(r);
+        let text = self.texts.text(db.file_path(r))?;
+        let prefix = text.as_str().get(s.extent_start as usize..name0 as usize)?;
+        let toks = sig_tokens(prefix);
+        let mut i = toks.len();
+        let mut parts: Vec<String> = Vec::new();
+        while i >= 2 && toks[i - 1].kind == K::ColonColon {
+            i -= 1; // step onto `::`
+            let seg_end = toks[i].start as usize;
+            if i > 0 && toks[i - 1].kind == K::Gt {
+                let mut depth = 1i32;
+                i -= 1;
+                while i > 0 && depth > 0 {
+                    i -= 1;
+                    match toks[i].kind {
+                        K::Gt => depth += 1,
+                        K::Lt => depth -= 1,
+                        _ => {}
+                    }
+                }
+                if depth != 0 {
+                    break;
+                }
+            }
+            if i > 0 && toks[i - 1].kind == K::Ident {
+                i -= 1;
+                let seg_start = toks[i].start as usize;
+                let seg = prefix[seg_start..seg_end].trim();
+                if !seg.is_empty() {
+                    parts.push(seg.to_string());
+                }
+            } else {
+                break;
+            }
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            parts.reverse();
+            Some(parts.join("::"))
+        }
+    }
+
+    /// Full qualified name of record `r`, preserving any explicit `Outer::` qualifier from out-of-line
+    /// nested class definitions (`class Outer::Inner { ... };`) without duplicating enclosing namespaces.
+    pub(super) fn full_record_qname(&self, r: SymbolId) -> String {
+        let db = &self.idx.db;
+        let name = db.name(r);
+        let parent_q = match db.symbol(r).parent {
+            Some(p) if db.symbol(p).kind.is_record() => self.full_record_qname(p),
+            Some(p) => db.qualified_name(p),
+            None => String::new(),
+        };
+        let Some(hdr_qual) = self.record_header_qualifier(r) else {
+            return if parent_q.is_empty() { name.to_string() } else { format!("{parent_q}::{name}") };
+        };
+        if parent_q.is_empty() {
+            format!("{hdr_qual}::{name}")
+        } else if parent_q == hdr_qual || parent_q.ends_with(&format!("::{hdr_qual}")) {
+            format!("{parent_q}::{name}")
+        } else if hdr_qual.starts_with(&format!("{parent_q}::")) {
+            format!("{hdr_qual}::{name}")
+        } else {
+            format!("{parent_q}::{hdr_qual}::{name}")
+        }
     }
 
     /// The source file a new definition of `id` is written in.
@@ -650,18 +758,18 @@ impl Query<'_> {
                 segments.push(format!("{}{args}", db.name(r)));
             }
             if records.len() == 1 || headers.is_empty() {
-                qual = format!("{}{}::", strip(db.qualified_name(p)), segments.last().map_or("", |s| &s[db.name(p).len()..]));
+                qual = format!("{}{}::", strip(self.full_record_qname(p)), segments.last().map_or("", |s| &s[db.name(p).len()..]));
             } else {
-                let outer = db.qualified_name(records[0]);
+                let outer = self.full_record_qname(records[0]);
                 let ns = strip(outer.rsplit_once("::").map_or(String::new(), |(ns, _)| ns.to_string()));
                 qual = format!("{}{}::", if ns.is_empty() { String::new() } else { format!("{ns}::") }, segments.join("::"));
             }
             let mut prefixes: Vec<String> = Vec::new();
             for k in 0..records.len() {
                 prefixes.push(if headers.is_empty() {
-                    format!("{}::", strip(db.qualified_name(records[k])))
+                    format!("{}::", strip(self.full_record_qname(records[k])))
                 } else {
-                    let ns = strip(db.qualified_name(records[0]).rsplit_once("::").map_or(String::new(), |(ns, _)| ns.to_string()));
+                    let ns = strip(self.full_record_qname(records[0]).rsplit_once("::").map_or(String::new(), |(ns, _)| ns.to_string()));
                     format!("{}{}::", if ns.is_empty() { String::new() } else { format!("{ns}::") }, segments[..=k].join("::"))
                 });
             }

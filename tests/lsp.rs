@@ -2122,7 +2122,7 @@ mod implement_action {
     fn implement_comparison_then_greater_in_later_default() {
         let h = "#pragma once\nconstexpr int N = 0, M = 3;\nstruct S {\n    void f(bool a = N < 1, bool b = M > 2);\n};\n";
         let mut p = Project::new(&[("a.h", h), ("a.cpp", "#include \"a.h\"\n")], &["a.cpp"]);
-        let out = implemented(&mut p, "a.h", "void f", "a.cpp");
+        let out = implemented(&mut p, "a.h", "f(bool", "a.cpp");
         assert!(out.contains("void S::f(bool a, bool b) {"), "{out}");
     }
 
@@ -2130,9 +2130,9 @@ mod implement_action {
     fn implement_bare_comparison_in_default_arguments() {
         let h = "#pragma once\nconstexpr int K = 4;\ntemplate <typename T, bool B = true, int M = 1>\nstruct Lim {\n    void run(bool b = K < 8, int m = 1);\n};\nstruct S {\n    void f(bool b = K < 8, int m = 1);\n};\n";
         let mut p = Project::new(&[("a.h", h), ("a.cpp", "#include \"a.h\"\n")], &["a.cpp"]);
-        let out = implemented(&mut p, "a.h", "void f", "a.cpp");
+        let out = implemented(&mut p, "a.h", "f(bool", "a.cpp");
         assert!(out.contains("void S::f(bool b, int m) {"), "{out}");
-        let out = implemented(&mut p, "a.h", "void run", "a.h");
+        let out = implemented(&mut p, "a.h", "run(bool", "a.h");
         assert!(out.contains("template <typename T, bool B, int M>\nvoid Lim<T, B, M>::run(bool b, int m) {"), "{out}");
     }
 
@@ -2289,7 +2289,7 @@ mod implement_action {
     fn all_missing_members_are_added_in_header_order() {
         let cpp = "#include \"foo.h\"\n\nint Foo::b() { return 2; }\n";
         let mut p = Project::new(&[("foo.h", H), ("foo.cpp", cpp)], &["foo.cpp"]);
-        let acts = actions(&mut p, "foo.h", "class Foo", 0);
+        let acts = actions(&mut p, "foo.h", "Foo {", 0);
         assert_eq!(acts.len(), 1);
         assert!(acts[0]["title"].as_str().unwrap().contains("2 missing"), "{}", acts[0]["title"]);
         let out = edit_result(&p, &acts[0], "foo.cpp");
@@ -2299,7 +2299,7 @@ mod implement_action {
     #[test]
     fn all_missing_members_of_an_unimplemented_class_keep_header_order() {
         let mut p = Project::new(&[("foo.h", H), ("foo.cpp", "#include \"foo.h\"\n")], &["foo.cpp"]);
-        let acts = actions(&mut p, "foo.h", "class Foo", 0);
+        let acts = actions(&mut p, "foo.h", "Foo {", 0);
         let out = edit_result(&p, &acts[0], "foo.cpp");
         assert_eq!(out, "#include \"foo.h\"\n\nint Foo::a() {\n}\n\nint Foo::b() {\n}\n\nint Foo::c() {\n}\n");
     }
@@ -2590,7 +2590,7 @@ mod override_pure {
     fn adds_all_pure_virtuals_at_the_end_of_the_class() {
         let d = "#include \"shape.h\"\nstruct Sq : Shape {\n  int x;\n};\n";
         let mut p = Project::new(&[("shape.h", BASE), ("sq.cpp", d)], &["sq.cpp"]);
-        let (title, out) = apply(&mut p, "sq.cpp", "int x").unwrap();
+        let (title, out) = apply(&mut p, "sq.cpp", "Sq : Shape").unwrap();
         assert_eq!(title, "Implement 2 pure virtual methods");
         assert_eq!(out, "#include \"shape.h\"\nstruct Sq : Shape {\n  int x;\n  double area() const override;\n  int sides(int hint = 3) const noexcept override;\n};\n");
     }
@@ -2599,7 +2599,7 @@ mod override_pure {
     fn skips_the_ones_already_overridden() {
         let d = "#include \"shape.h\"\nstruct Sq : Shape {\n  double area() const override;\n};\n";
         let mut p = Project::new(&[("shape.h", BASE), ("sq.cpp", d)], &["sq.cpp"]);
-        let (title, out) = apply(&mut p, "sq.cpp", "double area").unwrap();
+        let (title, out) = apply(&mut p, "sq.cpp", "Sq : Shape").unwrap();
         assert_eq!(title, "Implement 1 pure virtual method");
         assert!(out.contains("  int sides(int hint = 3) const noexcept override;\n};"));
     }
@@ -2608,7 +2608,7 @@ mod override_pure {
     fn opens_a_public_section_in_a_class() {
         let d = "#include \"shape.h\"\nclass Sq : public Shape {\n  int x;\n};\n";
         let mut p = Project::new(&[("shape.h", BASE), ("sq.cpp", d)], &["sq.cpp"]);
-        let (_, out) = apply(&mut p, "sq.cpp", "int x").unwrap();
+        let (_, out) = apply(&mut p, "sq.cpp", "Sq : public").unwrap();
         assert!(out.contains("  int x;\npublic:\n  double area() const override;"), "{out}");
     }
 
@@ -2617,7 +2617,7 @@ mod override_pure {
         let mid = "#pragma once\n#include \"shape.h\"\nstruct Mid : Shape {\n  double area() const override;\n};\n";
         let d = "#include \"mid.h\"\nstruct Sq : Mid {\n  int x;\n};\n";
         let mut p = Project::new(&[("shape.h", BASE), ("mid.h", mid), ("sq.cpp", d)], &["sq.cpp"]);
-        let (title, out) = apply(&mut p, "sq.cpp", "int x").unwrap();
+        let (title, out) = apply(&mut p, "sq.cpp", "Sq : Mid").unwrap();
         assert_eq!(title, "Implement 1 pure virtual method");
         assert!(out.contains("sides") && !out.contains("area"));
     }
@@ -2634,7 +2634,7 @@ mod override_pure {
     fn reabstracted_virtual_is_offered_again() {
         let d = "struct A { virtual void f() {} };\nstruct B : A { void f() override = 0; };\nstruct C : B {\n  int x;\n};\n";
         let mut p = Project::new(&[("a.cpp", d)], &["a.cpp"]);
-        let (_, out) = apply(&mut p, "a.cpp", "int x").unwrap();
+        let (_, out) = apply(&mut p, "a.cpp", "C : B").unwrap();
         assert!(out.contains("  int x;\n  void f() override;\n};"), "{out}");
     }
 
@@ -2642,7 +2642,7 @@ mod override_pure {
     fn template_base_is_substituted() {
         let d = "template <typename T>\nstruct Sink { virtual void send(T v) = 0; };\nstruct ByteSink : Sink<char> {\n  int x;\n};\n";
         let mut p = Project::new(&[("a.cpp", d)], &["a.cpp"]);
-        let (_, out) = apply(&mut p, "a.cpp", "int x").unwrap();
+        let (_, out) = apply(&mut p, "a.cpp", "ByteSink :").unwrap();
         assert!(out.contains("  void send(char v) override;\n};"), "{out}");
     }
 
@@ -2650,7 +2650,7 @@ mod override_pure {
     fn brace_in_trailing_comment_and_diamond() {
         let d = "struct A { virtual void f() = 0; };\nstruct B1 : A {};\nstruct B2 : A {};\nstruct D : B1, B2 {\n  int x; }; // closes }\n";
         let mut p = Project::new(&[("a.cpp", d)], &["a.cpp"]);
-        let (title, out) = apply(&mut p, "a.cpp", "int x").unwrap();
+        let (title, out) = apply(&mut p, "a.cpp", "D : B1").unwrap();
         assert_eq!(title, "Implement 1 pure virtual method");
         assert_eq!(out.matches("void f() override;").count(), 1, "{out}");
         assert!(out.contains("}; // closes }"), "{out}");
@@ -2669,12 +2669,12 @@ mod override_pure {
         let sink = "template <typename T, typename U = T>\nstruct Sink { virtual void put(const T& v) = 0; virtual void two(U u) = 0; };\n";
         let d = format!("{sink}struct P : Sink<int*> {{\n  int x;\n}};\n");
         let mut p = Project::new(&[("a.cpp", d.as_str())], &["a.cpp"]);
-        let (_, out) = apply(&mut p, "a.cpp", "int x").unwrap();
+        let (_, out) = apply(&mut p, "a.cpp", "P : Sink").unwrap();
         assert!(!out.contains("void put(const int"), "{out}");
         assert!(out.contains("  void two(int* u) override;\n};") && !out.contains("put(const int"), "{out}");
         let d = format!("{sink}struct Q : Sink<char> {{\n  int x;\n}};\n");
         let mut p = Project::new(&[("a.cpp", d.as_str())], &["a.cpp"]);
-        let (_, out) = apply(&mut p, "a.cpp", "int x").unwrap();
+        let (_, out) = apply(&mut p, "a.cpp", "Q : Sink").unwrap();
         assert!(out.contains("  void put(const char& v) override;\n  void two(char u) override;\n};"), "{out}");
     }
 
@@ -5771,23 +5771,23 @@ fn code_action_only_filter_matches_dot_hierarchy_not_naive_prefix() {
     };
 
     // Naive prefixes must NOT match.
-    assert!(req_only(&mut p, "foo.h", "int a()", json!(["ref"])).is_empty(), "`ref` must not match refactor.rewrite");
-    assert!(req_only(&mut p, "foo.h", "int a()", json!([""])).is_empty(), "empty filter must not match refactor.rewrite");
-    assert!(req_only(&mut p, "foo.h", "int a()", json!([])).is_empty(), "empty only array must return nothing");
+    assert!(req_only(&mut p, "foo.h", "a();", json!(["ref"])).is_empty(), "`ref` must not match refactor.rewrite");
+    assert!(req_only(&mut p, "foo.h", "a();", json!([""])).is_empty(), "empty filter must not match refactor.rewrite");
+    assert!(req_only(&mut p, "foo.h", "a();", json!([])).is_empty(), "empty only array must return nothing");
     assert!(req_only(&mut p, "main.cpp", "Widget w", json!(["quick"])).is_empty(), "`quick` must not match quickfix");
     assert!(req_only(&mut p, "main.cpp", "Widget w", json!([""])).is_empty(), "empty filter must not match quickfix");
 
     // Exact and dot-hierarchy parent kinds MUST match.
-    let by_parent = req_only(&mut p, "foo.h", "int a()", json!(["refactor"]));
+    let by_parent = req_only(&mut p, "foo.h", "a();", json!(["refactor"]));
     assert_eq!(by_parent.len(), 1, "{by_parent:?}");
     assert_eq!(by_parent[0]["kind"], "refactor.rewrite");
 
-    let by_exact = req_only(&mut p, "foo.h", "int a()", json!(["refactor.rewrite"]));
+    let by_exact = req_only(&mut p, "foo.h", "a();", json!(["refactor.rewrite"]));
     assert_eq!(by_exact.len(), 1, "{by_exact:?}");
     assert_eq!(by_exact[0]["kind"], "refactor.rewrite");
 
     // Non-matching kind excludes the other category.
-    assert!(req_only(&mut p, "foo.h", "int a()", json!(["quickfix"])).is_empty());
+    assert!(req_only(&mut p, "foo.h", "a();", json!(["quickfix"])).is_empty());
     assert!(req_only(&mut p, "main.cpp", "Widget w", json!(["refactor"])).is_empty());
     let qf = req_only(&mut p, "main.cpp", "Widget w", json!(["quickfix"]));
     assert_eq!(qf.len(), 1, "{qf:?}");
@@ -5829,8 +5829,8 @@ fn code_action_defers_edit_to_resolve_when_client_supports_resolve() {
     let mut p_inl = Project::new(&files, &tus);
 
     let cases: &[(&str, &str, &str, &[&str])] = &[
-        ("foo.h", "int a()", "Implement", &["foo.cpp"]),
-        ("sq.cpp", "int x", "pure virtual", &["sq.cpp"]),
+        ("foo.h", "a();", "Implement", &["foo.cpp"]),
+        ("sq.cpp", "Sq : Shape", "pure virtual", &["sq.cpp"]),
         ("foo.h", "b(int", "Move", &["foo.h", "foo.cpp"]),
         ("foo.cpp", "Foo::c", "Move", &["foo.h", "foo.cpp"]),
         ("main.cpp", "Widget w", "Add #include", &["main.cpp"]),
@@ -5921,7 +5921,7 @@ fn code_action_returns_inline_edit_when_client_lacks_resolve_support() {
     ];
     for caps in non_resolve_caps {
         let mut p = Project::with_caps(&files, &["foo.cpp"], caps.clone());
-        let acts = implement_action::actions(&mut p, "foo.h", "int a()", 0);
+        let acts = implement_action::actions(&mut p, "foo.h", "a();", 0);
         assert_eq!(acts.len(), 1, "expected 1 action for caps {caps}: {acts:?}");
         assert!(acts[0].get("edit").is_some_and(Value::is_object), "must return inline edit for caps {caps}: {}", acts[0]);
         assert!(acts[0].get("data").is_none(), "must omit data when resolve not supported for caps {caps}: {}", acts[0]);
@@ -6048,7 +6048,7 @@ fn code_action_override_pure_preview_parity_multi_base_unclosed_and_macro() {
     let mut p_res = Project::with_caps(&files, &tus, resolve_caps);
     let mut p_inl = Project::new(&files, &tus);
 
-    for (needle, label) in [("int cx", "multi non-template"), ("int dx", "template + non-template")] {
+    for (needle, label) in [("C : A", "multi non-template"), ("D : TA", "template + non-template")] {
         let ra = implement_action::actions(&mut p_res, "c.cpp", needle, 0)
             .into_iter()
             .find(|a| a["title"].as_str().unwrap_or("").contains("pure virtual"))
@@ -6068,7 +6068,7 @@ fn code_action_override_pure_preview_parity_multi_base_unclosed_and_macro() {
     }
 
     // Macro-declared pure virtual must NOT offer a dead preview.
-    let macro_acts = implement_action::actions(&mut p_res, "c.cpp", "int mx", 0);
+    let macro_acts = implement_action::actions(&mut p_res, "c.cpp", "MDerived :", 0);
     assert!(
         !macro_acts.iter().any(|a| a["title"].as_str().unwrap_or("").contains("pure virtual")),
         "macro-declared pure virtual must not offer dead preview: {macro_acts:?}"
@@ -6080,7 +6080,7 @@ fn code_action_override_pure_preview_parity_multi_base_unclosed_and_macro() {
         !bl_acts.iter().any(|a| a["title"].as_str().unwrap_or("").contains("pure virtual")),
         "brace-less class must not offer preview: {bl_acts:?}"
     );
-    let uc_acts = implement_action::actions(&mut p_res, "unclosed.cpp", "int ux", 0);
+    let uc_acts = implement_action::actions(&mut p_res, "unclosed.cpp", "Unclosed :", 0);
     assert!(
         !uc_acts.iter().any(|a| a["title"].as_str().unwrap_or("").contains("pure virtual")),
         "unclosed class must not offer preview: {uc_acts:?}"
@@ -6139,7 +6139,7 @@ fn code_action_resolve_rejects_shifted_declaration() {
     let foo_cpp = "#include \"foo.h\"\n";
     let mut p = Project::with_caps(&[("foo.h", foo_h), ("foo.cpp", foo_cpp)], &["foo.cpp"], resolve_caps);
 
-    let acts = implement_action::actions(&mut p, "foo.h", "int a()", 0);
+    let acts = implement_action::actions(&mut p, "foo.h", "a();", 0);
     let impl_a = acts.iter().find(|a| a["title"] == "Implement 'Foo::a' in foo.cpp").unwrap().clone();
 
     let foo_path = format!("{}/foo.h", p.root);
@@ -6207,7 +6207,7 @@ fn code_action_resolve_utf16_surrogate_and_include_cursor_boundaries() {
     let mut p = Project::with_caps(&files, &["foo.cpp", "other.cpp", "main.cpp"], resolve_caps);
 
     // 1. UTF-16 surrogate pair before `int a()` through deferred codeAction -> resolve.
-    let acts = implement_action::actions(&mut p, "foo.h", "int a()", 0);
+    let acts = implement_action::actions(&mut p, "foo.h", "a();", 0);
     let ra = acts.iter().find(|a| a["title"] == "Implement 'Foo::a' in foo.cpp").unwrap().clone();
     assert!(ra.get("edit").is_none());
     let res = p.client.request("codeAction/resolve", ra)["result"].clone();
@@ -6958,7 +6958,7 @@ fn code_action_implement_single_missing_member_from_class() {
     let h = "#pragma once\nclass Foo {\npublic:\n  int onlyOne();\n};\n";
     let c = "#include \"foo.h\"\n";
     let mut p = Project::new(&[("foo.h", h), ("foo.cpp", c)], &["foo.cpp"]);
-    let acts = implement_action::actions(&mut p, "foo.h", "class Foo", 0);
+    let acts = implement_action::actions(&mut p, "foo.h", "Foo {", 0);
     let act = acts
         .iter()
         .find(|a| a["title"] == "Implement 'Foo::onlyOne' in foo.cpp")
@@ -7282,4 +7282,296 @@ fn rename_works_for_out_of_source_build_root_like_vs_sln() {
     assert!(ren.get("error").is_none(), "rename should succeed for out-of-source VS sln: {ren}");
     let changes = ren["result"]["changes"].as_object().expect("changes map");
     assert_eq!(changes.len(), 2, "expected edits in both app.h and app.c: {ren}");
+}
+
+#[test]
+fn parallel_batch_rename_burst_updates_all_files_cleanly() {
+    let (_d, root) = tmp();
+    let hdr = format!("{root}/types.h");
+    let hdr_v1 = "typedef unsigned char MyByte;\n";
+    std::fs::write(&hdr, hdr_v1).unwrap();
+
+    const N: usize = 48;
+    let mut c_names = Vec::with_capacity(N);
+    let mut c_paths = Vec::with_capacity(N);
+    for i in 0..N {
+        let fname = format!("unit_{i:02}.c");
+        let fpath = format!("{root}/{fname}");
+        let src = format!("#include \"types.h\"\nMyByte fn_{i}(MyByte v) {{ return v; }}\n");
+        std::fs::write(&fpath, &src).unwrap();
+        c_names.push(fname);
+        c_paths.push(fpath);
+    }
+    let name_refs: Vec<&str> = c_names.iter().map(String::as_str).collect();
+    write_cdb_for(&root, &name_refs);
+
+    let mut c = Client::new(&root);
+    c.open(&hdr, hdr_v1);
+    let ren = c.request(
+        "textDocument/rename",
+        json!({"textDocument": {"uri": path_to_uri(&hdr)}, "position": pos_of(hdr_v1, "MyByte", 0), "newName": "U8Val"}),
+    );
+    assert!(ren.get("error").is_none(), "rename failed: {ren}");
+    let changes = ren["result"]["changes"].as_object().expect("changes map");
+    assert_eq!(changes.len(), N + 1, "expected edits in header + all {N} TUs");
+
+    // Simulate a multi-file WorkspaceEdit burst: open, change, and save all N+1 files at once.
+    let hdr_v2 = "typedef unsigned char U8Val;\n";
+    std::fs::write(&hdr, hdr_v2).unwrap();
+    c.notify("textDocument/didChange", json!({"textDocument": {"uri": path_to_uri(&hdr), "version": 2}, "contentChanges": [{"text": hdr_v2}]}));
+    c.notify("textDocument/didSave", json!({"textDocument": {"uri": path_to_uri(&hdr)}, "text": hdr_v2}));
+    for (i, fpath) in c_paths.iter().enumerate() {
+        let src_v2 = format!("#include \"types.h\"\nU8Val fn_{i}(U8Val v) {{ return v; }}\n");
+        std::fs::write(fpath, &src_v2).unwrap();
+        c.open(fpath, &src_v2);
+        c.notify("textDocument/didChange", json!({"textDocument": {"uri": path_to_uri(fpath), "version": 2}, "contentChanges": [{"text": src_v2}]}));
+        c.notify("textDocument/didSave", json!({"textDocument": {"uri": path_to_uri(fpath)}, "text": src_v2}));
+    }
+
+    // Subsequent definition & references queries must see the renamed symbol across all N+1 files.
+    let def = c.request(
+        "textDocument/definition",
+        json!({"textDocument": {"uri": path_to_uri(&c_paths[N - 1])}, "position": {"line": 1, "character": 1}}),
+    );
+    assert!(def["result"][0]["uri"].as_str().unwrap_or("").ends_with("types.h"), "definition after burst rename: {def}");
+
+    let refs = c.request(
+        "textDocument/references",
+        json!({"textDocument": {"uri": path_to_uri(&hdr)}, "position": pos_of(hdr_v2, "U8Val", 0), "context": {"includeDeclaration": true}}),
+    );
+    assert_eq!(refs["result"].as_array().map(Vec::len), Some(1 + 2 * N), "expected all {} refs after burst: {refs}", 1 + 2 * N);
+}
+
+#[test]
+fn global_qualified_ctor_and_class_unscoped_enum_member_rename() {
+    let (_d, root) = tmp();
+    let hdr = format!("{root}/aabb.h");
+    let src = format!("{root}/variant.cpp");
+    let hdr_src = concat!(
+        "struct AABB {\n",            // line 0
+        "    AABB() = default;\n",    // line 1
+        "    float x = 0;\n",         // line 2
+        "};\n",                       // line 3
+        "class Variant {\n",          // line 4
+        "public:\n",                  // line 5
+        "    enum Type {\n",          // line 6
+        "        NIL,\n",             // line 7
+        "        AABB,\n",            // line 8
+        "    };\n",                   // line 9
+        "    Type type = NIL;\n",     // line 10
+        "    ::AABB as_aabb() const;\n", // line 11
+        "};\n",                       // line 12
+    );
+    let cpp_src = concat!(
+        "#include \"aabb.h\"\n",              // line 0
+        "::AABB Variant::as_aabb() const {\n",// line 1
+        "    if (type == Variant::AABB) {\n", // line 2
+        "        return ::AABB();\n",        // line 3
+        "    }\n",                            // line 4
+        "    return ::AABB();\n",            // line 5
+        "}\n",                                // line 6
+    );
+    std::fs::write(&hdr, hdr_src).unwrap();
+    std::fs::write(&src, cpp_src).unwrap();
+    write_cdb_for(&root, &["variant.cpp"]);
+
+    let mut c = Client::new(&root);
+    c.open(&hdr, hdr_src);
+    c.open(&src, cpp_src);
+
+    // 1. Go to definition on `Variant::AABB` must resolve to `enum Type { AABB }` (line 8), not `struct AABB`.
+    let enum_use = pos_of(cpp_src, "Variant::AABB", 0);
+    let enum_use = json!({"line": enum_use["line"], "character": enum_use["character"].as_u64().unwrap() + 9});
+    let def_enum = c.request("textDocument/definition", json!({"textDocument": {"uri": path_to_uri(&src)}, "position": enum_use}));
+    assert_eq!(
+        def_enum["result"][0]["range"]["start"]["line"].as_u64(),
+        Some(8),
+        "Variant::AABB should resolve to Variant::Type::AABB (line 8): {def_enum}"
+    );
+
+    // 2. Rename on `struct AABB` must catch BOTH `return ::AABB();` calls AND skip `Variant::AABB` with ZERO uncertain hits.
+    let ren = c.request(
+        "textDocument/rename",
+        json!({"textDocument": {"uri": path_to_uri(&hdr)}, "position": pos_of(hdr_src, "struct AABB", 0), "newName": "Bounds"}),
+    );
+    // Use the identifier column (past "struct ").
+    let _ = ren;
+    let struct_pos = json!({"line": 0, "character": 7});
+    let ren = c.request(
+        "textDocument/rename",
+        json!({"textDocument": {"uri": path_to_uri(&hdr)}, "position": struct_pos, "newName": "Bounds"}),
+    );
+    assert!(ren.get("error").is_none(), "rename failed: {ren}");
+    let changes = ren["result"]["changes"].as_object().expect("changes");
+    let cpp_edits = changes.get(&path_to_uri(&src)).and_then(Value::as_array).expect("variant.cpp edits");
+    let cpp_lines: Vec<u64> = cpp_edits.iter().map(|e| e["range"]["start"]["line"].as_u64().unwrap()).collect();
+    assert_eq!(cpp_lines, vec![1, 3, 5], "expected edits on lines 1, 3, 5 (NOT Variant::AABB on line 2): {cpp_edits:?}");
+
+    // 3. References with certainOnly=false must NOT include `Variant::AABB` as an uncertain hit either.
+    c.notify("workspace/didChangeConfiguration", json!({"settings": {"references": {"certainOnly": false}}}));
+    let refs_all = c.request(
+        "textDocument/references",
+        json!({"textDocument": {"uri": path_to_uri(&hdr)}, "position": struct_pos, "context": {"includeDeclaration": true}}),
+    );
+    let cpp_ref_lines: Vec<u64> = refs_all["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["uri"].as_str().unwrap_or("").ends_with("variant.cpp"))
+        .map(|r| r["range"]["start"]["line"].as_u64().unwrap())
+        .collect();
+    assert_eq!(cpp_ref_lines, vec![1, 3, 5], "Variant::AABB must not leak into uncertain refs: {refs_all}");
+}
+
+#[test]
+fn code_action_implement_and_override_strict_cursor_gating() {
+    let base = "#pragma once\nstruct Base {\n  virtual ~Base() = default;\n  virtual void tick() = 0;\n  virtual void onStart();\n};\n";
+    let derived_h = concat!(
+        "#pragma once\n",
+        "#include \"base.h\"\n",
+        "class Derived : public Base {\n",
+        "public:\n",
+        "  int compute(int x) const;\n",
+        "  int m_val;\n",
+        "};\n",
+    );
+    let derived_cpp = "#include \"derived.h\"\n";
+    let mut p = Project::new(
+        &[("base.h", base), ("derived.h", derived_h), ("derived.cpp", derived_cpp)],
+        &["derived.cpp"],
+    );
+
+    let titles = |p: &mut Project, needle: &str| -> Vec<String> {
+        implement_action::actions(p, "derived.h", needle, 0)
+            .into_iter()
+            .filter_map(|a| a["title"].as_str().map(String::from))
+            .collect()
+    };
+
+    // On class name `Derived` -> class-level Implement + Override actions ARE offered.
+    let on_class = titles(&mut p, "Derived : public");
+    assert!(on_class.iter().any(|t| t.starts_with("Implement 'Derived::compute'")), "{on_class:?}");
+    assert!(on_class.iter().any(|t| t.contains("pure virtual")), "{on_class:?}");
+    assert!(on_class.iter().any(|t| t.contains("Base::onStart")), "{on_class:?}");
+
+    // On `class` keyword, base class `Base`, `public:`, field `m_val`, or closing `};` -> NOT offered.
+    for bad in ["class Derived", "Base {", "public:", "m_val;", "};"] {
+        let ts = titles(&mut p, bad);
+        assert!(
+            !ts.iter().any(|t| t.starts_with("Implement") || t.starts_with("Override")),
+            "expected no Implement/Override actions at {bad:?}, got {ts:?}"
+        );
+    }
+
+    // On member function name `compute` -> Implement member IS offered.
+    let on_fn = titles(&mut p, "compute(int");
+    assert!(on_fn.iter().any(|t| t == "Implement 'Derived::compute' in derived.cpp"), "{on_fn:?}");
+
+    // On return type `int compute`, parameter `int x`, or `const;` -> NOT offered.
+    for bad in ["int compute", "int x)", "const;"] {
+        let ts = titles(&mut p, bad);
+        assert!(
+            !ts.iter().any(|t| t.starts_with("Implement") || t.starts_with("Override")),
+            "expected no Implement/Override actions at {bad:?}, got {ts:?}"
+        );
+    }
+}
+
+#[test]
+fn move_definition_nested_class_preserves_qualification_and_respects_namespace() {
+    // 1. Inline nested class inside namespace, .cpp HAS `namespace ns { ... }`.
+    {
+        let h = concat!(
+            "#pragma once\n",
+            "namespace ns {\n",
+            "class Outer {\n",
+            "public:\n",
+            "  class Inner {\n",
+            "  public:\n",
+            "    int work(int x) {\n",
+            "      return x + 1;\n",
+            "    }\n",
+            "  };\n",
+            "};\n",
+            "}\n",
+        );
+        let c = "#include \"foo.h\"\nnamespace ns {\n}\n";
+        let mut p = Project::new(&[("foo.h", h), ("foo.cpp", c)], &["foo.cpp"]);
+        let acts = implement_action::actions(&mut p, "foo.h", "work(int", 0);
+        let act = acts.iter().find(|a| a["title"].as_str().unwrap().starts_with("Move")).expect("Move action");
+        let c2 = implement_action::edit_result(&p, act, "foo.cpp");
+        assert!(c2.contains("int Outer::Inner::work(int x)"), "expected Outer::Inner::work without duplicate ns:::\n{c2}");
+        assert!(!c2.contains("ns::Outer::Inner::work"), "must not double-add ns:: inside namespace ns:\n{c2}");
+    }
+
+    // 2. Inline nested class inside namespace, .cpp does NOT have `namespace ns`.
+    {
+        let h = concat!(
+            "#pragma once\n",
+            "namespace ns {\n",
+            "class Outer {\n",
+            "public:\n",
+            "  class Inner {\n",
+            "  public:\n",
+            "    int work(int x) {\n",
+            "      return x + 1;\n",
+            "    }\n",
+            "  };\n",
+            "};\n",
+            "}\n",
+        );
+        let c = "#include \"foo.h\"\n";
+        let mut p = Project::new(&[("foo.h", h), ("foo.cpp", c)], &["foo.cpp"]);
+        let acts = implement_action::actions(&mut p, "foo.h", "work(int", 0);
+        let act = acts.iter().find(|a| a["title"].as_str().unwrap().starts_with("Move")).expect("Move action");
+        let c2 = implement_action::edit_result(&p, act, "foo.cpp");
+        assert!(c2.contains("int ns::Outer::Inner::work(int x)"), "expected ns::Outer::Inner::work outside namespace:\n{c2}");
+    }
+
+    // 3. Out-of-line nested class definition `class Outer::Inner { ... };` inside namespace, .cpp HAS `namespace ns`.
+    {
+        let h = concat!(
+            "#pragma once\n",
+            "namespace ns {\n",
+            "class Outer {\n",
+            "public:\n",
+            "  class Inner;\n",
+            "};\n",
+            "class Outer::Inner {\n",
+            "public:\n",
+            "  int compute(int x) {\n",
+            "    return x * 2;\n",
+            "  }\n",
+            "};\n",
+            "}\n",
+        );
+        let c = "#include \"foo.h\"\nnamespace ns {\n}\n";
+        let mut p = Project::new(&[("foo.h", h), ("foo.cpp", c)], &["foo.cpp"]);
+        let acts = implement_action::actions(&mut p, "foo.h", "compute(int", 0);
+        let act = acts.iter().find(|a| a["title"].as_str().unwrap().starts_with("Move")).expect("Move action");
+        let c2 = implement_action::edit_result(&p, act, "foo.cpp");
+        assert!(c2.contains("int Outer::Inner::compute(int x)"), "expected Outer::Inner::compute:\n{c2}");
+        assert!(!c2.contains("ns::Outer::Inner::compute"), "must not double-add ns:::\n{c2}");
+    }
+
+    // 4. Out-of-line nested class definition `class Outer::Inner { ... };` in a separate header from `Outer`.
+    {
+        let outer_h = "#pragma once\nclass Outer {\npublic:\n  class Inner;\n};\n";
+        let inner_h = concat!(
+            "#pragma once\n",
+            "#include \"outer.h\"\n",
+            "class Outer::Inner {\n",
+            "public:\n",
+            "  int step() {\n",
+            "    return 1;\n",
+            "  }\n",
+            "};\n",
+        );
+        let inner_cpp = "#include \"inner.h\"\n";
+        let mut p = Project::new(&[("outer.h", outer_h), ("inner.h", inner_h), ("inner.cpp", inner_cpp)], &["inner.cpp"]);
+        let acts = implement_action::actions(&mut p, "inner.h", "step()", 0);
+        let act = acts.iter().find(|a| a["title"].as_str().unwrap().starts_with("Move")).expect("Move action");
+        let c2 = implement_action::edit_result(&p, act, "inner.cpp");
+        assert!(c2.contains("int Outer::Inner::step()"), "expected Outer::Inner::step:\n{c2}");
+    }
 }

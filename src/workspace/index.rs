@@ -1930,6 +1930,187 @@ impl Index {
         }
     }
 
+    /// Re-analyses a batch of modified files in parallel across all CPU cores, then absorbs
+    /// the resulting shards on the calling thread. Falls back to [`Self::update`] for 0–1 files.
+    pub fn update_batch(&mut self, batch: &[(String, Option<std::sync::Arc<str>>)]) {
+        if batch.is_empty() {
+            return;
+        }
+        if batch.len() == 1 {
+            self.update(&batch[0].0, batch[0].1.as_deref());
+            return;
+        }
+        // Deduplicate by normalized path (last entry wins).
+        let mut dedup: Vec<(String, Option<std::sync::Arc<str>>)> = Vec::with_capacity(batch.len());
+        let mut seen_idx: HashMap<u64, usize, FxBuildHasher> = HashMap::with_hasher(FxBuildHasher);
+        for (raw_path, text) in batch {
+            let mut p = raw_path.clone();
+            normalize_path(&mut p);
+            let k = path_key(&p);
+            if let Some(&slot) = seen_idx.get(&k) {
+                dedup[slot].1 = text.clone();
+            } else {
+                seen_idx.insert(k, dedup.len());
+                dedup.push((p, text.clone()));
+            }
+        }
+        if dedup.len() == 1 {
+            self.update(&dedup[0].0, dedup[0].1.as_deref());
+            return;
+        }
+
+        struct PreparedItem {
+            path: String,
+            src: std::sync::Arc<str>,
+            seen_dir: Option<u64>,
+            prior: Option<std::sync::Arc<str>>,
+            flag_entry: Option<u32>,
+            is_tu: bool,
+            old_contexts: Vec<IncludeContext>,
+            inl_ctxs: Vec<IncludeContext>,
+            inl_includers: Vec<u64>,
+        }
+
+        let t_total = std::time::Instant::now();
+        let mut prepared: Vec<PreparedItem> = Vec::with_capacity(dedup.len());
+        for (p, text) in dedup {
+            let key = path_key(&p);
+            let is_buffer = text.is_some();
+            let seen_dir = self.by_path.get(&key).map(|&i| &self.files[i as usize]).filter(|f| f.alive).map(|f| f.disk_directives);
+            let prior = seen_dir.filter(|&d| d == 0).and_then(|_| self.texts.peek(&p));
+            let src: std::sync::Arc<str> = match text {
+                Some(t) => {
+                    self.texts.remove(&p);
+                    t
+                }
+                None => match self.overlay.get(&p) {
+                    Some(OverlayEntry::Text(t)) => {
+                        self.texts.remove(&p);
+                        t
+                    }
+                    Some(OverlayEntry::Deleted) => {
+                        self.worker.pp.invalidate_path(&p);
+                        if seen_dir.is_some() {
+                            self.mark_dependents_stale(&p);
+                        }
+                        self.remove(&p);
+                        continue;
+                    }
+                    None => {
+                        crate::pp::vfs::invalidate_dir_of(&p);
+                        match SourceFile::load(&p) {
+                            Ok(s) => {
+                                let arc: std::sync::Arc<str> = std::sync::Arc::from(s.text());
+                                self.texts.put(&p, &arc);
+                                arc
+                            }
+                            Err(_) => {
+                                self.worker.pp.invalidate_path(&p);
+                                if seen_dir.is_some() {
+                                    self.mark_dependents_stale(&p);
+                                }
+                                self.remove(&p);
+                                continue;
+                            }
+                        }
+                    }
+                },
+            };
+            let existing = self.by_path.get(&key).map(|&i| i as usize);
+            let was_alive = existing.is_some_and(|i| self.files[i].alive);
+            let (flag_entry, is_tu) = match existing {
+                Some(i) => (self.files[i].flag_entry, self.files[i].is_tu),
+                None => {
+                    let entry = self.cdb.index_of(&p).map(|i| i as u32).or_else(|| self.nearest_entry(&p));
+                    (entry, self.cdb.get(&p).is_some())
+                }
+            };
+            if is_buffer && was_alive {
+                self.worker.pp.invalidate_content(key);
+            } else {
+                crate::pp::vfs::invalidate_dir_of(&p);
+                self.worker.pp.invalidate_path(&p);
+            }
+            let old_contexts = existing.map(|i| self.files[i].contexts.clone()).unwrap_or_default();
+            let (inl_ctxs, inl_includers) = self.contexts_for(key);
+            prepared.push(PreparedItem { path: p, src, seen_dir, prior, flag_entry, is_tu, old_contexts, inl_ctxs, inl_includers });
+        }
+
+        if prepared.is_empty() {
+            return;
+        }
+
+        let shared = &self.shared;
+        let overlay = &self.overlay;
+        let cdb = &self.cdb;
+        let analyzed: Vec<Analysis> = prepared
+            .par_iter()
+            .map_init(
+                || {
+                    let mut w = Worker::new(shared, overlay);
+                    w.pp.set_snapshotting(true);
+                    w
+                },
+                |w, item| {
+                    let (flags, hash) = flags_of(cdb, item.flag_entry);
+                    if item.inl_ctxs.is_empty() {
+                        w.analyze(&item.path, &item.src, flags, hash, None)
+                    } else {
+                        w.analyze_with_contexts(&item.path, &item.src, flags, hash, &item.inl_ctxs, &item.inl_includers, None)
+                    }
+                },
+            )
+            .collect();
+
+        let mut followups: Vec<(String, Option<u32>)> = Vec::new();
+        let mut seen_followup: rustc_hash::FxHashSet<u64> = prepared.iter().map(|it| path_key(&it.path)).collect();
+        let batch_len = prepared.len();
+        for (item, a) in prepared.into_iter().zip(analyzed) {
+            let key = path_key(&item.path);
+            let new_dir = a.directives;
+            let new_contexts = a.contexts.clone();
+            let new_ctx_targets: rustc_hash::FxHashSet<u64> = new_contexts.iter().map(|c| path_key(&c.path)).collect();
+            let inc = self.absorb(&item.path, item.flag_entry, item.is_tu, a);
+            if let Some(&i) = self.by_path.get(&key) {
+                self.files[i as usize].disk_directives = new_dir;
+            }
+            if let Some(old) = item.seen_dir.map(|d| if d != 0 { d } else { item.prior.as_deref().map_or(0, directive_hash) })
+                && old != new_dir
+            {
+                self.mark_dependents_stale(&item.path);
+            }
+            if self.cfg.index_headers {
+                if item.old_contexts != new_contexts {
+                    for c in item.old_contexts.iter().chain(new_contexts.iter()) {
+                        let k = path_key(&c.path);
+                        if k != key && seen_followup.insert(k) {
+                            followups.push((c.path.clone(), item.flag_entry));
+                        }
+                    }
+                }
+                for h in inc {
+                    let k = path_key(&h);
+                    if !new_ctx_targets.contains(&k) && seen_followup.insert(k) {
+                        followups.push((h, item.flag_entry));
+                    }
+                }
+                if let Some(d) = self.diags.get(&key) {
+                    for h in self.entered_headers_indexed(&d.entered_headers) {
+                        let k = path_key(&h);
+                        if !new_ctx_targets.contains(&k) && seen_followup.insert(k) {
+                            followups.push((h, item.flag_entry));
+                        }
+                    }
+                }
+            }
+        }
+        crate::log!("lightspeed: parallel batch reindex of {batch_len} files in {:.1} ms ({} follow-up headers)", t_total.elapsed().as_secs_f64() * 1e3, followups.len());
+        if !followups.is_empty() {
+            let next: Vec<(String, Option<std::sync::Arc<str>>)> = followups.into_iter().map(|(p, _)| (p, None)).collect();
+            self.update_batch(&next);
+        }
+    }
+
     /// Flags every file that includes `path`, directly or not, as analysed against an out-of-date header.
     pub fn mark_dependents_stale(&mut self, path: &str) {
         let rev = self.rev_includes.get_or_insert_with(|| {

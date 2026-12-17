@@ -156,7 +156,11 @@ impl Query<'_> {
         let member = i > 0 && matches!(toks[i - 1].kind, TokenKind::Dot | TokenKind::Arrow);
         let mut qual: Vec<&str> = Vec::new();
         let mut j = i;
-        while j >= 2 && toks[j - 1].kind == TokenKind::ColonColon && toks[j - 2].kind == TokenKind::Ident {
+        while j >= 2
+            && toks[j - 1].kind == TokenKind::ColonColon
+            && toks[j - 2].kind == TokenKind::Ident
+            && !crate::lexer::is_reserved_keyword(toks[j - 2].text(text))
+        {
             qual.push(toks[j - 2].text(text));
             j -= 2;
         }
@@ -257,26 +261,49 @@ impl Query<'_> {
             let mut buf = String::new();
             let enclosing: Vec<String> = scopes.iter().map(|&s| db.qualified_name(s)).collect();
             let seed: Option<Vec<SymbolId>> = narrowed.then(|| cands.clone());
+            let unscoped_enum_owner = |c: SymbolId| -> Option<SymbolId> {
+                if db.symbol(c).kind != SymbolKind::EnumConstant {
+                    return None;
+                }
+                let ep = db.symbol(c).parent?;
+                let es = db.symbol(ep);
+                (es.kind == SymbolKind::Enum && !es.flags.contains(SymbolFlags::SCOPED))
+                    .then_some(es.parent)
+                    .flatten()
+            };
             let mut by_qualifier = |want: &str| -> Vec<SymbolId> {
-                // Only a symbol whose parent is called like the last written component can match, so that is all we walk.
+                // Only a symbol whose parent (or enclosing owner for an unscoped enum constant)
+                // is called like the last written component can match, so that is all we walk.
                 let under: Vec<SymbolId> = match &seed {
                     Some(s) => s.clone(),
                     None => match (name_id, db.names.lookup(want.rsplit("::").next().unwrap_or(want))) {
-                        (Some(n), Some(q)) => db.lookup_id(n).iter().map(|&c| hier.canonical(c)).filter(|&c| keep(c) && db.symbol(c).parent.is_some_and(|p| db.symbol(p).name == q)).collect(),
+                        (Some(n), Some(q)) => db
+                            .lookup_id(n)
+                            .iter()
+                            .map(|&c| hier.canonical(c))
+                            .filter(|&c| {
+                                keep(c)
+                                    && (db.symbol(c).parent.is_some_and(|p| db.symbol(p).name == q)
+                                        || unscoped_enum_owner(c).is_some_and(|p| db.symbol(p).name == q))
+                            })
+                            .collect(),
                         _ => Vec::new(),
                     },
                 };
                 // (length of the namespace prefix before the written qualifier, whether an enclosing scope spells it, whether a `using` brings it in)
                 let mut hits: Vec<(SymbolId, usize, bool, bool)> = Vec::new();
                 for &c in &under {
-                    let Some(p) = db.symbol(c).parent else { continue };
-                    buf.clear();
-                    db.write_qualified_name(p, &mut buf);
-                    if buf == want {
-                        hits.push((c, 0, true, false));
-                    } else if !global && let Some(r) = buf.strip_suffix(want).and_then(|r| r.strip_suffix("::")) {
-                        let in_using = decls_at().names_contain(r.rsplit("::").next().unwrap_or(r));
-                        hits.push((c, r.len() + 2, enclosing.iter().any(|e| e == r), in_using));
+                    for p in [db.symbol(c).parent, unscoped_enum_owner(c)].into_iter().flatten() {
+                        buf.clear();
+                        db.write_qualified_name(p, &mut buf);
+                        if buf == want {
+                            hits.push((c, 0, true, false));
+                            break;
+                        } else if !global && let Some(r) = buf.strip_suffix(want).and_then(|r| r.strip_suffix("::")) {
+                            let in_using = decls_at().names_contain(r.rsplit("::").next().unwrap_or(r));
+                            hits.push((c, r.len() + 2, enclosing.iter().any(|e| e == r), in_using));
+                            break;
+                        }
                     }
                 }
                 // `X::` written inside `n` means `n::X` (innermost wins); from outside it means the global `X`,

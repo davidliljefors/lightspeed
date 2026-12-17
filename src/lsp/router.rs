@@ -287,34 +287,32 @@ impl Server {
                 open.insert(key, path.clone());
             }
             // Index on open so the first query doesn't pay for it; when the content
-            // was already indexed (even if another pending file updated), warm the
-            // preprocessor snapshot so inactive regions and links are captured.
-            let changed = self.apply_pending();
             if self.background {
+                // Defer indexing/warming/diagnostics to the idle loop so a multi-file burst
+                // (e.g. a 160-file rename opening unopened buffers) drains and reindexes in one parallel batch.
                 if self.index.is_some() {
                     self.warm_pending.insert(key);
                 }
-            } else if let Some(idx) = self.index.as_mut()
-                && !idx.has_inactive_regions(&path)
-                && let Some(d) = self.docs.get(&key)
-            {
-                idx.warm(&d.path, &d.text);
-            }
-            if self.regions_dirty {
-                self.regions_dirty = false;
-                self.publish_all_inactive_regions(out);
-                if self.background {
-                    if changed {
-                        for d in self.docs.values() {
-                            self.diag_pending.insert(std::path::PathBuf::from(&d.path));
-                        }
-                    }
-                } else {
-                    self.publish_all_diagnostics(out);
+                if self.diagnostics_mode().is_enabled() {
+                    self.diag_pending.insert(std::path::PathBuf::from(&path));
+                    self.diag_due = Some(std::time::Instant::now() + std::time::Duration::from_millis(50));
                 }
-            } else if !self.background {
-                self.publish_inactive_regions(&path, out);
-                self.publish_diagnostics(&path, out);
+            } else {
+                let _changed = self.apply_pending();
+                if let Some(idx) = self.index.as_mut()
+                    && !idx.has_inactive_regions(&path)
+                    && let Some(d) = self.docs.get(&key)
+                {
+                    idx.warm(&d.path, &d.text);
+                }
+                if self.regions_dirty {
+                    self.regions_dirty = false;
+                    self.publish_all_inactive_regions(out);
+                    self.publish_all_diagnostics(out);
+                } else {
+                    self.publish_inactive_regions(&path, out);
+                    self.publish_diagnostics(&path, out);
+                }
             }
         }
     }
@@ -393,6 +391,15 @@ impl Server {
         }
         crate::pp::vfs::invalidate_dir_of(&path);
         self.inc_cache.invalidate_dir_of(&path);
+        if self.background {
+            // Coalesce multi-file save bursts (e.g. WorkspaceEdit / Save All): the idle tick runs
+            // one parallel `apply_detailed` + one diagnostic publish instead of O(N^2) per-file passes.
+            if self.diagnostics_mode().is_enabled() {
+                self.diag_pending.insert(std::path::PathBuf::from(&path));
+                self.diag_due = Some(std::time::Instant::now() + std::time::Duration::from_millis(50));
+            }
+            return;
+        }
         self.diag_pending.remove(std::path::Path::new(&path));
         if self.diag_pending.is_empty() {
             self.diag_due = None;

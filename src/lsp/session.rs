@@ -684,6 +684,7 @@ impl Server {
         let mut changed = false;
         let mut refresh_tokens = false;
         let mut edited_docs: Vec<u64> = Vec::new();
+        let mut doc_batch: Vec<(String, Option<std::sync::Arc<str>>)> = Vec::new();
         for (&key, d) in self.docs.iter_mut() {
             if self.tombstones.contains_key(&key) {
                 d.dirty = false;
@@ -693,7 +694,7 @@ impl Server {
             if !d.dirty {
                 // Beyond the eager limit nothing else refreshes a stale open file.
                 if !defer && idx.take_stale(&d.path) {
-                    idx.update(&d.path, Some(&d.text));
+                    doc_batch.push((d.path.clone(), Some(d.text.clone())));
                     changed = true;
                     refresh_tokens = true;
                 }
@@ -706,7 +707,7 @@ impl Server {
             let stale = idx.take_stale(&d.path);
             let unchanged = idx.file_index(&d.path).is_some_and(|i| idx.files[i].content_hash == hash_bytes(d.text.as_bytes()));
             if stale || !unchanged {
-                idx.update(&d.path, Some(&d.text));
+                doc_batch.push((d.path.clone(), Some(d.text.clone())));
                 changed = true;
                 if stale {
                     refresh_tokens = true;
@@ -716,10 +717,15 @@ impl Server {
             }
             d.indexed = Some(d.text.clone());
         }
+        if !doc_batch.is_empty() {
+            idx.update_batch(&doc_batch);
+        }
         // Without a budget a checkout touching thousands of files would block requests until it is indexed.
+        const BG_BATCH_CAP: usize = 64;
         let deadline = self.background.then(|| std::time::Instant::now() + FS_SLICE);
         let mut gone_dirs = Vec::new();
         let mut known_dirs: Option<hashbrown::HashSet<u64>> = None;
+        let mut fs_batch: Vec<(String, Option<std::sync::Arc<str>>)> = Vec::new();
         while let Some(p) = self.fs_dirty.iter().next().cloned() {
             self.fs_dirty.remove(&p);
             // The editor's buffer is the truth for open files — except tombstoned ones,
@@ -742,24 +748,34 @@ impl Server {
                     p.rsplit_once('/').is_some_and(|d| dirs.contains(&path_key(d.0)))
                 };
             if wanted {
-                idx.update(&p, None);
+                fs_batch.push((p, None));
                 changed = true;
                 refresh_tokens = true;
             }
-            if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+            if self.background && fs_batch.len() >= BG_BATCH_CAP {
                 break;
             }
         }
-        // Files whose headers changed their macros are re-analysed, within the same time budget.
+        if !fs_batch.is_empty() {
+            idx.update_batch(&fs_batch);
+        }
+        // Files whose headers changed their macros are re-analysed in parallel, within the same time budget.
+        let mut stale_batch: Vec<(String, Option<std::sync::Arc<str>>)> = Vec::new();
         while !defer && idx.has_queued_stale() && !deadline.is_some_and(|d| std::time::Instant::now() >= d) {
             let Some(p) = idx.next_stale() else { break };
             let key = path_key(&p);
             let open = (!self.tombstones.contains_key(&key))
                 .then(|| self.docs.get(&key).map(|d| d.text.clone()))
                 .flatten();
-            idx.update(&p, open.as_deref());
+            stale_batch.push((p, open));
             changed = true;
             refresh_tokens = true;
+            if self.background && stale_batch.len() >= BG_BATCH_CAP {
+                break;
+            }
+        }
+        if !stale_batch.is_empty() {
+            idx.update_batch(&stale_batch);
         }
         if !gone_dirs.is_empty() {
             let doomed: Vec<String> = idx
