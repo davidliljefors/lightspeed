@@ -286,3 +286,102 @@ fn member_access_through_forward_declared_field_type() {
     let d = q.definition(&p, cpp, off);
     assert_eq!(names(&idx, &d), ["fb::HandleTable::getOrCreate"]);
 }
+
+#[test]
+fn macro_realm_object_specialization_and_method_targs() {
+    let accessor_h = r#"#pragma once
+namespace fb {
+    template <typename T> class RealmObjectReader {};
+    template <typename T> class RealmObjectEditor : public RealmObjectReader<T> {};
+    class RealmObjectsAccessor {};
+    class RealmObject {};
+
+    class RealmAccessor {
+    public:
+        template <typename T>
+        RealmObjectEditor<T> editObject() const;
+    };
+
+    class RealmSystem {
+    public:
+        RealmAccessor getRealm() const;
+    };
+
+    #define FB_DECLARE_REALMOBJECT_ACCESSORS_INTERNAL(name) \
+        template <> \
+        class RealmObjectReader<name> : public RealmObjectsAccessor { \
+        public: \
+            bool isValid() const { return m_impl != nullptr; } \
+            inline const name* operator->() const { return m_impl; } \
+        private: \
+            name* m_impl = nullptr; \
+        }; \
+        template <> \
+        class RealmObjectEditor<name> : public RealmObjectReader<name> { \
+        public: \
+            inline name* operator->() const { return m_impl; } \
+        };
+}
+"#;
+    // Specialization lives in a separate header NOT included by realm_accessor.h,
+    // plus an unrelated out-of-line `getRealm` in `namespace fb` that must not beat `RealmSystem::getRealm`.
+    let blueprint_h = r#"#pragma once
+#include "realm_accessor.h"
+namespace fb {
+    class NativeEditorBlueprintManager : public RealmObject {
+    public:
+        NativeEditorBlueprintManager();
+        void update();
+    };
+
+    FB_DECLARE_REALMOBJECT_ACCESSORS_INTERNAL(NativeEditorBlueprintManager)
+
+    class OtherManager : public RealmObject {
+    public:
+        void update();
+    };
+
+    FB_DECLARE_REALMOBJECT_ACCESSORS_INTERNAL(OtherManager)
+
+    struct Unrelated {
+        bool isValid() const;
+        void update();
+    };
+
+    struct WrongRet {};
+    WrongRet MissingOuter::Impl::getRealm() const { return {}; }
+
+    class SystemImpl final : public RealmSystem {
+    protected:
+        void onSimulation();
+    };
+}
+"#;
+    let cpp = r#"#include "blueprint.h"
+namespace fb {
+void SystemImpl::onSimulation() {
+    auto manager = getRealm().editObject<NativeEditorBlueprintManager>();
+    if (manager.isValid())
+        manager->update();
+}
+}
+"#;
+    let ws = Ws::new(&[("realm_accessor.h", accessor_h), ("blueprint.h", blueprint_h), ("sys.cpp", cpp)], &[]);
+    let idx = ws.index(&["sys.cpp"]);
+    let q = Query::new(&idx, &DiskText);
+    let p = ws.path("sys.cpp");
+
+    let d_get = q.definition(&p, cpp, cpp.find("getRealm").unwrap() as u32 + 1);
+    assert_eq!(names(&idx, &d_get), ["fb::RealmSystem::getRealm"]);
+
+    let d_cls = q.definition(&p, cpp, cpp.find("NativeEditorBlueprintManager").unwrap() as u32 + 2);
+    assert_eq!(names(&idx, &d_cls), ["fb::NativeEditorBlueprintManager"]);
+    assert_eq!(idx.db.symbol(d_cls[0]).kind, lightspeed::symbols::SymbolKind::Class);
+
+    let d_valid = q.definition(&p, cpp, cpp.find("isValid").unwrap() as u32 + 1);
+    assert_eq!(names(&idx, &d_valid), ["fb::RealmObjectReader::isValid"]);
+
+    let d_upd = q.definition(&p, cpp, cpp.find("update").unwrap() as u32 + 1);
+    assert_eq!(names(&idx, &d_upd), ["fb::NativeEditorBlueprintManager::update"]);
+}
+

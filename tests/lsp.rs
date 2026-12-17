@@ -7100,14 +7100,239 @@ int Foo::helper(int x) const {
     let h_out = implement_action::edit_result(&p, decl, "foo.h");
     assert!(h_out.contains("int helper(int x) const;"), "{h_out}");
 
-    // Replace `auto` with `int`.
-    let acts = implement_action::actions(&mut p, "foo.cpp", "auto v", 0);
-    let rep = acts
+    // Replace `auto` with `int` from anywhere on the line (on `auto`, before `auto`, on var name, or on RHS).
+    for needle in ["auto v", "    auto v", "v = existing()", "existing();"] {
+        let acts = implement_action::actions(&mut p, "foo.cpp", needle, 0);
+        let rep = acts
+            .iter()
+            .find(|a| a["title"] == "Replace 'auto' with 'int'")
+            .unwrap_or_else(|| panic!("missing replace-auto action at {needle:?}: {acts:?}"));
+        let c_out = implement_action::edit_result(&p, rep, "foo.cpp");
+        assert!(c_out.contains("int v = existing();"), "{c_out}");
+    }
+
+    // Other lines without `auto` must not offer replace-auto.
+    let acts = implement_action::actions(&mut p, "foo.cpp", "return v + x;", 0);
+    assert!(
+        !acts.iter().any(|a| a["title"].as_str().unwrap_or("").starts_with("Replace 'auto'")),
+        "unexpected replace-auto on non-auto line: {acts:?}"
+    );
+}
+
+#[test]
+fn replace_auto_strips_leading_and_enclosing_namespaces() {
+    let h = "\
+#pragma once
+namespace other {
+template <typename T> struct Handle {};
+struct Gadget {};
+}
+namespace app {
+namespace sub { struct Widget {}; }
+template <typename T> struct Handle {};
+struct Item {};
+struct Store {
+    template <typename T> Handle<T> edit();
+    sub::Widget makeWidget();
+    ::other::Gadget makeGadget();
+};
+struct System {
+    Store& getStore();
+    void tick();
+};
+}
+";
+    let c = "\
+#include \"sys.h\"
+namespace app {
+void System::tick() {
+    auto h = getStore().edit<Item>();
+    auto w = getStore().makeWidget();
+    auto g = getStore().makeGadget();
+    auto selfPtr = this;
+}
+}
+";
+    let mut p = Project::new(&[("sys.h", h), ("sys.cpp", c)], &["sys.cpp"]);
+
+    for (needle, expected_ty) in [
+        ("auto h", "Handle<Item>"),
+        ("auto w", "sub::Widget"),
+        ("auto g", "other::Gadget"),
+        ("auto selfPtr", "System*"),
+    ] {
+        let acts = implement_action::actions(&mut p, "sys.cpp", needle, 0);
+        let expected_title = format!("Replace 'auto' with '{expected_ty}'");
+        let rep = acts
+            .iter()
+            .find(|a| a["title"] == expected_title)
+            .unwrap_or_else(|| panic!("expected {expected_title:?} at {needle:?}, got: {acts:?}"));
+        let out = implement_action::edit_result(&p, rep, "sys.cpp");
+        assert!(out.contains(expected_ty), "{out}");
+        assert!(!out.contains("::app::"), "redundant ::app:: prefix in {out}");
+        assert!(!out.contains("::other::"), "leading :: prefix in {out}");
+    }
+}
+
+#[test]
+fn auto_replace_auto_setting_defaults_off_and_triggers_only_on_edited_lines() {
+    let (_d, root) = tmp();
+    let cpp = format!("{root}/main.cpp");
+    let src = "\
+int makeVal();
+void f() {
+    auto existing = makeVal();
+    auto a = makeVal()
+    auto b = makeVal()
+    auto saved = makeVal()
+}
+";
+    std::fs::write(&cpp, src).unwrap();
+    std::fs::write(
+        format!("{root}/compile_commands.json"),
+        json!([{"directory": root, "file": cpp, "arguments": ["clang++", "-c", cpp]}]).to_string(),
+    )
+    .unwrap();
+
+    let mut srv = Server::new(None);
+    let mut out = Vec::new();
+    srv.handle(
+        json!({
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "rootUri": path_to_uri(&root),
+                "capabilities": {
+                    "workspace": {
+                        "applyEdit": true,
+                        "workspaceEdit": {"documentChanges": true}
+                    }
+                }
+            }
+        }),
+        &mut out,
+    );
+    out.clear();
+
+    let uri = path_to_uri(&cpp);
+    srv.handle(
+        json!({"method": "textDocument/didOpen", "params": {"textDocument": {"uri": uri, "languageId": "cpp", "version": 1, "text": src}}}),
+        &mut out,
+    );
+    out.clear();
+
+    // 1. Setting defaults to OFF: editing line 3 and typing `;` must NOT emit workspace/applyEdit.
+    srv.handle(
+        json!({"method": "textDocument/didChange", "params": {
+            "textDocument": {"uri": uri, "version": 2},
+            "contentChanges": [{"range": {"start": {"line": 3, "character": 22}, "end": {"line": 3, "character": 22}}, "text": " "}]
+        }}),
+        &mut out,
+    );
+    srv.handle(
+        json!({"method": "textDocument/didChange", "params": {
+            "textDocument": {"uri": uri, "version": 3},
+            "contentChanges": [{"range": {"start": {"line": 3, "character": 23}, "end": {"line": 3, "character": 23}}, "text": ";"}]
+        }}),
+        &mut out,
+    );
+    assert!(
+        !out.iter().any(|m| m["method"] == "workspace/applyEdit"),
+        "autoReplaceAuto must default to off: {out:?}"
+    );
+    out.clear();
+
+    // Enable autoReplaceAuto via didChangeConfiguration.
+    srv.handle(
+        json!({"method": "workspace/didChangeConfiguration", "params": {"settings": {"lightspeed": {"autoReplaceAuto": true}}}}),
+        &mut out,
+    );
+    out.clear();
+
+    // 2. Pressing Enter on an UNTOUCHED line (line 2: `auto existing = makeVal();`) must NOT trigger.
+    srv.handle(
+        json!({"method": "textDocument/didChange", "params": {
+            "textDocument": {"uri": uri, "version": 4},
+            "contentChanges": [{"range": {"start": {"line": 2, "character": 30}, "end": {"line": 2, "character": 30}}, "text": "\n    "}]
+        }}),
+        &mut out,
+    );
+    assert!(
+        !out.iter().any(|m| m["method"] == "workspace/applyEdit"),
+        "pressing Enter on an untouched line must not trigger: {out:?}"
+    );
+    out.clear();
+
+    // 3. Editing line 5 (shifted from 4 by the inserted newline above) and typing `;` MUST trigger.
+    srv.handle(
+        json!({"method": "textDocument/didChange", "params": {
+            "textDocument": {"uri": uri, "version": 5},
+            "contentChanges": [{"range": {"start": {"line": 5, "character": 22}, "end": {"line": 5, "character": 22}}, "text": " "}]
+        }}),
+        &mut out,
+    );
+    out.clear();
+    srv.handle(
+        json!({"method": "textDocument/didChange", "params": {
+            "textDocument": {"uri": uri, "version": 6},
+            "contentChanges": [{"range": {"start": {"line": 5, "character": 23}, "end": {"line": 5, "character": 23}}, "text": ";"}]
+        }}),
+        &mut out,
+    );
+    let apply_semi = out
         .iter()
-        .find(|a| a["title"] == "Replace 'auto' with 'int'")
-        .unwrap_or_else(|| panic!("missing replace-auto action: {acts:?}"));
-    let c_out = implement_action::edit_result(&p, rep, "foo.cpp");
-    assert!(c_out.contains("int v = existing();"), "{c_out}");
+        .find(|m| m["method"] == "workspace/applyEdit")
+        .unwrap_or_else(|| panic!("expected workspace/applyEdit on `;`: {out:?}"));
+    let dc = &apply_semi["params"]["edit"]["documentChanges"][0];
+    assert_eq!(dc["textDocument"]["version"], 6);
+    assert_eq!(dc["edits"][0]["newText"], "int");
+    assert_eq!(dc["edits"][0]["range"]["start"]["line"], 5);
+    assert_eq!(dc["edits"][0]["range"]["start"]["character"], 4);
+    assert_eq!(dc["edits"][0]["range"]["end"]["character"], 8);
+    out.clear();
+
+    // 4. Editing line 4 (shifted from 3, now `auto a = makeVal() ;`) and pressing Enter MUST trigger.
+    srv.handle(
+        json!({"method": "textDocument/didChange", "params": {
+            "textDocument": {"uri": uri, "version": 7},
+            "contentChanges": [{"range": {"start": {"line": 4, "character": 24}, "end": {"line": 4, "character": 24}}, "text": "\n    "}]
+        }}),
+        &mut out,
+    );
+    let apply_enter = out
+        .iter()
+        .find(|m| m["method"] == "workspace/applyEdit")
+        .unwrap_or_else(|| panic!("expected workspace/applyEdit on Enter: {out:?}"));
+    let dc = &apply_enter["params"]["edit"]["documentChanges"][0];
+    assert_eq!(dc["textDocument"]["version"], 7);
+    assert_eq!(dc["edits"][0]["newText"], "int");
+    assert_eq!(dc["edits"][0]["range"]["start"]["line"], 4);
+    out.clear();
+
+    // 5. Editing line 7 (`auto saved = makeVal()`), saving, then pressing Enter must NOT trigger.
+    srv.handle(
+        json!({"method": "textDocument/didChange", "params": {
+            "textDocument": {"uri": uri, "version": 8},
+            "contentChanges": [{"range": {"start": {"line": 7, "character": 26}, "end": {"line": 7, "character": 26}}, "text": ";"}]
+        }}),
+        &mut out,
+    );
+    srv.handle(
+        json!({"method": "textDocument/didSave", "params": {"textDocument": {"uri": uri}}}),
+        &mut out,
+    );
+    out.clear();
+    srv.handle(
+        json!({"method": "textDocument/didChange", "params": {
+            "textDocument": {"uri": uri, "version": 9},
+            "contentChanges": [{"range": {"start": {"line": 7, "character": 27}, "end": {"line": 7, "character": 27}}, "text": "\n    "}]
+        }}),
+        &mut out,
+    );
+    assert!(
+        !out.iter().any(|m| m["method"] == "workspace/applyEdit"),
+        "pressing Enter after didSave must not trigger: {out:?}"
+    );
 }
 
 #[test]

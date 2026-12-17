@@ -17,7 +17,7 @@ use std::fmt;
 
 const MAGIC: &[u8; 4] = b"LSSD";
 /// Bump whenever the layout or the meaning of stored data changes.
-pub const FORMAT_VERSION: u32 = 8;
+pub const FORMAT_VERSION: u32 = 9;
 const SYMBOL_BYTES: usize = 32;
 const BASE_BYTES: usize = 20;
 
@@ -135,6 +135,18 @@ pub fn encode_shard(key: &ShardKey, db: &SymbolDb, out: &mut Vec<u8>) {
     w.len(db.macro_names().len());
     for &s in db.macro_names() {
         w.u32(s.index() as u32);
+    }
+
+    w.len(db.macro_spec_args_list().len());
+    for &(s, a) in db.macro_spec_args_list() {
+        w.u32(s.index() as u32);
+        w.u32(a.index() as u32);
+    }
+
+    w.len(db.macro_return_types_list().len());
+    for &(s, t) in db.macro_return_types_list() {
+        w.u32(s.index() as u32);
+        w.u32(t.index() as u32);
     }
 
     w.len(db.incomplete_records().len());
@@ -320,6 +332,30 @@ fn decode_body(body: &[u8], key: &ShardKey) -> R<SymbolDb> {
         }
         prev_mac = Some(s);
         db.mark_macro_name(SymbolId::from_usize(s as usize));
+    }
+
+    let n_msa = r.count(8)?;
+    let mut prev_msa: Option<u32> = None;
+    for _ in 0..n_msa {
+        let s = r.idx(n_syms)?;
+        let a = r.idx(n_names)?;
+        if prev_msa.is_some_and(|p| p >= s) {
+            return Err(bad("bad macro_spec_args"));
+        }
+        prev_msa = Some(s);
+        db.add_macro_spec_args(SymbolId::from_usize(s as usize), NameId::from_usize(a as usize));
+    }
+
+    let n_mrt = r.count(8)?;
+    let mut prev_mrt: Option<u32> = None;
+    for _ in 0..n_mrt {
+        let s = r.idx(n_syms)?;
+        let t = r.idx(n_names)?;
+        if prev_mrt.is_some_and(|p| p >= s) {
+            return Err(bad("bad macro_return_types"));
+        }
+        prev_mrt = Some(s);
+        db.add_macro_return_type(SymbolId::from_usize(s as usize), NameId::from_usize(t as usize));
     }
 
     let n_inc = r.count(4)?;

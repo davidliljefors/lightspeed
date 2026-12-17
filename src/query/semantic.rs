@@ -38,6 +38,42 @@ fn include_names(toks: &[crate::lexer::Token], text: &str) -> Vec<(u32, u32)> {
         .collect()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PpLine {
+    None,
+    SkipAll,
+    MacrosOnly,
+    DirectiveOnly,
+}
+
+fn pp_line_state(toks: &[Token], text: &str, hash_idx: usize) -> (PpLine, Option<usize>) {
+    let Some(dir) = toks.get(hash_idx + 1).filter(|t| !t.at_line_start()) else {
+        return (PpLine::DirectiveOnly, None);
+    };
+    let state = match dir.text(text) {
+        "pragma" | "error" | "warning" | "line" | "else" | "endif" => PpLine::SkipAll,
+        "if" | "elif" | "ifdef" | "ifndef" | "undef" | "elifdef" | "elifndef" => PpLine::MacrosOnly,
+        _ => PpLine::DirectiveOnly,
+    };
+    (state, Some(hash_idx + 1))
+}
+
+fn is_pp_operator(name: &str) -> bool {
+    matches!(
+        name,
+        "defined"
+            | "__has_include"
+            | "__has_include_next"
+            | "__has_cpp_attribute"
+            | "__has_c_attribute"
+            | "__has_attribute"
+            | "__has_builtin"
+            | "__has_feature"
+            | "__has_extension"
+            | "__has_warning"
+    )
+}
+
 /// True when `toks[lt]` (`<`) opens a template argument list immediately followed by `(`.
 fn is_template_call(toks: &[Token], lt: usize) -> bool {
     let mut angle = 0u32;
@@ -205,6 +241,19 @@ impl Query<'_> {
         // A header name is one string, not a run of identifiers.
         let includes = include_names(&toks, text);
         out.extend(includes.iter().filter(|&&(s, e)| s < hi && e > lo).map(|&(s, e)| SemTok { start: s, len: e - s, ty: STRING, mods: 0 }));
+        let (mut pp, mut pp_dir) = if first < toks.len() {
+            let mut ls = first;
+            while ls > 0 && !toks[ls].at_line_start() {
+                ls -= 1;
+            }
+            if toks[ls].kind == K::Hash && toks[ls].at_line_start() {
+                pp_line_state(&toks, text, ls)
+            } else {
+                (PpLine::None, None)
+            }
+        } else {
+            (PpLine::None, None)
+        };
         for i in first..toks.len() {
             if (i - first) % 256 == 255 && self.cancelled() {
                 return Vec::new();
@@ -213,25 +262,38 @@ impl Query<'_> {
             if t.start >= hi {
                 break;
             }
+            if t.at_line_start() {
+                if t.kind == K::Hash {
+                    (pp, pp_dir) = pp_line_state(&toks, text, i);
+                    continue;
+                }
+                pp = PpLine::None;
+                pp_dir = None;
+            }
             if t.kind != K::Ident || t.keyword == Keyword::Reserved {
+                continue;
+            }
+            if pp_dir == Some(i) || pp == PpLine::SkipAll || (pp == PpLine::MacrosOnly && is_pp_operator(t.text(text))) {
                 continue;
             }
             let inc = includes.partition_point(|&(_, e)| e <= t.start);
             if includes.get(inc).is_some_and(|&(s, _)| s <= t.start) {
                 continue;
             }
-            if let Some((k, is_decl, is_unused)) = locals[i] {
-                let ty = match k {
-                    LocalKind::Param => PARAMETER,
-                    LocalKind::Variable => VARIABLE,
-                    LocalKind::TemplateParam => TYPE_PARAMETER,
-                };
-                let mut mods = if is_decl { DECLARATION } else { 0 };
-                if is_unused {
-                    mods |= UNUSED;
+            if pp != PpLine::MacrosOnly {
+                if let Some((k, is_decl, is_unused)) = locals[i] {
+                    let ty = match k {
+                        LocalKind::Param => PARAMETER,
+                        LocalKind::Variable => VARIABLE,
+                        LocalKind::TemplateParam => TYPE_PARAMETER,
+                    };
+                    let mut mods = if is_decl { DECLARATION } else { 0 };
+                    if is_unused {
+                        mods |= UNUSED;
+                    }
+                    out.push(SemTok { start: t.start, len: t.len, ty, mods });
+                    continue;
                 }
-                out.push(SemTok { start: t.start, len: t.len, ty, mods });
-                continue;
             }
             let cands = db.lookup(t.text(text));
             if cands.is_empty() {
@@ -247,7 +309,9 @@ impl Query<'_> {
             // `class X;` / `struct X` name a type, whatever else shares the name.
             let elaborated = i > 0 && matches!(toks[i - 1].keyword, Keyword::Class | Keyword::Struct | Keyword::Union | Keyword::Enum);
             let fits = |k: SymbolKind| {
-                if elaborated {
+                if pp == PpLine::MacrosOnly {
+                    k == SymbolKind::Macro
+                } else if elaborated {
                     k.is_type() || k == SymbolKind::Macro
                 } else if member {
                     matches!(k, SymbolKind::Field | SymbolKind::Variable)
@@ -262,7 +326,7 @@ impl Query<'_> {
                     !matches!(k, SymbolKind::Constructor | SymbolKind::Destructor)
                 }
             };
-            let c = if !elaborated && member && call {
+            let c = if pp != PpLine::MacrosOnly && !elaborated && member && call {
                 self.pick_candidate(fi, reach.as_deref(), &mut file_ranks, t.start, is_decl, cands, &|k| k == SymbolKind::Method)
                     .or_else(|| self.pick_candidate(fi, reach.as_deref(), &mut file_ranks, t.start, is_decl, cands, &|k| matches!(k, SymbolKind::Field | SymbolKind::Variable)))
             } else {

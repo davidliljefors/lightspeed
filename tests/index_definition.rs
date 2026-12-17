@@ -534,3 +534,242 @@ fn definition_prefers_included_symbol_over_unincluded_third_party_macros() {
     let hits: Vec<_> = defs.iter().map(|&id| (idx.db.file_path(id).to_string(), idx.db.symbol(id).kind)).collect();
     assert_eq!(hits, vec![(array_path, lightspeed::symbols::SymbolKind::Class)]);
 }
+
+#[test]
+fn out_of_line_nested_class_pimpl_member_resolves() {
+    let widget_h = "\
+#pragma once
+namespace app {
+class Widget {
+public:
+    class Impl;
+private:
+    void render();
+    Impl* m_impl;
+};
+}
+";
+    let widget_cpp = "\
+#include \"widget.h\"
+namespace app {
+class Widget::Impl {
+public:
+    void render();
+};
+
+void Widget::Impl::render() {}
+
+void Widget::render() {
+    m_impl->render();
+}
+}
+";
+    let other_h = "\
+#pragma once
+namespace app {
+class Other {
+public:
+    class Impl;
+};
+}
+";
+    let other_cpp = "\
+#include \"other.h\"
+namespace app {
+class Other::Impl {
+public:
+    void render();
+};
+void Other::Impl::render() {}
+}
+";
+    let ws = Ws::new(
+        &[
+            ("widget.h", widget_h),
+            ("widget.cpp", widget_cpp),
+            ("other.h", other_h),
+            ("other.cpp", other_cpp),
+        ],
+        &[],
+    );
+    let idx = ws.index(&["widget.cpp", "other.cpp"]);
+    let q = Query::new(&idx, &DiskText);
+
+    // `m_impl->render()` inside `Widget::render()` must resolve to `app::Widget::Impl::render`
+    // (its out-of-line definition in widget.cpp).
+    let cpp_path = ws.path("widget.cpp");
+    let call_off = widget_cpp.rfind("render()").unwrap() as u32;
+    let defs = q.definition(&cpp_path, widget_cpp, call_off);
+    let debug_defs: Vec<_> = defs
+        .iter()
+        .map(|&d| (idx.db.file_path(d), idx.db.symbol(d).name_offset, idx.db.qualified_name(d), idx.db.qualified_name(idx.hier.canonical(d))))
+        .collect();
+    assert_eq!(defs.len(), 1, "expected 1 definition for m_impl->render(), got {debug_defs:?}");
+    assert_eq!(idx.db.qualified_name(idx.hier.canonical(defs[0])), "app::Widget::Impl::render");
+    assert!(idx.db.symbol(defs[0]).flags.contains(lightspeed::symbols::SymbolFlags::DEFINITION));
+    assert_eq!(idx.db.file_path(defs[0]), cpp_path);
+
+    // `Impl` in `Impl* m_impl;` must resolve to `class Widget::Impl { ... }` in widget.cpp.
+    let h_path = ws.path("widget.h");
+    let field_ty_off = widget_h.find("Impl* m_impl").unwrap() as u32;
+    let ty_defs = q.definition(&h_path, widget_h, field_ty_off);
+    assert_eq!(ty_defs.len(), 1, "expected 1 definition for Impl*, got {:?}", names(&idx, &ty_defs));
+    assert_eq!(idx.db.qualified_name(ty_defs[0]), "app::Widget::Impl");
+    assert!(idx.db.symbol(ty_defs[0]).flags.contains(lightspeed::symbols::SymbolFlags::DEFINITION));
+    assert_eq!(idx.db.file_path(ty_defs[0]), cpp_path);
+}
+
+#[test]
+fn overloaded_method_declaration_resolves_to_exact_definition() {
+    let scene_h = "\
+#pragma once
+struct NodeId { int v; };
+struct Path { const char* s; };
+struct Object {};
+class Scene {
+public:
+    const Object* getItem(NodeId id) const;
+    const Object* getItem(const Path& path) const;
+};
+";
+    let scene_cpp = "\
+#include \"scene.h\"
+const Object* Scene::getItem(NodeId id) const {
+    return nullptr;
+}
+const Object* Scene::getItem(const Path& path) const {
+    return nullptr;
+}
+";
+    let ws = Ws::new(&[("scene.h", scene_h), ("scene.cpp", scene_cpp)], &[]);
+    let idx = ws.index(&["scene.cpp"]);
+    let q = Query::new(&idx, &DiskText);
+
+    let h_path = ws.path("scene.h");
+    let cpp_path = ws.path("scene.cpp");
+
+    let decl_id_off = scene_h.find("getItem(NodeId").unwrap() as u32;
+    let def_id_off = scene_cpp.find("getItem(NodeId").unwrap() as u32;
+    let defs_id = q.definition(&h_path, scene_h, decl_id_off);
+    assert_eq!(defs_id.len(), 1, "expected only NodeId overload definition, got {}", defs_id.len());
+    assert_eq!(idx.db.file_path(defs_id[0]), cpp_path);
+    assert_eq!(idx.db.symbol(defs_id[0]).name_offset, def_id_off);
+
+    let decl_path_off = scene_h.find("getItem(const Path&").unwrap() as u32;
+    let def_path_off = scene_cpp.find("getItem(const Path&").unwrap() as u32;
+    let defs_path = q.definition(&h_path, scene_h, decl_path_off);
+    assert_eq!(defs_path.len(), 1, "expected only Path overload definition, got {}", defs_path.len());
+    assert_eq!(idx.db.file_path(defs_path[0]), cpp_path);
+    assert_eq!(idx.db.symbol(defs_path[0]).name_offset, def_path_off);
+}
+
+#[test]
+fn overloaded_operators_goto_definition() {
+    let math_h = "\
+#pragma once
+struct Vec2 {
+    float x;
+    float y;
+    Vec2 operator+(const Vec2& rhs) const;
+    Vec2 operator+(float scalar) const;
+    float& operator[](int index);
+    void operator()(int a);
+    void operator()(const char* s);
+};
+bool operator==(const Vec2& a, const Vec2& b);
+Vec2 operator*(float s, const Vec2& v);
+
+struct SmartPtr {
+    Vec2* ptr;
+    Vec2* operator->() const;
+};
+
+struct Iter {
+    int* p;
+    int& operator*() const;
+    Iter& operator++();
+    Iter operator++(int);
+};
+";
+    let math_cpp = "\
+#include \"math.h\"
+Vec2 Vec2::operator+(const Vec2& rhs) const { return {x + rhs.x, y + rhs.y}; }
+Vec2 Vec2::operator+(float scalar) const { return {x + scalar, y + scalar}; }
+float& Vec2::operator[](int index) { return index == 0 ? x : y; }
+void Vec2::operator()(int a) {}
+void Vec2::operator()(const char* s) {}
+bool operator==(const Vec2& a, const Vec2& b) { return a.x == b.x && a.y == b.y; }
+Vec2 operator*(float s, const Vec2& v) { return {s * v.x, s * v.y}; }
+Vec2* SmartPtr::operator->() const { return ptr; }
+int& Iter::operator*() const { return *p; }
+Iter& Iter::operator++() { ++p; return *this; }
+Iter Iter::operator++(int) { Iter tmp = *this; ++p; return tmp; }
+
+void use(Vec2 a, Vec2 b, SmartPtr sp, Iter it) {
+    Vec2 c = a + b;
+    Vec2 d = a + 1.0f;
+    bool eq = a == b;
+    Vec2 sc = 2.0f * a;
+    float v = a[0];
+    a(42);
+    a(\"hi\");
+    float px = sp->x;
+    int val = *it;
+    ++it;
+    it++;
+    int prim = 1 + 2;
+}
+";
+    let ws = Ws::new(&[("math.h", math_h), ("math.cpp", math_cpp)], &[]);
+    let idx = ws.index(&["math.cpp"]);
+    let q = Query::new(&idx, &DiskText);
+
+    let h_path = ws.path("math.h");
+    let cpp_path = ws.path("math.cpp");
+
+    let check = |src: &str, file: &str, needle: &str, tok_in_needle: &str, expected_def_needle: &str| {
+        let off = (src.find(needle).unwrap() + needle.find(tok_in_needle).unwrap()) as u32;
+        let expected_off = math_cpp.find(expected_def_needle).unwrap() as u32;
+        let defs = q.definition(file, src, off);
+        assert_eq!(defs.len(), 1, "expected 1 def for {needle:?} ({tok_in_needle:?}), got {:?}", names(&idx, &defs));
+        assert_eq!(idx.db.file_path(defs[0]), cpp_path);
+        assert_eq!(
+            idx.db.symbol(defs[0]).name_offset,
+            expected_off,
+            "wrong overload for {needle:?} ({tok_in_needle:?})"
+        );
+    };
+
+    // Binary member operator overloads (Vec2 vs float)
+    check(math_cpp, &cpp_path, "a + b;", "+", "operator+(const Vec2& rhs)");
+    check(math_cpp, &cpp_path, "a + 1.0f;", "+", "operator+(float scalar)");
+
+    // Free / non-member binary operators
+    check(math_cpp, &cpp_path, "a == b;", "==", "operator==(const Vec2& a, const Vec2& b)");
+    check(math_cpp, &cpp_path, "2.0f * a;", "*", "operator*(float s, const Vec2& v)");
+
+    // Subscript operator (on `[` and on `]`)
+    check(math_cpp, &cpp_path, "a[0];", "[", "operator[](int index)");
+    check(math_cpp, &cpp_path, "a[0];", "]", "operator[](int index)");
+
+    // Overloaded call operator
+    check(math_cpp, &cpp_path, "a(42);", "(", "operator()(int a)");
+    check(math_cpp, &cpp_path, "a(\"hi\");", "(", "operator()(const char* s)");
+
+    // Arrow operator
+    check(math_cpp, &cpp_path, "sp->x;", "->", "operator->() const");
+
+    // Unary deref, prefix ++, postfix ++
+    check(math_cpp, &cpp_path, "*it;", "*", "operator*() const");
+    check(math_cpp, &cpp_path, "++it;", "++", "operator++()");
+    check(math_cpp, &cpp_path, "it++;", "++", "operator++(int)");
+
+    // Operator declaration in header -> out-of-line definition in cpp (on `operator` and on `+`)
+    check(math_h, &h_path, "operator+(const Vec2& rhs)", "operator", "operator+(const Vec2& rhs)");
+    check(math_h, &h_path, "operator+(const Vec2& rhs)", "+", "operator+(const Vec2& rhs)");
+
+    // Built-in primitive operator returns nothing
+    let prim_off = (math_cpp.find("1 + 2;").unwrap() + 2) as u32;
+    assert!(q.definition(&cpp_path, math_cpp, prim_off).is_empty(), "primitive + should not resolve to class operator+");
+}
+

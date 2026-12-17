@@ -92,9 +92,10 @@ fn match_out_of_line(
     }))?;
     let name = db.symbol(def).name;
     let want = sig(def);
+    let def_is_record = db.symbol(def).kind.is_record();
     let mut best: Option<(u32, SymbolId)> = None;
     for &m in db.children(class) {
-        if m == def || db.symbol(m).name != name || db.symbol(m).kind == SymbolKind::TypeAlias {
+        if m == def || db.symbol(m).name != name || db.symbol(m).kind == SymbolKind::TypeAlias || db.symbol(m).kind.is_record() != def_is_record {
             continue;
         }
         let tier = match (want, sig(m)) {
@@ -502,6 +503,9 @@ impl Hierarchy {
         let mut claimed = vec![false; n];
         let mut scratch = OutOfLineScratch::default();
         for &(def, q) in db.out_of_line() {
+            if db.symbol(def).kind.is_record() {
+                continue;
+            }
             let member = match_out_of_line(db, def, q, &mut scratch, |x| sig[x.index()], |m| claimed[m.index()]);
             match member {
                 Some(m) => {
@@ -529,6 +533,9 @@ impl Hierarchy {
         }
         let mut ool_by_tail: FxHashMap<u64, Vec<(SymbolId, NameId)>> = FxHashMap::default();
         for &(def, q) in db.out_of_line() {
+            if db.symbol(def).kind.is_record() {
+                continue;
+            }
             let qual = db.names.get(q);
             let last = qual.rsplit("::").next().unwrap_or(qual);
             ool_by_tail.entry(crate::base::hash::hash_bytes(last.as_bytes())).or_default().push((def, q));
@@ -603,6 +610,9 @@ impl Hierarchy {
         let first = db.out_of_line().partition_point(|e| e.0.index() < new.start);
         let added: Vec<(SymbolId, NameId)> = db.out_of_line()[first..].to_vec();
         for &(def, q) in &added {
+            if db.symbol(def).kind.is_record() {
+                continue;
+            }
             let qual = db.names.get(q);
             let last = qual.rsplit("::").next().unwrap_or(qual);
             self.ool_by_tail.entry(crate::base::hash::hash_bytes(last.as_bytes())).or_default().push((def, q));

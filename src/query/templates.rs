@@ -202,6 +202,10 @@ impl Query<'_> {
     /// `struct X<int>`), normalized like [`split_args`].
     pub(super) fn spec_args(&self, id: SymbolId) -> Vec<String> {
         let db = &self.idx.db;
+        if let Some(raw) = db.macro_spec_args(id) {
+            let toks = sig_tokens(raw);
+            return split_args(&toks, raw);
+        }
         let s = db.symbol(id);
         let Some(text) = self.texts.text(db.files.path(s.file)) else { return Vec::new() };
         let Some(tail) = text.as_str().get(s.name_offset as usize..) else { return Vec::new() };
@@ -215,6 +219,34 @@ impl Query<'_> {
             return Vec::new();
         }
         matching_fwd(&toks, 1).map(|c| split_args(&toks[2..c], tail)).unwrap_or_default()
+    }
+
+    fn spec_arg_exact(&self, spec: SymbolId, s: &str, a: &str) -> bool {
+        if s == a {
+            return true;
+        }
+        let stars = |x: &str| x.len() - x.trim_end_matches('*').len();
+        if stars(s) != stars(a) {
+            return false;
+        }
+        let sb = s.trim_end_matches('*').trim_start_matches("::");
+        let ab = a.trim_end_matches('*').trim_start_matches("::");
+        if sb == ab {
+            return true;
+        }
+        let db = &self.idx.db;
+        let mut p = db.symbol(spec).parent;
+        while let Some(scope) = p {
+            let q = db.qualified_name(scope);
+            if !q.is_empty()
+                && (ab.strip_prefix(q.as_str()).and_then(|r| r.strip_prefix("::")) == Some(sb)
+                    || sb.strip_prefix(q.as_str()).and_then(|r| r.strip_prefix("::")) == Some(ab))
+            {
+                return true;
+            }
+            p = db.symbol(scope).parent;
+        }
+        false
     }
 
     /// Whether specialization `spec` applies to an instantiation with `args`.
@@ -234,7 +266,7 @@ impl Query<'_> {
             .map(|h| h.params.into_iter().map(|p| p.name).collect())
             .unwrap_or_default();
         let stars = |s: &str| s.len() - s.trim_end_matches('*').len();
-        sargs.iter().zip(args).all(|(s, a)| s == a || a.is_empty() || (params.iter().any(|p| p == s.trim_end_matches('*')) && stars(a) >= stars(s)))
+        sargs.iter().zip(args).all(|(sa, a)| self.spec_arg_exact(spec, sa, a) || a.is_empty() || (params.iter().any(|p| p == sa.trim_end_matches('*')) && stars(a) >= stars(sa)))
     }
 
     /// Narrows `cands` (records of one name) to the specialization an
@@ -248,7 +280,14 @@ impl Query<'_> {
         }
         let (specs, rest): (Vec<SymbolId>, Vec<SymbolId>) = cands.iter().partition(|&&c| is_spec(c));
         if let Some(args) = args {
-            let exact: Vec<SymbolId> = specs.iter().copied().filter(|&s| self.spec_args(s) == args).collect();
+            let exact: Vec<SymbolId> = specs
+                .iter()
+                .copied()
+                .filter(|&s| {
+                    let sargs = self.spec_args(s);
+                    sargs.len() == args.len() && sargs.iter().zip(args).all(|(sa, a)| self.spec_arg_exact(s, sa, a))
+                })
+                .collect();
             let matching = if exact.is_empty() { specs.iter().copied().filter(|&s| self.spec_matches(s, args)).collect() } else { exact };
             if !matching.is_empty() {
                 *cands = matching;

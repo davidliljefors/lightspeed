@@ -29,6 +29,7 @@ use crate::symbols::{SymbolId, SymbolKind};
 
 pub(super) mod signature;
 mod nav;
+mod ops;
 
 thread_local! {
     static GUESSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -267,25 +268,52 @@ impl Query<'_> {
         let all = db.lookup(&ty.head);
         ty.vis = file.map_or(0, |f| f as u32 + 1);
         ty.vis_offset = offset;
-        if ty.qual.is_empty() && all.len() > 1 && all.len() <= MAX_CANDS {
+        if ty.qual.is_empty() && all.len() > 1 {
             let visible_local = |c: SymbolId| match offset {
                 Some(off) => self.function_local_visible(c, file, off),
                 None => !db.is_function_local(c),
             };
-            let homes: Vec<String> = all
-                .iter()
-                .copied()
-                .filter(|&c| visible_local(c) && (db.symbol(c).kind.is_record() || db.symbol(c).kind == SymbolKind::TypeAlias))
-                .map(|c| parent_of(&db.qualified_name(c)))
-                .collect();
-            if !homes.is_empty() && homes.iter().any(|h| *h != homes[0]) {
-                let mut s = scope();
-                loop {
-                    if homes.contains(&s) {
-                        ty.qual = format!("::{s}");
-                        break;
+            if all.len() <= MAX_CANDS {
+                let homes: Vec<String> = all
+                    .iter()
+                    .copied()
+                    .filter(|&c| visible_local(c) && (db.symbol(c).kind.is_record() || db.symbol(c).kind == SymbolKind::TypeAlias))
+                    .map(|c| parent_of(&db.qualified_name(c)))
+                    .collect();
+                if !homes.is_empty() && homes.iter().any(|h| *h != homes[0]) {
+                    let mut s = scope();
+                    loop {
+                        if homes.contains(&s) {
+                            ty.qual = format!("::{s}");
+                            break;
+                        }
+                        if s.is_empty() {
+                            break;
+                        }
+                        s = parent_of(&s);
                     }
-                    if s.is_empty() {
+                }
+            } else if let Some(head_id) = db.names.lookup(&ty.head) {
+                let mut s = scope();
+                let mut buf = String::new();
+                while !s.is_empty() {
+                    let seg = s.rsplit("::").next().unwrap_or(&s);
+                    let found = db.lookup(seg).iter().copied().any(|sc| {
+                        if !db.symbol(sc).kind.is_scope() {
+                            return false;
+                        }
+                        buf.clear();
+                        db.write_qualified_name(sc, &mut buf);
+                        buf == s
+                            && db.children(sc).iter().copied().any(|c| {
+                                let cs = db.symbol(c);
+                                cs.name == head_id
+                                    && visible_local(c)
+                                    && (cs.kind.is_record() || cs.kind == SymbolKind::TypeAlias)
+                            })
+                    });
+                    if found {
+                        ty.qual = format!("::{s}");
                         break;
                     }
                     s = parent_of(&s);
@@ -506,7 +534,10 @@ impl Query<'_> {
         if text[end..].starts_with("->") {
             ty = self.arrow_ty(&cx, ty);
         }
-        self.resolve_records(self.lookup_ty(&ty))
+        let ty = self.expand_alias(&cx, ty);
+        let mut owners = self.resolve_records(self.lookup_ty(&ty));
+        self.choose_specialization(&mut owners, (!ty.args.is_empty()).then_some(&ty.args[..]));
+        owners
     }
 
     /// Enum declarations the expression `toks[expr_start..expr_end]` resolves to.
@@ -552,8 +583,11 @@ impl Query<'_> {
                     let recv = if t.kind == K::Arrow { self.arrow_ty(cx, ty) } else { ty };
                     let n = expr.get(i + 1).filter(|t| t.kind == K::Ident)?;
                     i += 2;
+                    let mut targs = Vec::new();
                     if expr.get(i).is_some_and(|t| t.kind == K::Lt) {
-                        i = matching_fwd(expr, i)? + 1;
+                        let close = matching_fwd(expr, i)?;
+                        targs = split_args(&expr[i + 1..close], cx.text);
+                        i = close + 1;
                     }
                     let mut arity = None;
                     if expr.get(i).is_some_and(|t| t.kind == K::LParen) {
@@ -562,7 +596,7 @@ impl Query<'_> {
                         arity = Some(if inner.is_empty() { 0 } else { 1 + (0..inner.len()).filter(|&k| inner[k].kind == K::Comma && matching_back_depth0(inner, k)).count() });
                         i = close + 1;
                     }
-                    ty = self.operator_ty_n(cx, &recv, cx.text_of(n), arity)?;
+                    ty = self.operator_ty_with_targs(cx, &recv, cx.text_of(n), arity, &targs)?;
                 }
                 K::LBracket => {
                     i = matching_fwd(expr, i)? + 1;
@@ -674,14 +708,14 @@ impl Query<'_> {
 
     /// Member `name` (usually an `operator…`) of the class `ty` names, or its bases.
     fn operator_ty(&self, cx: &Cx, ty: &Ty, name: &str) -> Option<Ty> {
-        self.operator_ty_n(cx, ty, name, None)
+        self.operator_ty_with_targs(cx, ty, name, None, &[])
     }
 
-    fn operator_ty_n(&self, cx: &Cx, ty: &Ty, name: &str, arity: Option<usize>) -> Option<Ty> {
+    fn operator_ty_with_targs(&self, cx: &Cx, ty: &Ty, name: &str, arity: Option<usize>, targs: &[String]) -> Option<Ty> {
         let ty = &self.expand_alias(cx, ty.clone());
         let mut owners = self.resolve_records(self.lookup_ty(ty));
         self.choose_specialization(&mut owners, (!ty.args.is_empty()).then_some(&ty.args[..]));
-        self.member_ty_n(cx, &owners, name, Some(ty), arity)
+        self.member_ty_with_targs(cx, &owners, name, Some(ty), arity, targs)
     }
 
     /// Replaces an alias used as a type (`using Vec = eastl::vector<Foo>;`,
@@ -916,7 +950,14 @@ impl Query<'_> {
         let (in_scope, in_bases) = self.scope_set(cx.scopes);
         let is_fn = |c: SymbolId| db.name(c) == name && matches!(db.symbol(c).kind, SymbolKind::Function | SymbolKind::Method);
         let qual_ok = |c: SymbolId| qual.is_none_or(|q| db.symbol(c).parent.is_some_and(|p| db.name(p) == q));
-        let mut cands: Vec<SymbolId> = in_scope.into_iter().chain(in_bases).flat_map(|o| db.children(o).iter().copied()).filter(|&c| is_fn(c) && qual_ok(c)).collect();
+        let (rec_scopes, ns_scopes): (Vec<SymbolId>, Vec<SymbolId>) = in_scope.into_iter().partition(|&o| db.symbol(o).kind.is_record());
+        let mut cands: Vec<SymbolId> = rec_scopes
+            .into_iter()
+            .chain(in_bases)
+            .chain(ns_scopes)
+            .flat_map(|o| db.children(o).iter().copied())
+            .filter(|&c| is_fn(c) && qual_ok(c))
+            .collect();
         // Methods of unrelated classes are not candidates for an unqualified call.
         let global = db.lookup(name).iter().copied().filter(|&c| is_fn(c) && qual_ok(c));
         let global: Vec<SymbolId> = global.collect();
@@ -929,12 +970,12 @@ impl Query<'_> {
             note_uncertain();
         }
         let Some(args) = args.filter(|_| cands.len() > 1) else {
-            return cands.into_iter().find_map(|c| self.decl_ty(cx, c));
+            return cands.into_iter().find_map(|c| self.decl_ty(cx, c).map(|t| self.instantiate_callable(cx, t, c, targs)));
         };
         let arg_tys: Vec<Option<Ty>> = split_call_args(args).into_iter().map(|a| self.expr_ty(cx, prefix, a, depth + 1)).collect();
         let mut best: Option<((bool, i32, bool), Ty)> = None;
         for c in cands {
-            let Some(ret) = self.decl_ty(cx, c) else { continue };
+            let Some(ret) = self.decl_ty(cx, c).map(|t| self.instantiate_callable(cx, t, c, targs)) else { continue };
             let (fits, score) = self.call_fit(cx, c, &arg_tys);
             let key = (fits, score, ret.head != "void");
             if best.as_ref().is_none_or(|(k, _)| key > *k) {
@@ -983,7 +1024,14 @@ impl Query<'_> {
         self.source_of(cx, s, |src| {
             let head = src.get(s.name_offset as usize..(s.name_offset as usize + 600).min(s.extent_end as usize).min(src.len()))?;
             let toks = sig_tokens(head);
-            let open = toks.iter().position(|t| t.kind == K::LParen)?;
+            let mut open = toks.iter().position(|t| t.kind == K::LParen)?;
+            if toks.first().is_some_and(|t| t.keyword == Keyword::Operator)
+                && open == 1
+                && toks.get(2).is_some_and(|t| t.kind == K::RParen)
+                && toks.get(3).is_some_and(|t| t.kind == K::LParen)
+            {
+                open = 3;
+            }
             let close = matching_fwd(&toks, open)?;
             let inner = &toks[open + 1..close];
             let mut out: Vec<(Option<Ty>, bool)> = Vec::new();
@@ -1176,6 +1224,10 @@ impl Query<'_> {
     /// [`Self::member_ty`] for a call with `arity` arguments: among overloads
     /// the one that accepts that many arguments and returns a value wins.
     fn member_ty_n(&self, cx: &Cx, owners: &[SymbolId], name: &str, recv: Option<&Ty>, arity: Option<usize>) -> Option<Ty> {
+        self.member_ty_with_targs(cx, owners, name, recv, arity, &[])
+    }
+
+    fn member_ty_with_targs(&self, cx: &Cx, owners: &[SymbolId], name: &str, recv: Option<&Ty>, arity: Option<usize>, targs: &[String]) -> Option<Ty> {
         if owners.len() > 1 {
             note_uncertain();
         }
@@ -1204,6 +1256,7 @@ impl Query<'_> {
                     Some(r) => self.instantiate(cx, ty, *o, r),
                     None => ty,
                 };
+                let ty = self.instantiate_callable(cx, ty, m, targs);
                 let is_fn = matches!(db.symbol(m).kind, SymbolKind::Function | SymbolKind::Method);
                 let fits = match (arity, is_fn) {
                     (Some(n), true) => self.arity_range(cx, db.symbol(m)).is_none_or(|(lo, hi)| (lo..=hi).contains(&n)),
@@ -1238,6 +1291,32 @@ impl Query<'_> {
         })?;
         let base_ty = self.ty_of(base);
         Some(self.instantiate(cx, Ty { head: bname.to_owned(), args: written, qual: base_ty.qual, ptr: 0, vis: base_ty.vis, vis_offset: base_ty.vis_offset }, derived, recv))
+    }
+
+    /// Substitutes explicit call-site template arguments (`fn<Args>(...)`) into `ty`.
+    fn instantiate_callable(&self, cx: &Cx, ty: Ty, fn_id: SymbolId, targs: &[String]) -> Ty {
+        if targs.is_empty() {
+            return ty;
+        }
+        let params = self.template_params(cx, fn_id);
+        if params.is_empty() {
+            return ty;
+        }
+        let args: Vec<String> = targs
+            .iter()
+            .map(|a| {
+                let stars = a.len() - a.trim_end_matches('*').len();
+                match parse_ty(&a[..a.len() - stars]) {
+                    Some(t) => self.qualify_at(cx, t).text() + &"*".repeat(stars),
+                    None => a.clone(),
+                }
+            })
+            .collect();
+        let recv = Ty { args, ..Ty::default() };
+        let mut out = self.subst(cx, ty, fn_id, &params, &recv, 0);
+        // Specializations of an instantiated return type are visible at the call site, not only in the header declaring the template.
+        out.vis = self.idx.file_index(cx.path).map_or(0, |f| f as u32 + 1);
+        out
     }
 
     /// `ty`, written inside template `owner`, as seen from `recv = owner<args>`.
@@ -1340,6 +1419,12 @@ impl Query<'_> {
 
     /// Written type of a declaration: a field/variable's type or a function's return type.
     fn decl_ty(&self, cx: &Cx, id: SymbolId) -> Option<Ty> {
+        if let Some(raw) = self.idx.db.macro_return_type(id) {
+            let toks = sig_tokens(raw);
+            return declared_type_tail(&toks, raw)
+                .filter(|t| t.head != "auto")
+                .map(|t| self.qualify_in(t, id));
+        }
         let s = self.idx.db.symbol(id);
         self.source_of(cx, s, |src| {
             let slice = src.get(s.extent_start.min(s.name_offset) as usize..s.name_offset as usize)?;
@@ -2471,7 +2556,7 @@ impl Query<'_> {
                     if !any_variadic {
                         // Non-variadic template wrapper (e.g. `template<class T> T* make_unique(int)`):
                         // outer args do not map 1-to-1 to `T`'s constructor parameters.
-                        return self.all_viable_ctors(record);
+                        return if known_fwd { self.all_viable_ctors(record) } else { vec![record] };
                     }
                 }
                 if type_arg_index != 0 {

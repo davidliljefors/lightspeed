@@ -359,6 +359,10 @@ pub struct SymbolDb {
     sigs: Vec<Signature>,
     /// Sorted list of symbols whose identifier came from macro expansion.
     macro_names: Vec<SymbolId>,
+    /// Sorted `(symbol, args_text)` for macro-generated template specializations (`X<Args>`).
+    macro_spec_args: Vec<(SymbolId, NameId)>,
+    /// Sorted `(symbol, type_text)` for macro-generated functions/methods/fields/variables.
+    macro_return_types: Vec<(SymbolId, NameId)>,
     /// Sorted list of `Class`/`Struct`/`Union` definitions whose member list may be incomplete.
     incomplete_records: Vec<SymbolId>,
     by_name: Csr<NameId, SymbolId>,
@@ -393,7 +397,7 @@ impl SymbolDb {
             ("names", self.names.heap_bytes()),
             ("file paths", self.files.paths.heap_bytes() + self.files.hashes.heap_bytes()),
             ("symbols", self.symbols.heap_bytes()),
-            ("bases/out-of-line/sigs", cap(self.bases.capacity(), std::mem::size_of::<BaseEdge>()) + cap(self.out_of_line.capacity(), 8) + cap(self.sigs.capacity(), std::mem::size_of::<Signature>()) + cap(self.macro_names.capacity(), 4) + cap(self.incomplete_records.capacity(), 4)),
+            ("bases/out-of-line/sigs", cap(self.bases.capacity(), std::mem::size_of::<BaseEdge>()) + cap(self.out_of_line.capacity(), 8) + cap(self.sigs.capacity(), std::mem::size_of::<Signature>()) + cap(self.macro_names.capacity(), 4) + cap(self.macro_spec_args.capacity(), 8) + cap(self.macro_return_types.capacity(), 8) + cap(self.incomplete_records.capacity(), 4)),
             ("by_name+children", self.by_name.heap_bytes() + self.children.heap_bytes()),
         ]
     }
@@ -445,6 +449,50 @@ impl SymbolDb {
 
     pub fn macro_names(&self) -> &[SymbolId] {
         &self.macro_names
+    }
+
+    pub fn add_macro_spec_args(&mut self, symbol: SymbolId, args: NameId) {
+        match self.macro_spec_args.last() {
+            None => self.macro_spec_args.push((symbol, args)),
+            Some(&(last, _)) if last < symbol => self.macro_spec_args.push((symbol, args)),
+            Some(&(last, _)) if last == symbol => {}
+            _ => {
+                if let Err(pos) = self.macro_spec_args.binary_search_by_key(&symbol, |&(s, _)| s) {
+                    self.macro_spec_args.insert(pos, (symbol, args));
+                }
+            }
+        }
+    }
+
+    pub fn macro_spec_args(&self, symbol: SymbolId) -> Option<&str> {
+        let idx = self.macro_spec_args.binary_search_by_key(&symbol, |&(s, _)| s).ok()?;
+        Some(self.names.get(self.macro_spec_args[idx].1))
+    }
+
+    pub fn macro_spec_args_list(&self) -> &[(SymbolId, NameId)] {
+        &self.macro_spec_args
+    }
+
+    pub fn add_macro_return_type(&mut self, symbol: SymbolId, ty: NameId) {
+        match self.macro_return_types.last() {
+            None => self.macro_return_types.push((symbol, ty)),
+            Some(&(last, _)) if last < symbol => self.macro_return_types.push((symbol, ty)),
+            Some(&(last, _)) if last == symbol => {}
+            _ => {
+                if let Err(pos) = self.macro_return_types.binary_search_by_key(&symbol, |&(s, _)| s) {
+                    self.macro_return_types.insert(pos, (symbol, ty));
+                }
+            }
+        }
+    }
+
+    pub fn macro_return_type(&self, symbol: SymbolId) -> Option<&str> {
+        let idx = self.macro_return_types.binary_search_by_key(&symbol, |&(s, _)| s).ok()?;
+        Some(self.names.get(self.macro_return_types[idx].1))
+    }
+
+    pub fn macro_return_types_list(&self) -> &[(SymbolId, NameId)] {
+        &self.macro_return_types
     }
 
     /// Marks `symbol` as a record whose member list may be incomplete (maintains sorted deduplicated order).
@@ -519,10 +567,36 @@ impl SymbolDb {
         (s.name_offset, s.name_offset + self.names.get(s.name).len() as u32)
     }
 
+    pub fn out_of_line_qualifier(&self, id: SymbolId) -> Option<&str> {
+        let i = self.out_of_line.binary_search_by_key(&id, |&(s, _)| s).ok()?;
+        Some(self.names.get(self.out_of_line[i].1))
+    }
+
     /// Appends `Outer::Inner::name` to `out` (no allocation if `out` has capacity).
     pub fn write_qualified_name(&self, id: SymbolId, out: &mut String) {
         let s = &self.symbols[id];
-        if let Some(parent) = s.parent {
+        let qual = if s.kind.is_record() { self.out_of_line_qualifier(id) } else { None };
+        if let Some(q) = qual {
+            let start = out.len();
+            if let Some(parent) = s.parent {
+                self.write_qualified_name(parent, out);
+            }
+            let parent_q = &out[start..];
+            if parent_q.is_empty() {
+                out.push_str(q);
+                out.push_str("::");
+            } else if parent_q == q || (parent_q.len() > q.len() + 2 && parent_q.ends_with(q) && parent_q[..parent_q.len() - q.len()].ends_with("::")) {
+                out.push_str("::");
+            } else if q.len() > parent_q.len() + 2 && q.starts_with(parent_q) && q[parent_q.len()..].starts_with("::") {
+                out.truncate(start);
+                out.push_str(q);
+                out.push_str("::");
+            } else {
+                out.push_str("::");
+                out.push_str(q);
+                out.push_str("::");
+            }
+        } else if let Some(parent) = s.parent {
             self.write_qualified_name(parent, out);
             out.push_str("::");
         }
@@ -592,6 +666,8 @@ impl SymbolDb {
         self.out_of_line.extend(shard.out_of_line.iter().map(|&(s, q)| (shift(s), name_map[q.index()])));
         self.sigs.extend(shard.sigs.iter().map(|s| Signature { symbol: shift(s.symbol), ..*s }));
         self.macro_names.extend(shard.macro_names.iter().map(|&s| shift(s)));
+        self.macro_spec_args.extend(shard.macro_spec_args.iter().map(|&(s, a)| (shift(s), name_map[a.index()])));
+        self.macro_return_types.extend(shard.macro_return_types.iter().map(|&(s, t)| (shift(s), name_map[t.index()])));
         self.incomplete_records.extend(shard.incomplete_records.iter().map(|&s| shift(s)));
         base
     }
@@ -660,6 +736,16 @@ impl SymbolDb {
         for &s in &shard.macro_names {
             if is_new[s.index()] {
                 self.macro_names.push(id_map[s.index()]);
+            }
+        }
+        for &(s, a) in &shard.macro_spec_args {
+            if is_new[s.index()] {
+                self.add_macro_spec_args(id_map[s.index()], name_map[a.index()]);
+            }
+        }
+        for &(s, t) in &shard.macro_return_types {
+            if is_new[s.index()] {
+                self.add_macro_return_type(id_map[s.index()], name_map[t.index()]);
             }
         }
         for &s in &shard.incomplete_records {
@@ -733,6 +819,28 @@ impl SymbolDb {
         if !same_macro_names {
             return false;
         }
+        let same_macro_spec_args = {
+            let lo = self.macro_spec_args.partition_point(|&(s, _)| s.index() < start);
+            let hi = self.macro_spec_args.partition_point(|&(s, _)| s.index() < end);
+            self.macro_spec_args[lo..hi].len() == shard.macro_spec_args.len()
+                && self.macro_spec_args[lo..hi].iter().zip(&shard.macro_spec_args).all(|(&(os, oa), &(ns, na))| {
+                    rel(os) == Some(ns.index()) && self.names.get(oa) == shard.names.get(na)
+                })
+        };
+        if !same_macro_spec_args {
+            return false;
+        }
+        let same_macro_return_types = {
+            let lo = self.macro_return_types.partition_point(|&(s, _)| s.index() < start);
+            let hi = self.macro_return_types.partition_point(|&(s, _)| s.index() < end);
+            self.macro_return_types[lo..hi].len() == shard.macro_return_types.len()
+                && self.macro_return_types[lo..hi].iter().zip(&shard.macro_return_types).all(|(&(os, ot), &(ns, nt))| {
+                    rel(os) == Some(ns.index()) && self.names.get(ot) == shard.names.get(nt)
+                })
+        };
+        if !same_macro_return_types {
+            return false;
+        }
         let same_incomplete = {
             let lo = self.incomplete_records.partition_point(|s| s.index() < start);
             let hi = self.incomplete_records.partition_point(|s| s.index() < end);
@@ -766,6 +874,12 @@ impl SymbolDb {
         let lo = self.macro_names.partition_point(|s| s.index() < start);
         let hi = self.macro_names[lo..].partition_point(|s| s.index() < end) + lo;
         self.macro_names.drain(lo..hi);
+        let lo = self.macro_spec_args.partition_point(|&(s, _)| s.index() < start);
+        let hi = self.macro_spec_args[lo..].partition_point(|&(s, _)| s.index() < end) + lo;
+        self.macro_spec_args.drain(lo..hi);
+        let lo = self.macro_return_types.partition_point(|&(s, _)| s.index() < start);
+        let hi = self.macro_return_types[lo..].partition_point(|&(s, _)| s.index() < end) + lo;
+        self.macro_return_types.drain(lo..hi);
         let lo = self.incomplete_records.partition_point(|s| s.index() < start);
         let hi = self.incomplete_records[lo..].partition_point(|s| s.index() < end) + lo;
         self.incomplete_records.drain(lo..hi);
@@ -801,6 +915,8 @@ impl SymbolDb {
         }
         self.sigs.retain(|s| live(&self.symbols[s.symbol]));
         self.macro_names.retain(|&s| live(&self.symbols[s]));
+        self.macro_spec_args.retain(|&(s, _)| live(&self.symbols[s]));
+        self.macro_return_types.retain(|&(s, _)| live(&self.symbols[s]));
         self.incomplete_records.retain(|&s| live(&self.symbols[s]));
         self.symbols = out;
         for e in &mut self.bases {
@@ -814,6 +930,12 @@ impl SymbolDb {
             s.symbol = map(s.symbol);
         }
         for s in &mut self.macro_names {
+            *s = map(*s);
+        }
+        for (s, _) in &mut self.macro_spec_args {
+            *s = map(*s);
+        }
+        for (s, _) in &mut self.macro_return_types {
             *s = map(*s);
         }
         for s in &mut self.incomplete_records {

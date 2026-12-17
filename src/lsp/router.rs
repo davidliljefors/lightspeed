@@ -125,7 +125,7 @@ impl Server {
             ("exit", _) => self.exit_code = Some(i32::from(!self.shutdown)),
             ("initialized", _) => self.initialized(out),
             ("textDocument/didOpen", _) => self.did_open(&params, out),
-            ("textDocument/didChange", _) => self.did_change(&params),
+            ("textDocument/didChange", _) => self.did_change(&params, out),
             ("textDocument/didSave", _) => self.did_save(&params, out),
             ("textDocument/didClose", _) => self.did_close(&params, out),
             ("lightspeed/setOverlayDeletions", _) => self.set_overlay_deletions(&params, out),
@@ -236,6 +236,7 @@ impl Server {
         self.caps.code_action_resolve = ca["dataSupport"].as_bool() == Some(true)
             && ca["resolveSupport"]["properties"].as_array().is_some_and(|p| p.iter().any(|v| v == "edit"));
         self.caps.workspace_edit_document_changes = params["capabilities"]["workspace"]["workspaceEdit"]["documentChanges"].as_bool() == Some(true);
+        self.caps.apply_edit = params["capabilities"]["workspace"]["applyEdit"].as_bool() == Some(true);
         self.caps.inactive_regions = td["inactiveRegionsCapabilities"]["inactiveRegions"].as_bool() == Some(true);
         self.apply_settings(&params["initializationOptions"]);
         if let Some(w) = self.start_index(root.as_deref()) {
@@ -317,28 +318,68 @@ impl Server {
         }
     }
 
-    fn did_change(&mut self, params: &Value) {
+    fn did_change(&mut self, params: &Value, out: &mut Vec<Value>) {
         let uri = params["textDocument"]["uri"].as_str().and_then(uri_to_path);
         let (Some(path), Some(changes)) = (uri, params["contentChanges"].as_array()) else { return };
         let key = path_key(&path);
         let old = self.docs.get(&key);
         let version = params["textDocument"]["version"].as_i64().or_else(|| old.and_then(|d| d.version));
+        let mut dirty_lines = old.map(|d| d.dirty_lines.clone()).unwrap_or_default();
+        let mut last_auto_replace = old.and_then(|d| d.last_auto_replace.clone());
+        let mut trigger_line: Option<u32> = None;
         // Changes without a range replace everything; ranged ones apply in order on top of the buffer.
         let mut text: Option<String> = None;
         for c in changes {
             let Some(new) = c["text"].as_str() else { continue };
             match c.get("range").filter(|r| r.is_object()).map(range_of) {
-                None => text = Some(new.to_owned()),
-                Some(Some(r)) => match text.as_mut() {
-                    Some(t) => apply_change(t, r, new),
-                    None => {
-                        let Some(d) = old else { return };
-                        let mut t = String::with_capacity(d.text.len() + new.len());
-                        t.push_str(&d.text);
-                        apply_change(&mut t, r, new);
-                        text = Some(t);
+                None => {
+                    text = Some(new.to_owned());
+                    dirty_lines.clear();
+                    last_auto_replace = None;
+                    trigger_line = None;
+                }
+                Some(Some(r)) => {
+                    match text.as_mut() {
+                        Some(t) => apply_change(t, r, new),
+                        None => {
+                            let Some(d) = old else { return };
+                            let mut t = String::with_capacity(d.text.len() + new.len());
+                            t.push_str(&d.text);
+                            apply_change(&mut t, r, new);
+                            text = Some(t);
+                        }
                     }
-                },
+                    let (sl, _sc, el, _ec) = r;
+                    if sl == el
+                        && last_auto_replace.as_ref().is_some_and(|(l, txt)| *l == sl && txt == new)
+                    {
+                        last_auto_replace = None;
+                        continue;
+                    }
+                    last_auto_replace = None;
+                    let added_newlines = new.bytes().filter(|&b| b == b'\n').count() as i64;
+                    let removed_newlines = (el as i64) - (sl as i64);
+                    let delta = added_newlines - removed_newlines;
+                    let pure_newline = sl == el && is_pure_newline_trigger(new);
+                    let semi = sl == el && new == ";";
+                    if pure_newline || semi {
+                        if dirty_lines.contains(&sl) {
+                            trigger_line = Some(sl);
+                        }
+                        if delta != 0 {
+                            shift_dirty_lines(&mut dirty_lines, el, delta);
+                        }
+                    } else {
+                        if delta != 0 {
+                            shift_dirty_lines(&mut dirty_lines, el, delta);
+                        }
+                        dirty_lines.retain(|&l| l < sl || l > el);
+                        let end_dirty = (sl as i64 + added_newlines).max(sl as i64) as u32;
+                        for l in sl..=end_dirty {
+                            dirty_lines.insert(l);
+                        }
+                    }
+                }
                 // A range we cannot read: the buffer is no longer trustworthy, so keep it as it was.
                 Some(None) => return,
             }
@@ -349,7 +390,9 @@ impl Server {
                 self.diag_pending.insert(std::path::PathBuf::from(&path));
                 self.diag_due = Some(std::time::Instant::now() + super::session::DIAG_DEBOUNCE);
             }
-            let doc = Doc::new(path.clone(), &text, indexed, version);
+            let mut doc = Doc::new(path.clone(), &text, indexed, version);
+            doc.dirty_lines = dirty_lines;
+            doc.last_auto_replace = last_auto_replace;
             if !self.tombstones.contains_key(&key) {
                 self.overlay.put(&path, doc.text.clone());
                 if let Some(idx) = self.index.as_mut() {
@@ -357,7 +400,70 @@ impl Server {
                 }
             }
             self.docs.insert(key, doc);
+            if self.settings.auto_replace_auto
+                && self.caps.apply_edit
+                && self.index.is_some()
+                && let Some(line) = trigger_line
+            {
+                self.try_auto_replace_auto(key, &path, line, out);
+            }
         }
+    }
+
+    fn try_auto_replace_auto(&mut self, key: u64, path: &str, line: u32, out: &mut Vec<Value>) {
+        let Some(line_start) = self.docs.get(&key).and_then(|d| {
+            let (s, e) = line_byte_range(&d.text, line)?;
+            d.text[s..e].contains("auto").then_some(s as u32)
+        }) else {
+            return;
+        };
+        self.apply_pending();
+        let Some((text, version)) = self.docs.get(&key).map(|d| (d.text.clone(), d.version)) else {
+            return;
+        };
+        let Some(idx) = self.index.as_ref() else {
+            return;
+        };
+        let overlay = super::Overlay(&self.docs, Some(idx));
+        let Some(imp) = crate::query::Query::new(idx, &overlay).replace_auto_at(path, &text, line_start) else {
+            return;
+        };
+        let Some(rep) = imp.replaces.first() else {
+            return;
+        };
+        let li = crate::base::source::LineIndex::new(&text);
+        let (sl, sc) = super::position::offset_to_position(&text, &li, rep.start);
+        let (el, ec) = super::position::offset_to_position(&text, &li, rep.end);
+        let range = json!({
+            "start": {"line": sl, "character": sc},
+            "end": {"line": el, "character": ec},
+        });
+        let uri = super::position::path_to_uri(path);
+        let edit_obj = json!({"range": range, "newText": rep.text});
+        let edit = if self.caps.workspace_edit_document_changes {
+            json!({
+                "documentChanges": [{
+                    "textDocument": {"uri": uri, "version": version},
+                    "edits": [edit_obj],
+                }]
+            })
+        } else {
+            json!({"changes": {uri: [edit_obj]}})
+        };
+        if let Some(d) = self.docs.get_mut(&key) {
+            d.dirty_lines.remove(&line);
+            d.last_auto_replace = Some((sl, rep.text.clone()));
+        }
+        self.refresh_seq += 1;
+        out.push(json!({
+            "jsonrpc": "2.0",
+            "id": format!("ls-auto-{}", self.refresh_seq),
+            "method": "workspace/applyEdit",
+            "params": {
+                "label": imp.title,
+                "edit": edit,
+            }
+        }));
     }
 
     fn did_save(&mut self, params: &Value, out: &mut Vec<Value>) {
@@ -388,6 +494,10 @@ impl Server {
                 self.fs_dirty_during_build.insert(path.clone());
             }
             self.fs_dirty.insert(path.clone());
+        }
+        if let Some(d) = self.docs.get_mut(&key) {
+            d.dirty_lines.clear();
+            d.last_auto_replace = None;
         }
         crate::pp::vfs::invalidate_dir_of(&path);
         self.inc_cache.invalidate_dir_of(&path);
@@ -651,6 +761,51 @@ impl Server {
             }
         }
     }
+}
+
+/// True when `new` is an Enter keystroke: a leading `\n` or `\r\n` followed only by horizontal auto-indent whitespace.
+fn is_pure_newline_trigger(new: &str) -> bool {
+    let rest = if let Some(r) = new.strip_prefix("\r\n") {
+        r
+    } else if let Some(r) = new.strip_prefix('\n') {
+        r
+    } else {
+        return false;
+    };
+    rest.bytes().all(|b| b == b' ' || b == b'\t')
+}
+
+/// Shifts tracked dirty line numbers strictly after `after_line` by `delta`.
+fn shift_dirty_lines(dirty: &mut rustc_hash::FxHashSet<u32>, after_line: u32, delta: i64) {
+    let updated: rustc_hash::FxHashSet<u32> = dirty
+        .drain()
+        .filter_map(|l| {
+            if l > after_line {
+                let nl = l as i64 + delta;
+                (nl >= 0).then_some(nl as u32)
+            } else {
+                Some(l)
+            }
+        })
+        .collect();
+    *dirty = updated;
+}
+
+/// Byte range `[start, end)` of 0-based `line` in `text` (excluding trailing `\r`/`\n`).
+fn line_byte_range(text: &str, line: u32) -> Option<(usize, usize)> {
+    let mut cur = 0u32;
+    let mut start = 0usize;
+    let bytes = text.as_bytes();
+    while cur < line {
+        let nl = bytes[start..].iter().position(|&b| b == b'\n')?;
+        start += nl + 1;
+        cur += 1;
+    }
+    let mut end = bytes[start..].iter().position(|&b| b == b'\n').map_or(bytes.len(), |i| start + i);
+    if end > start && bytes[end - 1] == b'\r' {
+        end -= 1;
+    }
+    Some((start, end))
 }
 
 /// Slice of `line` (0-based) strictly before UTF-16 column `col`, without building a full `LineIndex`.

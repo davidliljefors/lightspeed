@@ -612,11 +612,33 @@ impl Query<'_> {
     fn auto_replacement(&self, path: &str, text: &str, offset: u32) -> Option<(usize, u32, u32, String)> {
         let fi = self.idx.file_index(path)?;
         let toks = sig_tokens(text);
-        let idx = toks.partition_point(|t| t.start <= offset).checked_sub(1)?;
-        let auto_tok = &toks[idx];
-        if auto_tok.text(text) != "auto" || offset > auto_tok.end() {
-            return None;
+        let bytes = text.as_bytes();
+        let off = (offset as usize).min(bytes.len());
+        let line_start = bytes[..off].iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+        let line_end = bytes[off..].iter().position(|&b| b == b'\n').map_or(bytes.len(), |i| off + i);
+        let lo = toks.partition_point(|t| (t.start as usize) < line_start);
+        let hi = toks.partition_point(|t| (t.start as usize) < line_end);
+        let mid = lo + toks[lo..hi].partition_point(|t| t.start <= offset);
+
+        for idx in (lo..mid).rev().chain(mid..hi) {
+            if toks[idx].text(text) == "auto"
+                && let Some(res) = self.auto_replacement_at_tok(fi, path, text, &toks, idx)
+            {
+                return Some(res);
+            }
         }
+        None
+    }
+
+    fn auto_replacement_at_tok(
+        &self,
+        fi: usize,
+        path: &str,
+        text: &str,
+        toks: &[crate::lexer::Token],
+        idx: usize,
+    ) -> Option<(usize, u32, u32, String)> {
+        let auto_tok = &toks[idx];
         // Scan forward past cv-qualifiers / `*` / `&` / `&&` to find the variable name.
         let mut j = idx + 1;
         let mut explicit_stars = 0usize;
@@ -645,6 +667,7 @@ impl Query<'_> {
         if base.is_empty() || base == "auto" || base.contains("auto ") {
             return None;
         }
+        let base = self.shorten_type_for_scope(fi, path, text, toks, idx, auto_tok.start, &base);
         let extra_stars = (ptr as usize).saturating_sub(explicit_stars);
         let rep = if extra_stars > 0 {
             format!("{base}{}", "*".repeat(extra_stars))
@@ -652,6 +675,35 @@ impl Query<'_> {
             base
         };
         Some((fi, auto_tok.start, auto_tok.end(), rep))
+    }
+
+    fn shorten_type_for_scope(
+        &self,
+        fi: usize,
+        path: &str,
+        text: &str,
+        toks: &[crate::lexer::Token],
+        tok_idx: usize,
+        offset: u32,
+        ty: &str,
+    ) -> String {
+        let db = &self.idx.db;
+        let mut prefixes: Vec<String> = self
+            .scopes_at(Some(fi), offset)
+            .into_iter()
+            .map(|s| db.qualified_name(s))
+            .filter(|q| !q.is_empty())
+            .collect();
+        let decls = self.scope_decls_at(path, toks, text, tok_idx, false);
+        for n in decls.names {
+            let trimmed = n.trim_start_matches("::");
+            if !trimmed.is_empty() {
+                prefixes.push(trimmed.to_string());
+            }
+        }
+        prefixes.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        prefixes.dedup();
+        shorten_qualified_type(ty, &prefixes)
     }
 
     pub fn replace_auto_preview_at(&self, path: &str, text: &str, offset: u32) -> Option<String> {
@@ -668,4 +720,51 @@ impl Query<'_> {
             focus: None,
         })
     }
+}
+
+fn shorten_qualified_type(s: &str, prefixes: &[String]) -> String {
+    let b = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    let is_id_start = |c: u8| c.is_ascii_alphabetic() || c == b'_';
+    let is_id_cont = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    while i < b.len() {
+        let start = i;
+        let mut j = i;
+        let mut has_leading = false;
+        if j + 2 < b.len() && b[j] == b':' && b[j + 1] == b':' && is_id_start(b[j + 2]) {
+            has_leading = true;
+            j += 2;
+        }
+        if j < b.len() && is_id_start(b[j]) {
+            j += 1;
+            while j < b.len() && is_id_cont(b[j]) {
+                j += 1;
+            }
+            while j + 2 < b.len() && b[j] == b':' && b[j + 1] == b':' && is_id_start(b[j + 2]) {
+                j += 2;
+                while j < b.len() && is_id_cont(b[j]) {
+                    j += 1;
+                }
+            }
+            let raw = &s[start..j];
+            let trimmed = if has_leading { &raw[2..] } else { raw };
+            let mut shortened = trimmed;
+            for p in prefixes {
+                if let Some(rest) = trimmed.strip_prefix(p.as_str()).and_then(|r| r.strip_prefix("::"))
+                    && !rest.is_empty()
+                {
+                    shortened = rest;
+                    break;
+                }
+            }
+            out.push_str(shortened);
+            i = j;
+        } else {
+            let ch = s[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
 }

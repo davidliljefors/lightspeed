@@ -19,8 +19,11 @@ impl Query<'_> {
     /// definitions when one exists, otherwise to the declaration.
     pub fn definition(&self, path: &str, text: &str, offset: u32) -> Vec<SymbolId> {
         let toks = sig_tokens(text);
-        let Some(i) = ident_at(&toks, text, offset) else { return Vec::new() };
-        self.definition_in(&toks, path, text, i)
+        if let Some(i) = ident_at(&toks, text, offset) {
+            self.definition_in(&toks, path, text, i)
+        } else {
+            self.operator_definition(&toks, path, text, offset)
+        }
     }
 
     /// [`Self::definition`] for the identifier token `toks[i]` of an already lexed file.
@@ -138,9 +141,17 @@ impl Query<'_> {
             let tok_start = toks[i].start;
             for &sym in db.lookup(name) {
                 let s = db.symbol(sym);
-                if s.kind == SymbolKind::Function && s.name_offset == tok_start && db.file_path(sym) == path && kind_ok(s.kind) {
+                if matches!(s.kind, SymbolKind::Function | SymbolKind::Method)
+                    && s.name_offset == tok_start
+                    && db.file_path(sym) == path
+                    && kind_ok(s.kind)
+                {
                     if s.flags.contains(SymbolFlags::DEFINITION) {
                         return vec![sym];
+                    }
+                    if s.kind == SymbolKind::Method {
+                        let defs = hier.out_of_line_defs(hier.canonical(sym));
+                        return if defs.is_empty() { vec![sym] } else { defs.to_vec() };
                     }
                     let defs = self.linked_functions(sym);
                     return if defs.is_empty() { vec![sym] } else { defs };
@@ -496,9 +507,14 @@ impl Query<'_> {
             } else if qual.is_empty() {
                 if let Some(p) = s.parent {
                     if let Some(pos) = in_scope.iter().position(|&x| self.same_scope(x, p)) {
-                        score += 8 - pos.min(4) as i32;
+                        if db.symbol(p).kind.is_record() {
+                            score += 9 - pos.min(1) as i32;
+                        } else {
+                            let ns_pos = in_scope[..pos].iter().filter(|&&x| !db.symbol(x).kind.is_record()).count();
+                            score += 6 - ns_pos.min(3) as i32;
+                        }
                     } else if in_bases.contains(&p) {
-                        score += 3;
+                        score += 7;
                     } else if db.symbol(p).kind == crate::symbols::SymbolKind::Namespace && decls_at().names_contain(db.names.get(db.symbol(p).name)) {
                         // Named by a `using namespace` in effect here.
                         score += 5;
@@ -768,6 +784,11 @@ impl Query<'_> {
     pub(super) fn visible_unqualified<'t>(&self, c: SymbolId, in_scope: &[SymbolId], in_bases: &[SymbolId], decls: impl FnOnce() -> &'t Decls) -> bool {
         use crate::symbols::SymbolKind as K;
         let db = &self.idx.db;
+        if db.symbol(c).kind.is_record() && db.out_of_line_qualifier(c).is_some() {
+            let q = db.qualified_name(c);
+            let owner = q.rfind("::").map_or("", |i| &q[..i]);
+            return in_scope.iter().chain(in_bases).any(|&s| db.qualified_name(s) == owner);
+        }
         // Unscoped enumerators and anonymous namespaces belong to the enclosing scope.
         let mut parent = db.symbol(c).parent;
         while let Some(p) = parent {

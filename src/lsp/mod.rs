@@ -69,11 +69,23 @@ struct Doc {
     version: Option<i64>,
     /// Buffer differs from what the index holds.
     dirty: bool,
+    /// 0-based lines edited since open/save (used by `autoReplaceAuto`).
+    dirty_lines: rustc_hash::FxHashSet<u32>,
+    /// `(line, new_text)` of the last server-emitted `autoReplaceAuto` edit, so its echoed `didChange` does not re-dirty the line.
+    last_auto_replace: Option<(u32, String)>,
 }
 
 impl Doc {
     fn new(path: String, text: &str, indexed: Option<Arc<str>>, version: Option<i64>) -> Self {
-        Self { path, text: text.into(), indexed, version, dirty: true }
+        Self {
+            path,
+            text: text.into(),
+            indexed,
+            version,
+            dirty: true,
+            dirty_lines: rustc_hash::FxHashSet::default(),
+            last_auto_replace: None,
+        }
     }
 
     /// The text the index (and so every query) sees.
@@ -161,6 +173,8 @@ struct ClientCaps {
     code_action_resolve: bool,
     /// `workspace.workspaceEdit.documentChanges`.
     workspace_edit_document_changes: bool,
+    /// `workspace.applyEdit`.
+    apply_edit: bool,
     /// `textDocument.inactiveRegionsCapabilities.inactiveRegions`.
     inactive_regions: bool,
 }
@@ -174,6 +188,8 @@ struct Settings {
     certain_only: bool,
     /// Diagnostic publishing mode (`diagnostics`). Defaults to [`DiagnosticsMode::Off`].
     diagnostics: DiagnosticsMode,
+    /// Automatically replace `auto` with the deduced concrete type when `;` or Enter is typed on an edited line (`autoReplaceAuto`). Defaults to `false`.
+    auto_replace_auto: bool,
 }
 
 /// Last full token data sent per open document, for `full/delta`. Behind a mutex
@@ -433,7 +449,12 @@ impl Server {
             last_progress: ((0, 0), std::time::Instant::now()),
             shutdown: false,
             caps: ClientCaps::default(),
-            settings: Settings { max_signatures: 3, certain_only: true, diagnostics: DiagnosticsMode::Off },
+            settings: Settings {
+                max_signatures: 3,
+                certain_only: true,
+                diagnostics: DiagnosticsMode::Off,
+                auto_replace_auto: false,
+            },
             diagnostics_cli: None,
             diag_cache: HashMap::new(),
             refresh_seq: 0,
@@ -458,6 +479,9 @@ impl Server {
         }
         if let Some(m) = v.get("diagnostics").and_then(DiagnosticsMode::from_json) {
             self.settings.diagnostics = m;
+        }
+        if let Some(b) = v.get("autoReplaceAuto").and_then(Value::as_bool) {
+            self.settings.auto_replace_auto = b;
         }
         self.diagnostics_mode() != prev_diag
     }

@@ -963,5 +963,151 @@ void h(Node* n) {
     assert!(!nh.contains(&"only_in_f".to_string()), "f::Node leaked into h(): {nh:?}");
 }
 
+#[test]
+fn if_condition_logical_and_call_is_not_local_variable() {
+    let src = "\
+struct Item { bool ok; Item(int v); };
+bool checkItem(int x);
+Item* getItem(int x);
+Item makeItem();
+
+bool g_flag = true;
+
+void run(bool flag, int x, bool extra) {
+    if (flag && checkItem(x) && extra) {
+        (void)x;
+    }
+    if (flag && checkItem(x)) {
+        (void)x;
+    }
+    if (g_flag && checkItem(x)) {
+        (void)x;
+    }
+    while (flag && checkItem(x)) {
+        break;
+    }
+    if (Item* ptr = getItem(x)) {
+        (void)ptr;
+    }
+    if (Item initVal(x); initVal.ok) {
+        (void)initVal;
+    }
+    Item&& rref(makeItem());
+    (void)rref;
+}
+";
+    let ws = Ws::new(&[("a.cpp", src)], &[]);
+    let idx = ws.index(&["a.cpp"]);
+    let q = Query::new(&idx, &DiskText);
+    let p = ws.path("a.cpp");
+
+    let toks = q.semantic_tokens(&p, src, None);
+    let kind_at = |needle: &str, name: &str| {
+        let base = src.find(needle).unwrap_or_else(|| panic!("missing {needle:?}"));
+        let off = (base + needle.find(name).unwrap()) as u32;
+        let loc = q.local_at(&p, src, off);
+        let sem = toks.iter().find(|t| t.start == off).map(|t| lightspeed::query::SEMANTIC_TYPES[t.ty as usize]);
+        (loc.map(|l| l.kind), sem)
+    };
+
+    // Logical-AND calls inside `if`/`while` conditions must NOT be parsed as `Type&& var(args)`.
+    assert_eq!(kind_at("if (flag && checkItem(x) && extra)", "checkItem"), (None, Some("function")));
+    assert_eq!(kind_at("if (flag && checkItem(x))", "checkItem"), (None, Some("function")));
+    assert_eq!(kind_at("if (g_flag && checkItem(x))", "checkItem"), (None, Some("function")));
+    assert_eq!(kind_at("while (flag && checkItem(x))", "checkItem"), (None, Some("function")));
+
+    // Genuine declarations in conditions, init-statements, and rvalue-ref statements still work.
+    assert_eq!(kind_at("if (Item* ptr = getItem(x))", "ptr").0, Some(lightspeed::query::LocalKind::Variable));
+    assert_eq!(kind_at("if (Item initVal(x); initVal.ok)", "initVal").0, Some(lightspeed::query::LocalKind::Variable));
+    assert_eq!(kind_at("Item&& rref(makeItem());", "rref").0, Some(lightspeed::query::LocalKind::Variable));
+}
+
+#[test]
+fn local_var_after_ifdef_directive_is_not_coloured_as_method() {
+    let src = "\
+#define FEATURE_DRAW 1
+struct Buffer {};
+struct Unrelated {
+    void dst();
+};
+void pushItem(Buffer& b);
+
+struct Renderer {
+    Buffer m_a;
+    Buffer m_b;
+    void draw(bool flag) {
+#ifdef FEATURE_DRAW
+        auto& dst = flag ? m_a : m_b;
+        pushItem(dst);
+#else
+        (void)flag;
+#endif
+    }
+};
+";
+    let ws = Ws::new(&[("a.cpp", src)], &[]);
+    let idx = ws.index(&["a.cpp"]);
+    let q = Query::new(&idx, &DiskText);
+    let p = ws.path("a.cpp");
+
+    let toks = q.semantic_tokens(&p, src, None);
+    let check_local = |needle: &str| {
+        let base = src.find(needle).unwrap();
+        let off = (base + needle.find("dst").unwrap()) as u32;
+        let loc = q.local_at(&p, src, off);
+        let sem = toks.iter().find(|t| t.start == off).map(|t| lightspeed::query::SEMANTIC_TYPES[t.ty as usize]);
+        assert_eq!(loc.map(|l| l.kind), Some(lightspeed::query::LocalKind::Variable), "expected local var at {needle:?}");
+        assert_eq!(sem, Some("variable"), "expected variable semantic token at {needle:?}, got {sem:?}");
+    };
+
+    check_local("auto& dst = flag");
+    check_local("pushItem(dst);");
+}
+
+#[test]
+fn preprocessor_directives_and_defined_are_not_coloured_as_cpp_symbols() {
+    let src = "\
+#define FEATURE_A 1
+struct Helper {
+    bool defined(int);
+    void pragma();
+    void warning(int);
+    void push();
+    void ifdef();
+    void endif();
+    void UNDEF_NAME();
+};
+#if defined(FEATURE_A) || defined(UNDEF_NAME)
+int activeValue = 1;
+#endif
+#ifdef FEATURE_A
+#pragma warning(push)
+#endif
+";
+    let ws = Ws::new(&[("a.cpp", src)], &[]);
+    let idx = ws.index(&["a.cpp"]);
+    let q = Query::new(&idx, &DiskText);
+    let p = ws.path("a.cpp");
+
+    let toks = q.semantic_tokens(&p, src, None);
+    let tok_at = |needle: &str, ident: &str| {
+        let base = src.find(needle).unwrap();
+        let off = (base + needle.find(ident).unwrap()) as u32;
+        toks.iter().find(|t| t.start == off).map(|t| lightspeed::query::SEMANTIC_TYPES[t.ty as usize])
+    };
+
+    assert_eq!(tok_at("defined(FEATURE_A)", "defined"), None);
+    assert_eq!(tok_at("defined(UNDEF_NAME)", "defined"), None);
+    assert_eq!(tok_at("defined(FEATURE_A)", "FEATURE_A"), Some("macro"));
+    assert_eq!(tok_at("defined(UNDEF_NAME)", "UNDEF_NAME"), None);
+    assert_eq!(tok_at("#ifdef FEATURE_A", "ifdef"), None);
+    assert_eq!(tok_at("#ifdef FEATURE_A", "FEATURE_A"), Some("macro"));
+    assert_eq!(tok_at("#pragma warning(push)", "pragma"), None);
+    assert_eq!(tok_at("#pragma warning(push)", "warning"), None);
+    assert_eq!(tok_at("#pragma warning(push)", "push"), None);
+    assert_eq!(tok_at("#endif\n#ifdef", "endif"), None);
+}
+
+
 
 

@@ -594,7 +594,9 @@ impl<'a> Parser<'a> {
         };
         let mut j = kw_i + 1;
         let mut cand: Option<usize> = None;
+        let mut qual_start: usize = j;
         let mut spec = SymbolFlags::EMPTY;
+        let mut spec_angles: Option<(usize, usize)> = None;
         let mut ambiguous_pair = false;
         let mut saw_final = false;
         loop {
@@ -607,11 +609,13 @@ impl<'a> Parser<'a> {
                     j = self.skip_balanced(j + 1);
                 }
                 Some(K::Ident) => {
-                    if let Some(prev) = cand
-                        && self.k(j - 1) != Some(K::ColonColon)
-                        && !is_all_caps(self.txt(prev))
-                    {
-                        ambiguous_pair = true;
+                    if self.k(j - 1) != Some(K::ColonColon) {
+                        if let Some(prev) = cand
+                            && !is_all_caps(self.txt(prev))
+                        {
+                            ambiguous_pair = true;
+                        }
+                        qual_start = j;
                     }
                     cand = Some(j);
                     j += 1;
@@ -619,7 +623,11 @@ impl<'a> Parser<'a> {
                 Some(K::ColonColon) => j += 1,
                 Some(K::Lt) if cand.is_some() => {
                     spec = SymbolFlags::SPECIALIZATION;
-                    j = self.skip_angles(j).max(j + 1)
+                    let end_angle = self.skip_angles(j);
+                    if end_angle > j + 2 && self.k(end_angle - 1) == Some(K::Gt) {
+                        spec_angles = Some((j + 1, end_angle - 1));
+                    }
+                    j = end_angle.max(j + 1)
                 }
                 Some(K::Keyword) if self.kw(j) == Kw::Final && cand.is_some() => {
                     saw_final = true;
@@ -636,7 +644,12 @@ impl<'a> Parser<'a> {
                 }
                 let Some(c) = cand else { return false };
                 let name = self.db.intern(self.txt(c));
-                self.add(kind, name, c, kw_i, j + 1, spec);
+                let id = self.add(kind, name, c, kw_i, j + 1, spec);
+                if let Some((a, b)) = spec_angles
+                    && (self.t[c].from_macro() || self.t[a].from_macro())
+                {
+                    self.note_macro_spec_args(id, a, b);
+                }
                 self.i = j + 1;
                 true
             }
@@ -669,7 +682,16 @@ impl<'a> Parser<'a> {
                         let name = self.db.intern(self.txt(c));
                         let mut flags = spec;
                         flags.insert(SymbolFlags::DEFINITION);
-                        (self.add(kind, name, c, kw_i, j, flags), name)
+                        let id = self.add(kind, name, c, kw_i, j, flags);
+                        if qual_start < c {
+                            self.note_qualifier(id, qual_start, c);
+                        }
+                        if let Some((a, b)) = spec_angles
+                            && (self.t[c].from_macro() || self.t[a].from_macro())
+                        {
+                            self.note_macro_spec_args(id, a, b);
+                        }
+                        (id, name)
                     })
                     .or_else(|| {
                         let d = anon?;
@@ -1001,6 +1023,46 @@ impl<'a> Parser<'a> {
         let name = self.db.intern(self.txt(nm));
         let id = self.add(kind, name, nm, start, end, flags);
         self.note_qualifier(id, chain, nm);
+        if self.t[nm].from_macro() && start < chain {
+            self.note_macro_return_type(id, start, chain);
+        }
+    }
+
+    fn join_toks(&self, a: usize, b: usize, out: &mut String) {
+        out.clear();
+        let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+        for k in a..b.min(self.t.len()) {
+            let t = self.txt(k);
+            if t.is_empty() {
+                continue;
+            }
+            if (out.as_bytes().last().is_some_and(|&c| is_word(c)) && t.as_bytes().first().is_some_and(|&c| is_word(c)))
+                || (out.ends_with('>') && t.starts_with('>'))
+            {
+                out.push(' ');
+            }
+            out.push_str(t);
+        }
+    }
+
+    fn note_macro_spec_args(&mut self, id: SymbolId, a: usize, b: usize) {
+        let mut buf = std::mem::take(&mut self.scratch);
+        self.join_toks(a, b, &mut buf);
+        if !buf.is_empty() {
+            let interned = self.db.intern(&buf);
+            self.db.add_macro_spec_args(id, interned);
+        }
+        self.scratch = buf;
+    }
+
+    fn note_macro_return_type(&mut self, id: SymbolId, a: usize, b: usize) {
+        let mut buf = std::mem::take(&mut self.scratch);
+        self.join_toks(a, b, &mut buf);
+        if !buf.is_empty() {
+            let interned = self.db.intern(&buf);
+            self.db.add_macro_return_type(id, interned);
+        }
+        self.scratch = buf;
     }
 
     /// Records `A::B` from tokens `chain..nm` when the declarator is qualified.
@@ -1421,6 +1483,12 @@ impl<'a> Parser<'a> {
         let (arity, hash) = self.param_signature(open, close, flags.contains(SymbolFlags::CONST));
         self.db.add_signature(Signature { symbol: id, arity, hash });
         self.note_qualifier(id, chain, if tilde { nm - 1 } else { nm });
+        if self.t[name_tok].from_macro()
+            && !matches!(kind, SymbolKind::Constructor | SymbolKind::Destructor)
+            && start < chain
+        {
+            self.note_macro_return_type(id, start, chain);
+        }
         if let Some((a, b)) = body {
             if depth < MAX_DEPTH && b > a + 2 {
                 let saved_i = self.i;

@@ -5,7 +5,7 @@
 
 use super::types::matching_fwd;
 use super::{Query, ident_at, sig_tokens};
-use crate::lexer::{Keyword, Token, TokenKind as K};
+use crate::lexer::{Keyword, Token, TokenFlags, TokenKind as K};
 use crate::symbols::{SymbolFlags, SymbolId};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -134,7 +134,12 @@ fn parse_decl(toks: &[Token], text: &str, s: usize, limit: usize, param: bool, c
         let name = at(i).filter(|t| t.kind == K::Ident)?;
         if first_declarator {
             let ok = match at(i + 1).map(|t| t.kind) {
-                Some(K::Semi | K::Eq | K::LBrace | K::LParen | K::Comma | K::LBracket | K::Colon) => true,
+                Some(K::Semi | K::Eq | K::LBrace | K::Comma | K::LBracket | K::Colon) => true,
+                // Direct-initialization `T x(args)` is only valid in statements/init-statements
+                // (followed by `;` or `,`), not in `if (a && f(x))` conditions or expressions.
+                Some(K::LParen) => matching_fwd(&toks[..limit], i + 1)
+                    .and_then(|c| at(c + 1))
+                    .is_some_and(|t| matches!(t.kind, K::Semi | K::Comma)),
                 Some(K::RParen) => close_ok,
                 None => param,
                 _ => false,
@@ -433,17 +438,25 @@ impl Query<'_> {
         };
 
         let mut i = rparen + 1;
+        let mut prev_sig: Option<usize> = i.checked_sub(1);
         while body.is_some() && i <= end {
             let t = &toks[i];
+            if t.kind == K::Hash && t.flags.contains(TokenFlags::BOL) {
+                i += 1;
+                while i <= end && !toks[i].flags.contains(TokenFlags::BOL) {
+                    i += 1;
+                }
+                continue;
+            }
             // Statement starts.
-            let prev = i.checked_sub(1).map(|p| toks[p].kind);
+            let prev = prev_sig.map(|p| toks[p].kind);
             let top = groups.last().copied();
             let (starts, close_ok) = match prev {
                 Some(K::Semi | K::LBrace | K::RBrace | K::RParen) if i > body_open => (true, false),
-                Some(K::Colon) if i > body_open && !matches!(top, Some(Group::Paren | Group::Lambda)) && !is_ternary_colon(toks, i - 1) => (true, false),
-                Some(K::Ident) if i > body_open && matches!(toks[i - 1].text(text), "else" | "do") => (true, false),
+                Some(K::Colon) if i > body_open && !matches!(top, Some(Group::Paren | Group::Lambda)) && !is_ternary_colon(toks, prev_sig.unwrap()) => (true, false),
+                Some(K::Ident) if i > body_open && matches!(toks[prev_sig.unwrap()].text(text), "else" | "do") => (true, false),
                 Some(K::LParen) if i > body_open => {
-                    let before = toks.get(i.wrapping_sub(2)).filter(|_| i >= 2);
+                    let before = prev_sig.and_then(|p| p.checked_sub(1)).map(|b| &toks[b]);
                     let header = before.is_some_and(|b| b.kind == K::Ident && HEADER_KW.contains(&b.text(text)));
                     let lambda = before.is_some_and(|b| b.kind == K::RBracket);
                     (header || lambda, lambda || before.is_some_and(|b| b.text(text) == "catch"))
@@ -451,7 +464,10 @@ impl Query<'_> {
                 Some(K::Comma) if top == Some(Group::Lambda) => (true, true),
                 _ => (false, false),
             };
-            if starts && t.kind != K::RBrace {
+            let bound_local = t.kind == K::Ident
+                && !is_specifier(t, text)
+                && lookup(&decls, &pending, &scopes, t.text(text)).is_some();
+            if starts && t.kind != K::RBrace && !bound_local {
                 parse_decl(toks, text, i, end + 1, false, close_ok, &mut scratch);
                 let in_header = matches!(top, Some(Group::Paren | Group::Lambda));
                 register(&mut scratch, &mut decls, &mut occ, &mut scopes, &mut pending, groups.len(), in_header);
@@ -489,6 +505,7 @@ impl Query<'_> {
                 }
                 _ => {}
             }
+            prev_sig = Some(i);
             i += 1;
         }
 
@@ -678,16 +695,24 @@ impl Query<'_> {
 
         if let Some(bo) = body_open {
             let mut i = bo;
+            let mut prev_sig: Option<usize> = i.checked_sub(1);
             while i < stop_tok {
                 let t = &toks[i];
-                let prev = i.checked_sub(1).map(|p| toks[p].kind);
+                if t.kind == K::Hash && t.flags.contains(TokenFlags::BOL) {
+                    i += 1;
+                    while i < stop_tok && !toks[i].flags.contains(TokenFlags::BOL) {
+                        i += 1;
+                    }
+                    continue;
+                }
+                let prev = prev_sig.map(|p| toks[p].kind);
                 let top = groups.last().copied();
                 let (starts, close_ok) = match prev {
                     Some(K::Semi | K::LBrace | K::RBrace | K::RParen) if i > bo => (true, false),
-                    Some(K::Colon) if i > bo && !matches!(top, Some(Group::Paren | Group::Lambda)) && !is_ternary_colon(toks, i - 1) => (true, false),
-                    Some(K::Ident) if i > bo && matches!(toks[i - 1].text(text), "else" | "do") => (true, false),
+                    Some(K::Colon) if i > bo && !matches!(top, Some(Group::Paren | Group::Lambda)) && !is_ternary_colon(toks, prev_sig.unwrap()) => (true, false),
+                    Some(K::Ident) if i > bo && matches!(toks[prev_sig.unwrap()].text(text), "else" | "do") => (true, false),
                     Some(K::LParen) if i > bo => {
-                        let before = toks.get(i.wrapping_sub(2)).filter(|_| i >= 2);
+                        let before = prev_sig.and_then(|p| p.checked_sub(1)).map(|b| &toks[b]);
                         let header = before.is_some_and(|b| b.kind == K::Ident && HEADER_KW.contains(&b.text(text)));
                         let lambda = before.is_some_and(|b| b.kind == K::RBracket);
                         (header || lambda, lambda || before.is_some_and(|b| b.text(text) == "catch"))
@@ -730,6 +755,7 @@ impl Query<'_> {
                     }
                     _ => {}
                 }
+                prev_sig = Some(i);
                 i += 1;
             }
         }
