@@ -66,7 +66,7 @@ use crate::symbols::SymbolDb;
 const FILE_MAGIC: &[u8; 4] = b"LSIX";
 const RECORD_MAGIC: &[u8; 4] = b"LSRC";
 /// Bump when the layout of this file changes (code changes are covered by [`fingerprint`]).
-const FORMAT_VERSION: u32 = 3;
+const FORMAT_VERSION: u32 = 4;
 const HEADER_LEN: usize = 16;
 const TRAILER_LEN: usize = 64;
 const MANIFEST_ENTRY: usize = 20;
@@ -180,7 +180,7 @@ fn put_str(o: &mut Vec<u8>, s: &str) {
 }
 
 /// Serializes a record into `out` (cleared first). Everything after the
-/// dependency keys is zstd-compressed; the keys stay readable so a snapshot
+/// dependency keys is LZ4-compressed; the keys stay readable so a snapshot
 /// can be validated without decompressing anything.
 pub fn encode_record(p: &RecordParts, out: &mut Vec<u8>) {
     out.clear();
@@ -226,24 +226,14 @@ pub fn encode_record(p: &RecordParts, out: &mut Vec<u8>) {
     pay.extend_from_slice(&shard);
     put_u32(out, pay.len());
     let at = out.len();
-    out.resize(at + zstd::zstd_safe::compress_bound(pay.len()), 0);
-    let n = COMPRESSOR
-        .with(|c| c.borrow_mut().compress_to_buffer(&pay, &mut out[at..]))
-        .expect("zstd compression into a bound-sized buffer cannot fail");
+    out.resize(at + lz4_flex::block::get_maximum_output_size(pay.len()), 0);
+    let n = lz4_flex::block::compress_into(&pay, &mut out[at..])
+        .expect("lz4 compression into a bound-sized buffer cannot fail");
     out.truncate(at + n);
     let sum = hash_bytes(out);
     out.extend_from_slice(&sum.to_le_bytes());
 }
 
-thread_local! {
-    static DECOMPRESSOR: std::cell::RefCell<zstd::bulk::Decompressor<'static>> =
-        std::cell::RefCell::new(zstd::bulk::Decompressor::new().expect("zstd decompressor"));
-    static COMPRESSOR: std::cell::RefCell<zstd::bulk::Compressor<'static>> =
-        std::cell::RefCell::new(zstd::bulk::Compressor::new(ZSTD_LEVEL).expect("zstd level"));
-}
-
-/// Level 1 compresses at hundreds of MB/s per thread and still shrinks records about 3x.
-const ZSTD_LEVEL: i32 = 1;
 /// No record legitimately expands past this; guards the decompression buffer.
 const MAX_RAW_RECORD: usize = 1 << 30;
 
@@ -309,10 +299,10 @@ pub fn decode_record(bytes: &[u8], path: &str, flags_fp: u64) -> R<Decoded> {
     if raw > MAX_RAW_RECORD {
         return corrupt("record too large");
     }
-    let pay = DECOMPRESSOR
-        .with(|d| d.borrow_mut().decompress(&body[r.pos..], raw))
+    let mut pay = vec![0u8; raw];
+    let got = lz4_flex::block::decompress_into(&body[r.pos..], &mut pay)
         .or(corrupt("bad compressed payload"))?;
-    if pay.len() != raw {
+    if got != raw {
         return corrupt("payload length");
     }
     let mut r = Rd { b: &pay, pos: 0 };

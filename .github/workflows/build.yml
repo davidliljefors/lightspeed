@@ -19,12 +19,15 @@ jobs:
           - { os: windows-11-arm, target: win32-arm64, ext: .exe }
 #         - { os: macos-latest, target: darwin-arm64, ext: "" }
     runs-on: ${{ matrix.os }}
+    env:
+      CARGO_PROFILE_RELEASE_DEBUG: 0
     steps:
       - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
       - uses: actions/setup-node@v4
         with: { node-version: 20 }
       - run: cargo build --release
-      - run: cargo test --release
+      - run: cargo test
       - name: Package VS Code extension
         shell: bash
         working-directory: editors/vscode
